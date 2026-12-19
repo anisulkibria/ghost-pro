@@ -7,13 +7,21 @@
 //!
 //! The database is copied through SQLite's own backup path rather than by
 //! reading the file, because a live SQLite database with WAL enabled is not a
-//! single file: a plain copy of `ghost.db` while the tenant is writing can
-//! miss committed transactions that are still in `ghost.db-wal`, producing an
+//! single file: a plain copy of `vuuut.db` while the tenant is writing can
+//! miss committed transactions that are still in `vuuut.db-wal`, producing an
 //! archive that restores to a slightly older — or internally inconsistent —
 //! database.
 use pro_core::{ProError, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// The tenant's SQLite file, relative to its directory: `vuuut.db`, or
+/// `ghost.db` on a tenant created before the CMS renamed its database file.
+pub fn db_path(tenant_dir: &Path) -> &'static str {
+    const CURRENT: &str = "content/data/vuuut.db";
+    const OLDER: &str = "content/data/ghost.db";
+    if !tenant_dir.join(CURRENT).exists() && tenant_dir.join(OLDER).exists() { OLDER } else { CURRENT }
+}
 
 /// `?` on a zip call.
 ///
@@ -53,7 +61,7 @@ fn is_excluded(rel: &Path) -> bool {
 ///
 /// `db_snapshot` is a consistent copy of the tenant's database, taken by
 /// [`snapshot_database`]; it replaces whatever is on disk at
-/// `content/data/ghost.db` inside the archive.
+/// the tenant's database path (see [`db_path`]) inside the archive.
 pub async fn pack(tenant_dir: &Path, dest: &Path, db_snapshot: Option<PathBuf>) -> Result<u64> {
     let tenant_dir = tenant_dir.to_path_buf();
     let dest = dest.to_path_buf();
@@ -74,7 +82,7 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
     let options: zip::write::FileOptions<'_, ()> =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-    const DB_PATH: &str = "content/data/ghost.db";
+    let db_path = db_path(tenant_dir);
 
     for entry in walkdir::WalkDir::new(tenant_dir)
         .follow_links(false)
@@ -91,7 +99,7 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
             zip.add_directory(format!("{name}/"), options).zip_err()?;
         } else if entry.file_type().is_file() {
             // The live database file is replaced by the consistent snapshot.
-            if db_snapshot.is_some() && name == DB_PATH {
+            if db_snapshot.is_some() && name == db_path {
                 continue;
             }
             zip.start_file(&name, options).zip_err()?;
@@ -113,7 +121,7 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
 
     if let Some(snapshot) = db_snapshot {
         if snapshot.exists() {
-            zip.start_file(DB_PATH, options).zip_err()?;
+            zip.start_file(db_path, options).zip_err()?;
             zip.write_all(&std::fs::read(snapshot)?)?;
         }
     }
@@ -129,7 +137,7 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
 /// does not require stopping the tenant. The result has no WAL of its own, so
 /// it restores cleanly.
 pub async fn snapshot_database(tenant_dir: &Path, into: &Path) -> Result<Option<PathBuf>> {
-    let db = tenant_dir.join("content/data/ghost.db");
+    let db = tenant_dir.join(db_path(tenant_dir));
     if !db.exists() {
         return Ok(None);
     }
@@ -224,10 +232,10 @@ mod tests {
         tokio::fs::write(dir.join("content/images/2026/01/pic.jpg"), vec![7u8; 500])
             .await
             .unwrap();
-        tokio::fs::write(dir.join("content/data/ghost.db"), vec![1u8; 100]).await.unwrap();
+        tokio::fs::write(dir.join("content/data/vuuut.db"), vec![1u8; 100]).await.unwrap();
         // Journal files that must not be archived.
-        tokio::fs::write(dir.join("content/data/ghost.db-wal"), vec![2u8; 50]).await.unwrap();
-        tokio::fs::write(dir.join("content/data/ghost.db-shm"), vec![3u8; 50]).await.unwrap();
+        tokio::fs::write(dir.join("content/data/vuuut.db-wal"), vec![2u8; 50]).await.unwrap();
+        tokio::fs::write(dir.join("content/data/vuuut.db-shm"), vec![3u8; 50]).await.unwrap();
         dir
     }
 
@@ -274,7 +282,7 @@ mod tests {
         pack(&dir, &archive, None).await.unwrap();
 
         let entries = names(&archive);
-        assert!(entries.iter().any(|n| n == "content/data/ghost.db"));
+        assert!(entries.iter().any(|n| n == "content/data/vuuut.db"));
         assert!(!entries.iter().any(|n| n.ends_with("-wal")), "got {entries:?}");
         assert!(!entries.iter().any(|n| n.ends_with("-shm")));
 
@@ -310,7 +318,7 @@ mod tests {
 
         let restored = dir.with_file_name("restored2");
         unpack(&archive, &restored).await.unwrap();
-        let db = tokio::fs::read(restored.join("content/data/ghost.db")).await.unwrap();
+        let db = tokio::fs::read(restored.join("content/data/vuuut.db")).await.unwrap();
         assert_eq!(db.len(), 777, "the snapshot, not the live file");
         assert_eq!(db[0], 9);
 
@@ -326,7 +334,7 @@ mod tests {
     async fn snapshots_a_live_database_consistently() {
         let dir = std::env::temp_dir().join(format!("pro-vac-{}", pro_core::ids::object_id()));
         tokio::fs::create_dir_all(dir.join("content/data")).await.unwrap();
-        let db_path = dir.join("content/data/ghost.db");
+        let db_path = dir.join("content/data/vuuut.db");
 
         // Build a real database with WAL on, as a tenant's would be.
         use sqlx::sqlite::SqliteConnectOptions;
@@ -430,4 +438,16 @@ mod tests {
         tokio::fs::remove_file(archive).await.unwrap();
     }
 
+
+    #[tokio::test]
+    async fn an_older_tenant_is_backed_up_from_its_ghost_db() {
+        let dir = std::env::temp_dir().join(format!("pro-bk-{}", pro_core::ids::object_id()));
+        tokio::fs::create_dir_all(dir.join("content/data")).await.unwrap();
+        assert_eq!(db_path(&dir), "content/data/vuuut.db");
+        tokio::fs::write(dir.join("content/data/ghost.db"), vec![1u8; 10]).await.unwrap();
+        assert_eq!(db_path(&dir), "content/data/ghost.db");
+        tokio::fs::write(dir.join("content/data/vuuut.db"), vec![1u8; 10]).await.unwrap();
+        assert_eq!(db_path(&dir), "content/data/vuuut.db");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

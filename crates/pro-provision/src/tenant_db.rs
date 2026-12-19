@@ -68,14 +68,14 @@ async fn connect(store: &TenantStore) -> Result<AnyConnection> {
 /// would still not account for a read-only server or a database quota.
 pub async fn check_server(store: &TenantStore) -> Result<()> {
     let mut conn = connect(store).await?;
-    let probe = format!("ghost_probe_{}", pro_core::ids::object_id());
+    let probe = format!("vuuut_probe_{}", pro_core::ids::object_id());
 
     conn.execute(format!("CREATE DATABASE {}", quote_ident(&probe)?).as_str())
         .await
         .map_err(|e| {
             ProError::Config(format!(
                 "this account cannot create a database: {e}. Grant it with: \
-                 GRANT ALL PRIVILEGES ON `ghost_%`.* TO '<user>'@'%' WITH GRANT OPTION"
+                 GRANT ALL PRIVILEGES ON `vuuut_%`.* TO '<user>'@'%' WITH GRANT OPTION"
             ))
         })?;
 
@@ -259,13 +259,13 @@ mod tests {
     fn store() -> TenantStore {
         TenantStore::MySqlServer {
             server: "mysql://root:secret@db.internal:3307".into(),
-            prefix: "ghost_".into(),
+            prefix: "vuuut_".into(),
         }
     }
 
     #[test]
     fn an_identifier_is_backquoted() {
-        assert_eq!(quote_ident("ghost_abc123").unwrap(), "`ghost_abc123`");
+        assert_eq!(quote_ident("vuuut_abc123").unwrap(), "`vuuut_abc123`");
     }
 
     /// The whole defence for a name that cannot be a bound parameter: refuse
@@ -328,7 +328,7 @@ mod tests {
     fn names_come_from_the_tenant_id() {
         let s = store();
         assert_eq!(s.database_name("c32a6ef5d844be317eca55e2").unwrap(),
-                   "ghost_c32a6ef5d844be317eca55e2");
+                   "vuuut_c32a6ef5d844be317eca55e2");
         assert!(quote_ident(&s.database_name("c32a6ef5d844be317eca55e2").unwrap()).is_ok());
     }
 

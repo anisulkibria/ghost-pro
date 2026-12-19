@@ -196,12 +196,12 @@ impl Supervisor {
 
         let mut cmd = Command::new(&self.vuuut_binary);
         cmd.current_dir(&dir)
-            .env("GHOST_ENV", &self.config.tenants.env)
+            .env("VUUUT_ENV", &self.config.tenants.env)
             // The tenant binds loopback only. Every request reaches it
             // through this platform's proxy, so a tenant cannot be addressed
             // directly from outside even if its port were guessed.
-            .env("GHOST_SERVER__HOST", "127.0.0.1")
-            .env("GHOST_SERVER__PORT", tenant.port.to_string())
+            .env("VUUUT_SERVER__HOST", "127.0.0.1")
+            .env("VUUUT_SERVER__PORT", tenant.port.to_string())
             .stdin(std::process::Stdio::null())
             .stdout(log)
             .stderr(log_err)

@@ -23,7 +23,7 @@ fn store() -> Option<TenantStore> {
         server: server.trim_end_matches('/').to_string(),
         // A prefix of its own so these tests cannot collide with a real
         // deployment that happens to share the server.
-        prefix: "ghost_t_".into(),
+        prefix: "vuuut_t_".into(),
     })
 }
 
@@ -50,9 +50,9 @@ fn tenant_id() -> String {
 mysql_test!(the_server_check_cleans_up_after_itself, |store| {
     tenant_db::check_server(&store).await.expect("root should be able to provision");
 
-    let before = probe_databases(&store, "ghost_probe_").await;
+    let before = probe_databases(&store, "vuuut_probe_").await;
     tenant_db::check_server(&store).await.unwrap();
-    let after = probe_databases(&store, "ghost_probe_").await;
+    let after = probe_databases(&store, "vuuut_probe_").await;
     assert_eq!(before, after, "the grant check left a probe database behind");
 });
 
@@ -62,7 +62,7 @@ mysql_test!(a_site_can_use_the_credentials_it_is_given, |store| {
     let id = tenant_id();
     let creds = tenant_db::create(&store, &id).await.expect("provision");
 
-    assert_eq!(creds.database, format!("ghost_t_{id}"));
+    assert_eq!(creds.database, format!("vuuut_t_{id}"));
     assert_eq!(creds.port, 13306, "the port must come from the configured server");
 
     // Connect as the tenant, not as the admin.

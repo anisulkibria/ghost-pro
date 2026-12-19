@@ -179,7 +179,7 @@ pub fn redact(url: &str) -> String {
 /// which is the one failure this architecture is built to make impossible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TenantStore {
-    /// `content/data/ghost.db` inside the tenant's own directory.
+    /// `content/data/vuuut.db` inside the tenant's own directory.
     SqliteFile,
     /// A database per tenant on a shared MySQL server.
     MySqlServer {
@@ -314,10 +314,10 @@ mod tests {
     fn a_tenant_database_is_named_from_its_id() {
         let store = TenantStore::MySqlServer {
             server: "mysql://root:r@127.0.0.1:3306".into(),
-            prefix: "ghost_".into(),
+            prefix: "vuuut_".into(),
         };
         let id = "c32a6ef5d844be317eca55e2";
-        assert_eq!(store.database_name(id).unwrap(), "ghost_c32a6ef5d844be317eca55e2");
+        assert_eq!(store.database_name(id).unwrap(), "vuuut_c32a6ef5d844be317eca55e2");
     }
 
     /// MySQL refuses a username over 32 characters, so the name is capped
@@ -326,7 +326,7 @@ mod tests {
     fn a_tenant_user_fits_mysqls_limit() {
         let store = TenantStore::MySqlServer {
             server: "mysql://root:r@127.0.0.1:3306".into(),
-            prefix: "ghost_platform_".into(),
+            prefix: "vuuut_platform_".into(),
         };
         let user = store.user_name("c32a6ef5d844be317eca55e2").unwrap();
         assert!(user.len() <= 32, "{user} is {} chars", user.len());

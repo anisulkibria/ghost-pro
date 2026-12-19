@@ -211,7 +211,7 @@ pub struct DatabaseConfig {
 }
 
 fn default_tenant_db_prefix() -> String {
-    "ghost_".into()
+    "vuuut_".into()
 }
 
 impl DatabaseConfig {
@@ -254,7 +254,7 @@ pub struct TenantsConfig {
     /// tenant beyond this evicts the least recently used one first.
     #[serde(default = "default_max_running")]
     pub max_running: usize,
-    /// `GHOST_ENV` for tenant processes. Production turns on the behaviour
+    /// `VUUUT_ENV` for tenant processes. Production turns on the behaviour
     /// that matters for a real site, including secure cookies.
     #[serde(default = "default_tenant_env")]
     pub env: String,

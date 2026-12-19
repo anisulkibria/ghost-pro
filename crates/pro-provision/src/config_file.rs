@@ -108,7 +108,7 @@ pub fn database_block(creds: Option<&crate::tenant_db::Credentials>) -> Value {
     match creds {
         None => json!({
             "client": "sqlite3",
-            "connection": { "filename": "content/data/ghost.db" }
+            "connection": { "filename": "content/data/vuuut.db" }
         }),
         Some(c) => json!({
             "client": "mysql",
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(cfg["server"]["host"], "127.0.0.1");
         assert_eq!(cfg["server"]["port"], 21000);
         assert_eq!(cfg["database"]["client"], "sqlite3");
-        assert_eq!(cfg["database"]["connection"]["filename"], "content/data/ghost.db");
+        assert_eq!(cfg["database"]["connection"]["filename"], "content/data/vuuut.db");
         assert_eq!(cfg["paths"]["contentPath"], "content");
         assert_eq!(cfg["ssl"], false, "the edge terminates TLS, not the tenant");
     }
@@ -343,7 +343,7 @@ mod tests {
     fn a_local_tenant_gets_a_relative_sqlite_path() {
         let db = database_block(None);
         assert_eq!(db["client"], "sqlite3");
-        assert_eq!(db["connection"]["filename"], "content/data/ghost.db");
+        assert_eq!(db["connection"]["filename"], "content/data/vuuut.db");
         assert!(
             !db["connection"]["filename"].as_str().unwrap().starts_with('/'),
             "an absolute path would pin the site to one machine"
@@ -355,16 +355,16 @@ mod tests {
     #[test]
     fn a_mysql_tenant_gets_its_own_database_and_user() {
         let creds = crate::tenant_db::Credentials {
-            database: "ghost_c32a6ef5d844be317eca55e2".into(),
-            user: "ghost_c32a6ef5d844be317eca55e2".into(),
+            database: "vuuut_c32a6ef5d844be317eca55e2".into(),
+            user: "vuuut_c32a6ef5d844be317eca55e2".into(),
             password: "s3cret".into(),
             host: "db.internal".into(),
             port: 3307,
         };
         let db = database_block(Some(&creds));
         assert_eq!(db["client"], "mysql");
-        assert_eq!(db["connection"]["database"], "ghost_c32a6ef5d844be317eca55e2");
-        assert_eq!(db["connection"]["user"], "ghost_c32a6ef5d844be317eca55e2");
+        assert_eq!(db["connection"]["database"], "vuuut_c32a6ef5d844be317eca55e2");
+        assert_eq!(db["connection"]["user"], "vuuut_c32a6ef5d844be317eca55e2");
         assert_eq!(db["connection"]["host"], "db.internal");
         assert_eq!(db["connection"]["port"], 3307);
         // Without utf8mb4 a post holding an emoji is silently truncated.
@@ -377,7 +377,7 @@ mod tests {
     fn two_tenants_never_share_a_database() {
         let store = pro_core::TenantStore::MySqlServer {
             server: "mysql://root:r@db:3306".into(),
-            prefix: "ghost_".into(),
+            prefix: "vuuut_".into(),
         };
         let a = store.database_name("aaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
         let b = store.database_name("bbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
