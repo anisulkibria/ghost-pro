@@ -76,6 +76,13 @@ pub struct Config {
     /// Signing credentials for the published Domain Connect templates.
     #[serde(default)]
     pub domain_connect: Option<DomainConnectConfig>,
+    /// Hostnames handed to a server of their own on this machine, by local
+    /// port: `{"example.com": 2470, "www.example.com": 2470}`. The platform
+    /// keeps ports 80/443, holds the certificate for each name and forwards
+    /// its requests, so a standalone site can share the machine with the
+    /// tenants. Nothing else about them is managed here.
+    #[serde(default)]
+    pub passthrough: std::collections::BTreeMap<String, u16>,
     #[serde(skip)]
     pub env: String,
     #[serde(skip)]
@@ -1016,6 +1023,12 @@ impl Config {
         self.data_dir().join("logs")
     }
 
+    /// The local port a passthrough hostname is forwarded to.
+    pub fn passthrough_port(&self, host: &str) -> Option<u16> {
+        let host = crate::normalize_host(host);
+        self.passthrough.iter().find(|(name, _)| crate::normalize_host(name) == host).map(|(_, port)| *port)
+    }
+
     /// The hostname the dashboard is served on.
     pub fn host(&self) -> String {
         self.url
@@ -1467,6 +1480,19 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn passthrough_hosts_map_to_their_port() {
+        let mut c = cfg();
+        c.passthrough.insert("Vuuut.com".into(), 2470);
+        c.passthrough.insert("www.vuuut.com".into(), 2470);
+        assert_eq!(c.passthrough_port("vuuut.com"), Some(2470));
+        assert_eq!(c.passthrough_port("VUUUT.COM:443"), Some(2470));
+        assert_eq!(c.passthrough_port("www.vuuut.com"), Some(2470));
+        assert_eq!(c.passthrough_port("pro.vuuut.com"), None);
+        let parsed: Config = serde_json::from_str(r#"{"url":"https://pro.example.com","subdomainBase":"example.com","passthrough":{"example.org":2470}}"#).unwrap();
+        assert_eq!(parsed.passthrough_port("example.org"), Some(2470));
+    }
+
     fn cfg() -> Config {
         Config {
             url: "https://pro.example.com".into(),
@@ -1483,6 +1509,7 @@ mod tests {
             reserved_slugs: vec!["acme".into()],
             public_addresses: vec![],
             domain_connect: None,
+            passthrough: Default::default(),
             env: "production".into(),
             base_dir: PathBuf::from("/srv/pro"),
         }

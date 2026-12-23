@@ -302,6 +302,22 @@ async fn host_gate(
         return next.run(request).await;
     }
 
+    // A hostname the operator hands to its own server on this machine
+    // (`passthrough` in the config): forwarded as is, no tenant involved.
+    if let Some(port) = state.config.passthrough_port(&host) {
+        let behind_proxy = state.config.ssl.behind_proxy;
+        let client_ip = pro_proxy::client_ip(request.headers(), client.0, behind_proxy);
+        let scheme = pro_proxy::client_scheme(request.headers(), state.config.ssl.enabled, behind_proxy);
+        let chrome = state.chrome(request.headers());
+        return match state.forwarder.send(request, port, client_ip, &host, scheme).await {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::error!("passthrough {host} -> {port}: {e}");
+                reply::error_page(&chrome, &e)
+            }
+        };
+    }
+
     // Read before the request is consumed by the proxy, so the error page for
     // a hostname we do not serve still honours the visitor's colour scheme.
     let chrome = state.chrome(request.headers());

@@ -278,6 +278,13 @@ async fn certificate_domains(
     config: &Config,
 ) -> Result<Vec<String>> {
     let mut domains = vec![config.host()];
+    // Passthrough hostnames: their own server, our certificate.
+    for name in config.passthrough.keys() {
+        let name = pro_core::normalize_host(name);
+        if !domains.contains(&name) {
+            domains.push(name);
+        }
+    }
     for (domain, _tenant) in pro_db::domains::all_routable(db).await? {
         if !domains.contains(&domain) {
             domains.push(domain);
