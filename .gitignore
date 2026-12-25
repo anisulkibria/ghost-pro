@@ -9,6 +9,8 @@ __pycache__/
 # committed. `./run.sh init` (or just `./run.sh start`) recreates it on a
 # fresh clone — see INSTALL.md.
 /run/
+# The same, from a server started in this folder without ./run.sh.
+/data/
 .DS_Store
 
 # local config (contains your local db path / secrets)
