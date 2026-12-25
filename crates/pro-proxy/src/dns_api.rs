@@ -443,7 +443,9 @@ async fn cloudflare(client: &Client, zone: &str, token: &str, records: &[DnsReco
             let kind = record["type"].as_str().unwrap_or_default();
             let content = unquote(record["content"].as_str().unwrap_or_default());
             let clash = (routing_here && ROUTING.contains(&kind))
-                || (kind == "TXT" && pro_core::ids::domain_verification_secret(content).is_some());
+                || (kind == "TXT" && pro_core::ids::domain_verification_secret(content).is_some())
+                // Answers to earlier certificate orders, one per renewal.
+                || (kind == "TXT" && name.starts_with("_acme-challenge."));
             if let (true, Some(id)) = (clash, record["id"].as_str()) {
                 send(p, call(Method::DELETE, format!("/zones/{zone_id}/dns_records/{id}"))).await?;
             }

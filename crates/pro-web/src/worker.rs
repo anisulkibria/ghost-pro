@@ -4,8 +4,8 @@
 //! and a slow one must not delay a fast one:
 //!
 //! * **jobs** — the durable queue: DNS checks, backups, deletions, storage
-//!   measurement. Claimed one at a time from the database, so a restart loses
-//!   nothing.
+//!   measurement. Claimed from the database, so a restart loses nothing.
+//!   Domain checks have a worker of their own.
 //! * **hibernation** — stop sites with no traffic. Frequent and cheap.
 //! * **housekeeping** — dunning, expired trials, purges. Hourly; each pass is
 //!   a handful of queries.
@@ -15,6 +15,7 @@
 //! customer's record is odd is worse than one that skips that customer and
 //! says so.
 use pro_core::{Result, TenantStatus};
+use pro_db::jobs::Lane;
 use std::time::Duration;
 
 use crate::state::AppState;
@@ -47,11 +48,20 @@ pub async fn run_jobs(state: AppState) {
     if let Err(e) = pro_db::jobs::enqueue_unique(&state.db, "sync_tenant_mail", None, serde_json::json!({})).await {
         tracing::error!("could not queue tenant mail reconciliation: {e}");
     }
+    // Two at a time, so that a large backup does not make everybody wait.
+    tokio::join!(
+        worker(&state, Lane::Dns),
+        worker(&state, Lane::Work),
+        worker(&state, Lane::Work),
+    );
+}
+
+async fn worker(state: &AppState, lane: Lane) {
     loop {
-        match pro_db::jobs::claim(&state.db).await {
+        match pro_db::jobs::claim(&state.db, lane).await {
             Ok(Some(job)) => {
                 let started = std::time::Instant::now();
-                let outcome = run_job(&state, &job).await;
+                let outcome = run_job(state, &job).await;
                 match outcome {
                     Ok(()) => {
                         tracing::debug!(
@@ -87,6 +97,8 @@ async fn run_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
         "apply_tenant_mail" => apply_tenant_mail_job(state, job).await,
         "verify_domain" => verify_domain_job(state, job).await,
         "backup_tenant" => backup_job(state, job).await,
+        "copy_backup" => crate::offsite::copy(state, job.payload["backup_id"].as_str().unwrap_or_default()).await,
+        "backup_platform" => crate::offsite::platform_backup(state).await,
         "restore_tenant" => restore_job(state, job).await,
         "delete_tenant" => delete_job(state, job).await,
         "sample_usage" => sample_usage_job(state, job).await,
@@ -156,7 +168,15 @@ async fn verify_domain_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<
         // Removed while the job was queued: nothing to do, and not a failure.
         Err(_) => return Ok(()),
     };
-    let verdict = crate::verify_domain_now(state, &domain).await?;
+    let verdict = match crate::verify_domain_now(state, &domain).await {
+        Ok(verdict) => verdict,
+        Err(e) => {
+            // The check itself could not run. Still counted as a look, or the
+            // sweeper would put this domain first again every time.
+            pro_db::domains::touch_checked(&state.db, &domain.id).await?;
+            return Err(e);
+        }
+    };
 
     // Still waiting on DNS? Come back later. Re-queued with a delay rather
     // than retried as a failure, because "not propagated yet" is the expected
@@ -208,23 +228,31 @@ async fn backup_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
         .join(&tenant.slug)
         .join(format!("{}-{stamp}.zip", tenant.slug));
 
-    // A consistent copy of the database first, taken while the site keeps
-    // serving — a plain file copy of a live SQLite database can miss committed
-    // transactions still in its WAL.
-    let snapshot_path = state
-        .config
-        .data_dir()
-        .join("tmp")
-        .join(format!("{}-{stamp}.db", tenant.id));
-    let snapshot = pro_provision::snapshot_database(&dir, &snapshot_path).await?;
+    // Copied first, so the archive holds the database as it was at one moment
+    // and not as it was while being read.
+    let scratch = state.config.data_dir().join("tmp").join(format!("{}-{stamp}", tenant.id));
+    let snapshot = pro_provision::backup::copy_database(&dir, &state.config.tenants.env, &scratch).await?;
 
-    let size = pro_provision::pack(&dir, &archive, snapshot.clone()).await?;
+    let made = async {
+        let size = pro_provision::pack(&dir, &archive, snapshot.clone()).await?;
+        // A backup nobody has read is a hope, not a backup.
+        pro_provision::backup::verify(&archive).await?;
+        Ok::<_, pro_core::ProError>(size)
+    }
+    .await;
 
     if let Some(path) = snapshot {
         let _ = tokio::fs::remove_file(path).await;
     }
 
-    pro_db::backups::record(
+    let size = match made {
+        Ok(size) => size,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&archive).await;
+            return Err(e);
+        }
+    };
+    let backup = pro_db::backups::record(
         &state.db,
         &tenant.id,
         &archive.to_string_lossy(),
@@ -232,6 +260,10 @@ async fn backup_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
         &reason,
     )
     .await?;
+
+    if state.live().offsite().is_some() {
+        pro_db::jobs::enqueue(&state.db, "copy_backup", Some(&tenant.id), serde_json::json!({"backup_id": backup.id})).await?;
+    }
 
     tracing::info!(
         tenant = %tenant.slug,
@@ -257,7 +289,13 @@ async fn prune_backups(state: &AppState, tenant_id: &str, keep: i64) {
 
     for (id, path) in old {
         let _ = tokio::fs::remove_file(&path).await;
-        let _ = pro_db::backups::remove(&state.db, &id).await;
+        // The one with a copy elsewhere can still be restored from there.
+        let away = pro_db::backups::get(&state.db, &id).await.is_ok_and(|b| b.is_away());
+        let _ = if away {
+            pro_db::backups::forget_local(&state.db, &id).await
+        } else {
+            pro_db::backups::remove(&state.db, &id).await
+        };
     }
 }
 
@@ -326,20 +364,31 @@ async fn restore_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
         return Ok(());
     }
 
-    pro_provision::restore_site(
-        &state.config,
-        &state.supervisor,
-        &tenant,
-        std::path::Path::new(&backup.path),
-    )
-    .await?;
+    let (archive, fetched) = crate::offsite::local_file(state, &backup).await?;
+    let restored =
+        pro_provision::restore_site(&state.config, &state.supervisor, &tenant, &archive).await;
+    if fetched {
+        let _ = tokio::fs::remove_file(&archive).await;
+    }
+    if let Err(e) = restored {
+        // Half a site would count as “has files” and stop the next attempt.
+        // There was nothing here before this job, so nothing is lost.
+        let _ = tokio::fs::remove_dir_all(state.config.tenant_dir(&tenant.id)).await;
+        return Err(e);
+    }
 
     // Backups omit operator credentials. Reapply the current policy before
     // making the restored site available, including a rotation since the backup.
     let dir = state.config.tenant_dir(&tenant.id);
     pro_provision::config_file::update(&dir, &state.config.tenants.env, |body| {
-        pro_provision::config_file::apply_managed_mail(body, &state.live().mail());
+        pro_provision::config_file::apply_mail(body, &state.live().mail());
     }).await?;
+
+    // Closed for non-payment before the restore, closed after it.
+    if tenant.status == TenantStatus::Suspended {
+        let reason = tenant.suspended_reason.clone().unwrap_or_default();
+        return pro_provision::suspend_site(&state.db, &state.config, &state.supervisor, &tenant, &reason).await;
+    }
 
     // A restored site comes back active: whatever scheduled its deletion or
     // suspension is a fact about the lost directory, not about this one.
@@ -348,9 +397,10 @@ async fn restore_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
 
     // Re-apply the plan's host settings, so a site restored from before a
     // plan change does not keep serving with the old limits.
-    if let Some(plan) = state.config.plan(&tenant.plan_slug) {
+    // The plan as the console has it, not as pro.json was written.
+    if let Some(plan) = state.live().plan(&tenant.plan_slug) {
         let tenant = pro_db::tenants::get(&state.db, tenant_id).await?;
-        pro_provision::apply_plan(&state.db, &state.config, &state.supervisor, &tenant, plan)
+        pro_provision::apply_plan(&state.db, &state.config, &state.supervisor, &tenant, &plan)
             .await?;
     }
 
@@ -366,166 +416,36 @@ async fn restore_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
     Ok(())
 }
 
-/// Take a usage reading for one tenant.
+/// Take a reading of one site's usage.
 ///
-/// The counts come from the tenant's **own API** over loopback, not from
-/// opening its database. That keeps the control plane free of any knowledge of
-/// the CMS's schema — the coupling this whole design exists to avoid — and it
-/// is why a hibernating site simply keeps its previous reading rather than
-/// being woken to be counted.
+/// A sleeping site is not woken for it: its storage is measured from the
+/// outside, and the rest is what it said when it went to sleep.
 async fn sample_usage_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
     let Some(tenant_id) = job.tenant_id.as_deref() else {
         return Err(pro_core::ProError::BadRequest("sample job has no tenant".into()));
     };
     let tenant = pro_db::tenants::get(&state.db, tenant_id).await?;
-
-    // Storage is measured from the filesystem, which works whether the site is
-    // running or not.
-    let storage = pro_provision::measure_tenant(&state.db, &state.config, tenant_id).await?;
-
-    // Waking a site purely to count its members would defeat hibernation, so
-    // the rest is only sampled when it happens to be up.
-    if !state.supervisor.is_running(&tenant.id) {
-        let previous = pro_db::usage::latest(&state.db, &tenant.id).await?;
-        pro_db::usage::record(
-            &state.db,
-            &tenant.id,
-            previous.as_ref().map(|p| p.members).unwrap_or(0),
-            previous.as_ref().map(|p| p.posts).unwrap_or(0),
-            storage as i64,
-            previous.as_ref().map(|p| p.emails_sent).unwrap_or(0),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    // Ask the site itself. If the answer does not come back, the previous
-    // reading stands: a stale figure on a dashboard is a far smaller problem
-    // than a zero that looks like the site emptied overnight.
-    let counts = match (&tenant.platform_key_id, &tenant.platform_key_secret) {
-        (Some(id), Some(secret)) => {
-            tenant_usage(tenant.port, id, secret, &tenant.period_start).await
+    if state.supervisor.is_running(&tenant.id) {
+        if let Ok(status) = crate::site::status(state, &tenant).await {
+            return crate::site::remember(state, &tenant, &status).await;
         }
-        _ => None,
-    };
-    if let Some(counts) = &counts { pro_db::email_usage::record(&state.db, &tenant.id, &counts.email_report).await?; }
+    }
+    let storage = crate::site::measure(state, &tenant).await?;
     let previous = pro_db::usage::latest(&state.db, &tenant.id).await?;
+    let of = |f: fn(&pro_db::usage::Sample) -> i64| previous.as_ref().map(f).unwrap_or(0);
     pro_db::usage::record(
         &state.db,
         &tenant.id,
-        counts.as_ref().map(|c| c.members).unwrap_or_else(|| previous.as_ref().map(|p| p.members).unwrap_or(0)),
-        counts.as_ref().map(|c| c.posts).unwrap_or_else(|| previous.as_ref().map(|p| p.posts).unwrap_or(0)),
-        storage as i64,
-        counts.as_ref().map(|c| c.emails).unwrap_or_else(|| previous.as_ref().map(|p| p.emails_sent).unwrap_or(0)),
+        of(|p| p.members),
+        of(|p| p.posts),
+        storage,
+        of(|p| p.emails_sent),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
-/// What a site reports about itself.
-struct TenantCounts {
-    members: i64,
-    posts: i64,
-    emails: i64,
-    email_report: serde_json::Value,
-}
-
-/// Ask a running tenant how much it holds, over its own Admin API.
-///
-/// The platform signs each request as the integration it created at setup —
-/// the same `Authorization: Ghost <jwt>` scheme every Ghost integration uses,
-/// minted per call because the tokens live five minutes. A missing or
-/// revoked key returns `None`, and the caller keeps the previous reading
-/// rather than recording zeroes.
-async fn tenant_usage(
-    port: u16,
-    key_id: &str,
-    key_secret: &str,
-    _period_start: &str,
-) -> Option<TenantCounts> {
-    let token = mint_admin_token(key_id, key_secret)?;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok()?;
-    let base = format!("http://127.0.0.1:{port}/vuuut/api/admin");
-    let auth = format!("Ghost {token}");
-
-    // Members: the site's own totals, free and paying alike.
-    let members: i64 = {
-        let body: serde_json::Value = client
-            .get(format!("{base}/stats/member_count/"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
-            .await
-            .ok()?;
-        let totals = &body["meta"]["totals"];
-        ["free", "paid", "comped"]
-            .iter()
-            .map(|k| totals[*k].as_i64().unwrap_or(0))
-            .sum()
-    };
-
-    // Posts: every status, counted by the paginator rather than fetched.
-    let posts: i64 = {
-        let body: serde_json::Value = client
-            .get(format!("{base}/posts/?limit=1"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json()
-            .await
-            .ok()?;
-        body["meta"]["pagination"]["total"].as_i64().unwrap_or(0)
-    };
-
-    let email_report: serde_json::Value = client.get(format!("{base}/email_usage/"))
-        .header("Authorization", &auth).send().await.ok()?.error_for_status().ok()?.json::<serde_json::Value>().await.ok()?["email_usage"].clone();
-    let emails = email_report["sent"].as_i64()?;
-
-    Some(TenantCounts { members, posts, emails, email_report })
-}
-
-/// Mint the short-lived token the Admin API expects, in Vuuut's own shape.
-///
-/// The signing key is the stored secret **decoded from hex into bytes** —
-/// signing the hex text would produce a token every Vuuut client rejects —
-/// and `aud` names the API being called, which is what stops a Content API
-/// token being replayed here.
-pub(crate) fn mint_admin_token(key_id: &str, key_secret: &str) -> Option<String> {
-    use base64::Engine;
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let header = serde_json::json!({"alg": "HS256", "typ": "JWT", "kid": key_id});
-    let claims = serde_json::json!({
-        "iat": chrono::Utc::now().timestamp(),
-        "exp": chrono::Utc::now().timestamp() + 5 * 60,
-        "aud": "/vuuut/api/admin/",
-    });
-    let header_b64 = b64.encode(serde_json::to_string(&header).ok()?);
-    let claims_b64 = b64.encode(serde_json::to_string(&claims).ok()?);
-
-    let secret = hex::decode(key_secret).ok()?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(&secret).ok()?;
-    mac.update(format!("{header_b64}.{claims_b64}").as_bytes());
-    let sig_b64 = b64.encode(mac.finalize().into_bytes());
-
-    Some(format!("{header_b64}.{claims_b64}.{sig_b64}"))
-}
-
-
-/// Stop sites that have had no traffic for a while.
+/// Once a minute: notice crashed sites, tidy logs, stop the idle ones and
+/// start the ones with work to do.
 pub async fn run_hibernation(state: AppState) {
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -537,25 +457,15 @@ pub async fn run_hibernation(state: AppState) {
             tracing::warn!(tenant = %id, "tenant process had exited; it will restart on the next visit");
         }
 
-        let live = state.live();
-        let idle_timeout = live.idle_timeout_secs();
-        if idle_timeout == 0 {
-            continue;
-        }
+        // Copying a log can take a moment, so not on this thread.
+        let logs = state.config.log_dir();
+        let _ = tokio::task::spawn_blocking(move || {
+            pro_supervisor::logs::rotate_all(&logs, pro_supervisor::logs::MAX_BYTES)
+        })
+        .await;
 
-        let tenants = match pro_db::tenants::list(&state.db, None, None, 5_000, 0).await {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!("hibernation sweep could not list sites: {e}");
-                continue;
-            }
-        };
-
-        for id in state.supervisor.idle_candidates(&tenants, idle_timeout) {
-            tracing::info!(tenant = %id, "hibernating an idle site");
-            if let Err(e) = state.supervisor.stop(&id).await {
-                tracing::warn!(tenant = %id, "could not hibernate: {e}");
-            }
+        if let Err(e) = crate::sleep::round(&state).await {
+            tracing::error!("could not check which sites to start or stop: {e}");
         }
     }
 }
@@ -574,7 +484,8 @@ pub async fn run_housekeeping(state: AppState) {
     }
 }
 
-async fn housekeeping_pass(state: &AppState) -> Result<()> {
+/// One housekeeping pass. Public so a test can run two and compare.
+pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
     let live = state.live();
 
     // ---- suspend sites past their dunning grace period --------------------
@@ -602,9 +513,8 @@ async fn housekeeping_pass(state: &AppState) -> Result<()> {
         }
 
         if let Ok(account) = pro_db::accounts::get(&state.db, &subscription.account_id).await {
-            let _ = state
-                .mailer()
-                .send(pro_mail::templates::site_suspended(
+            state
+                .notify(pro_mail::templates::site_suspended(
                     &live.platform_name(),
                     &account.email,
                     &account.name,
@@ -627,35 +537,54 @@ async fn housekeeping_pass(state: &AppState) -> Result<()> {
     // ---- trials that have run out ----------------------------------------
     for (subscription, tenant_id) in pro_db::subscriptions::expired_trials(&state.db).await? {
         let Ok(tenant) = pro_db::tenants::get(&state.db, &tenant_id).await else { continue };
+        // Nobody is asked to pay for a site that has gone.
+        if matches!(
+            tenant.status,
+            TenantStatus::Deleted | TenantStatus::PendingDeletion | TenantStatus::Failed
+        ) {
+            pro_db::subscriptions::end_trial(&state.db, &subscription.id, "expired").await?;
+            continue;
+        }
+
         // A trial ending is not a payment failure: it moves the subscription
         // into dunning, which gives the customer the same grace period and the
         // same chance to add a card.
-        pro_db::subscriptions::upsert(
-            &state.db,
-            pro_db::subscriptions::Upsert {
-                account_id: &subscription.account_id,
-                tenant_id: Some(&tenant.id),
-                provider: &subscription.provider,
-                provider_subscription_id: subscription.provider_subscription_id.as_deref(),
-                status: Some("past_due"),
-                ..Default::default()
-            },
-        )
-        .await?;
+        if !pro_db::subscriptions::end_trial(&state.db, &subscription.id, "past_due").await? {
+            continue;
+        }
 
         if let Ok(account) = pro_db::accounts::get(&state.db, &subscription.account_id).await {
-            let _ = state
-                .mailer()
-                .send(pro_mail::templates::trial_ending(
+            state
+                .notify(pro_mail::templates::trial_ended(
                     &live.platform_name(),
                     &account.email,
                     &account.name,
+                    &tenant.name,
                     &state.config.billing_url(),
-                    0,
+                    grace,
                 ))
                 .await;
         }
+        pro_db::audit::record(
+            &state.db,
+            "system",
+            "subscription.trial_ended",
+            Some(&tenant.id),
+            Some(&subscription.account_id),
+            serde_json::json!({"subscription": subscription.id, "grace_days": grace}),
+        )
+        .await;
         tracing::info!(tenant = %tenant.slug, "trial ended");
+    }
+
+    // ---- certificates somebody has to renew themselves -------------------
+    if let Err(e) = crate::certificates::warn_expiring(state).await {
+        tracing::error!("could not check expiring certificates: {e}");
+    }
+
+    // ---- copies of the backups, away from this server --------------------
+    if let Err(e) = crate::offsite::housekeeping(state).await {
+        tracing::error!("could not look after the copies of the backups: {e}");
     }
 
     // ---- sites whose deletion window has closed --------------------------
@@ -681,7 +610,9 @@ async fn housekeeping_pass(state: &AppState) -> Result<()> {
             &state.db,
             "verify_domain",
             Some(&domain.tenant_id),
-            serde_json::json!({"domain_id": domain.id, "attempt": 0}),
+            // One look, not a new day of retries: the sweeper itself comes
+            // back at the pace the domain's age calls for.
+            serde_json::json!({"domain_id": domain.id, "attempt": 48}),
         )
         .await?;
     }
@@ -740,50 +671,4 @@ async fn housekeeping_pass(state: &AppState) -> Result<()> {
     let _ = pro_db::audit::purge(&state.db, 400).await;
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The token must be the shape Vuuut's Admin API verifies: three parts,
-    /// an HS256 header naming the key, and a signature over `header.claims`
-    /// made with the secret's bytes, not its hex text.
-    #[test]
-    fn a_minted_token_matches_vuuuts_scheme() {
-        use base64::Engine;
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-
-        let secret_hex = "0123456789abcdef".repeat(4);
-        let token = mint_admin_token("key_abc", &secret_hex).unwrap();
-
-        let mut parts = token.split('.');
-        let (h, c, s) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
-        assert!(parts.next().is_none(), "exactly three parts");
-
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let header: serde_json::Value =
-            serde_json::from_slice(&b64.decode(h).unwrap()).unwrap();
-        assert_eq!(header["alg"], "HS256");
-        assert_eq!(header["kid"], "key_abc");
-
-        let claims: serde_json::Value =
-            serde_json::from_slice(&b64.decode(c).unwrap()).unwrap();
-        assert_eq!(claims["aud"], "/vuuut/api/admin/");
-        assert!(claims["iat"].is_i64() && claims["exp"].is_i64());
-
-        let mut mac = Hmac::<Sha256>::new_from_slice(&hex::decode(&secret_hex).unwrap())
-            .unwrap();
-        mac.update(format!("{h}.{c}").as_bytes());
-        assert_eq!(b64.encode(mac.finalize().into_bytes()), s, "signature verifies");
-    }
-
-    /// A secret that is not hex yields no token, not a broken one; the
-    /// sampler's caller keeps the previous reading instead.
-    #[test]
-    fn a_malformed_secret_mints_nothing() {
-        assert!(mint_admin_token("k", "not-hex-!!").is_none());
-        assert!(mint_admin_token("k", "abc").is_none(), "odd length");
-    }
 }

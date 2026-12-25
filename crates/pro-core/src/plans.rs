@@ -12,7 +12,7 @@
 //! warning by the site at boot. The set is:
 //!
 //! * counted ceilings — `members`, `staff`, `newsletters`, `limitAutomations`,
-//!   `uploads`
+//!   `uploads`, `storage`
 //! * per-period ceilings — `emails`, dated from `subscription.start`
 //! * flags — `customIntegrations`, `customThemes`, `limitStripeConnect`,
 //!   `limitAnalytics`, `limitSocialWeb`, `limitCustomFields`,
@@ -127,8 +127,8 @@ pub struct Plan {
     /// to route.
     #[serde(default)]
     pub max_custom_domains: i64,
-    /// Storage for content (images, media, files), in bytes. Enforced by the
-    /// platform's own accounting, since Vuuut has no notion of a disk quota.
+    /// Storage for the whole site (content, database and its own backups), in
+    /// bytes. The site refuses an upload that would go past it.
     #[serde(default)]
     pub max_storage_bytes: Option<i64>,
     /// Days of trial granted on signup. `0` means payment up front.
@@ -228,6 +228,20 @@ impl Plan {
                 json!({
                     "max": max,
                     "error": "This file is larger than your plan allows.",
+                }),
+            );
+        }
+
+        if let Some(max) = self.max_storage_bytes {
+            limits.insert(
+                "storage".into(),
+                json!({
+                    "max": max,
+                    "error": format!(
+                        "Your {} plan includes {{{{max}}}} of storage, and this would go over it. \
+                         Delete files you no longer need, or upgrade.",
+                        self.name
+                    ),
                 }),
             );
         }
@@ -662,7 +676,7 @@ mod tests {
             "newsletters",
             "limitAutomations",
             "emails",
-            "uploads",
+            "uploads", "storage",
             "customIntegrations",
             "customThemes",
             "limitStripeConnect",

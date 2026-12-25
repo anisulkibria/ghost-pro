@@ -221,17 +221,53 @@ pub async fn all_routable(pool: &Db) -> Result<Vec<(String, String)>> {
     .db_err()
 }
 
-/// Domains waiting on DNS, for the verification sweeper.
+/// Every hostname attached to a site, live or not.
+pub async fn names(pool: &Db) -> Result<std::collections::HashSet<String>> {
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT domain FROM domains").fetch_all(pool).await.db_err()?;
+    Ok(names.into_iter().collect())
+}
+
+/// Domains waiting on DNS that are due another look, for the sweeper.
+///
+/// Adding a domain already checks it often for the first day. After that the
+/// pace drops with age: hourly for a week, daily for a month, then not at
+/// all, because by then nobody is waiting; the customer's "Check now" button
+/// still works. Only domains on sites that can be served are looked at.
 pub async fn pending_verification(pool: &Db, limit: i64) -> Result<Vec<Domain>> {
+    let hours_ago = |h: i64| {
+        (chrono::Utc::now() - chrono::Duration::hours(h)).format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    };
     let rows = sqlx::query(&format!(
-        "SELECT {COLS} FROM domains WHERE kind = 'custom' AND status IN ('pending', 'failed') \
+        "SELECT {COLS} FROM domains WHERE kind = 'custom' \
+         AND status IN ('pending', 'verified', 'failed') \
+         AND tenant_id IN (SELECT id FROM tenants \
+             WHERE status IN ('active', 'suspended', 'pending_deletion')) \
+         AND ((created_at > ? AND COALESCE(last_checked_at, '') <= ?) \
+           OR (created_at > ? AND COALESCE(last_checked_at, '') <= ?)) \
          ORDER BY COALESCE(last_checked_at, '') LIMIT ?"
     ))
+    .bind(hours_ago(24 * 7))
+    .bind(hours_ago(1))
+    .bind(hours_ago(24 * 30))
+    .bind(hours_ago(24))
     .bind(limit)
     .fetch_all(pool)
     .await
     .db_err()?;
     Ok(rows.iter().map(map).collect())
+}
+
+/// Record that a check ran but could not finish, so the sweeper moves on to
+/// the next domain instead of picking this one again.
+pub async fn touch_checked(pool: &Db, id: &str) -> Result<()> {
+    sqlx::query("UPDATE domains SET last_checked_at = ? WHERE id = ?")
+        .bind(now_iso())
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
 }
 
 pub async fn set_status(
@@ -644,12 +680,61 @@ mod tests {
         let (pool, tenant) = fixture().await;
         let a = add(&pool, &tenant, "a.example.com", DomainKind::Custom, false).await.unwrap();
         add(&pool, &tenant, "b.example.com", DomainKind::Custom, false).await.unwrap();
-        set_status(&pool, &a.id, DomainStatus::Pending, None).await.unwrap();
+        checked(&pool, &a.id, 2).await;
 
         let pending = pending_verification(&pool, 10).await.unwrap();
         assert_eq!(pending.len(), 2);
         // The never-checked one sorts first.
         assert_eq!(pending[0].domain, "b.example.com");
+    }
+
+    async fn checked(pool: &Db, id: &str, hours_ago: i64) {
+        let at = (chrono::Utc::now() - chrono::Duration::hours(hours_ago))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        sqlx::query("UPDATE domains SET last_checked_at = ? WHERE id = ?")
+            .bind(at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn added(pool: &Db, id: &str, days_ago: i64) {
+        sqlx::query("UPDATE domains SET created_at = ? WHERE id = ?")
+            .bind(pro_core::days_from_now(-days_ago))
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Hourly for a week, daily for a month, then never: a domain nobody
+    /// finished setting up used to be looked up forever.
+    #[tokio::test]
+    async fn checks_slow_down_with_age_and_stop() {
+        let (pool, tenant) = fixture().await;
+        let d = add(&pool, &tenant, "a.example.com", DomainKind::Custom, false).await.unwrap();
+        for (days_old, hours_since, due) in [
+            (1, 0, false),
+            (1, 2, true),
+            (10, 2, false),
+            (10, 25, true),
+            (31, 100, false),
+        ] {
+            added(&pool, &d.id, days_old).await;
+            checked(&pool, &d.id, hours_since).await;
+            assert_eq!(
+                pending_verification(&pool, 10).await.unwrap().len() == 1,
+                due,
+                "{days_old} days old, checked {hours_since} hours ago"
+            );
+        }
+        // And never for a site that has gone.
+        added(&pool, &d.id, 1).await;
+        checked(&pool, &d.id, 2).await;
+        crate::tenants::mark_deleted(&pool, &tenant).await.unwrap();
+        assert!(pending_verification(&pool, 10).await.unwrap().is_empty());
     }
 
     #[tokio::test]

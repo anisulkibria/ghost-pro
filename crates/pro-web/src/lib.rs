@@ -25,6 +25,7 @@ use axum::Router;
 use pro_core::{ProError, Result};
 
 pub mod auth;
+pub mod certificates;
 pub mod client_ip;
 pub mod console;
 pub mod updates;
@@ -32,9 +33,13 @@ pub mod dashboard;
 pub mod dashboard_billing;
 pub mod dns_providers;
 pub mod domains;
+pub mod offsite;
 pub mod public;
 pub mod reply;
+pub mod site;
+pub mod sleep;
 pub mod state;
+pub mod throttle;
 pub mod view;
 pub mod webhooks;
 pub mod worker;
@@ -75,6 +80,7 @@ fn platform_routes() -> Router<AppState> {
         .route("/forgot", get(public::forgot_form).post(public::forgot))
         .route("/reset", get(public::reset_form).post(public::reset))
         .route("/health", get(public::health))
+        .route("/.well-known/acme-challenge/{token}", get(certificates::challenge))
         // The appearance switcher, which every page's rail posts to. Not
         // inside either panel's prefix because both panels and the public
         // pages share it, and it needs no session: the choice is a cookie.
@@ -121,6 +127,9 @@ fn platform_routes() -> Router<AppState> {
             "/dashboard/domains/{id}/dns/setup",
             get(domains::customer_dns_setup).post(domains::customer_dns_setup),
         )
+        .route("/dashboard/domains/{id}/ssl/install", post(certificates::customer_install))
+        .route("/dashboard/domains/{id}/ssl/upload", post(certificates::customer_upload))
+        .route("/dashboard/domains/{id}/ssl/remove", post(certificates::customer_remove))
         .route("/dashboard/domains/{id}/dns/apply", post(domains::customer_dns_apply))
         .route("/dashboard/domains/{id}/dns/finish/{token}", get(domains::customer_dns_finished))
         .route(
@@ -183,11 +192,20 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/domains/{id}/check", post(domains::console_check))
         .route("/owner/domains/{id}/primary", post(domains::console_primary))
         .route("/owner/domains/{id}/remove", post(domains::console_remove))
+        .route("/owner/domains/{id}/ssl/install", post(certificates::owner_install))
+        .route("/owner/domains/{id}/ssl/upload", post(certificates::owner_upload))
+        .route("/owner/domains/{id}/ssl/remove", post(certificates::owner_remove))
+        .route("/owner/certificates", get(certificates::owner_list))
+        .route("/owner/certificates/install", post(certificates::owner_install_name))
+        .route("/owner/certificates/upload", post(certificates::owner_upload_name))
+        .route("/owner/certificates/remove", post(certificates::owner_remove_name))
         .route("/owner/customers", get(console::customers))
         .route("/owner/customers/{id}", get(console::customer))
         .route("/owner/customers/{id}/toggle", post(console::toggle_customer))
         .route("/owner/plans", get(console::plans_page).post(console::save_plans))
         .route("/owner/settings", get(console::settings).post(console::save_settings))
+        .route("/owner/settings/backups/check", post(offsite::check))
+        .route("/owner/settings/backups/platform", post(offsite::platform_now))
         .route("/owner/settings/{section}", get(console::settings_group).post(console::save_settings_group))
         .route("/owner/staff", get(console::staff_page).post(console::create_staff))
         .route("/owner/staff/{id}/role", post(console::set_staff_role))
@@ -350,6 +368,11 @@ async fn serve_tenant(
     client: client_ip::ClientAddr,
     request: Request,
 ) -> Result<Response> {
+    // The platform's own way into a site. It needs a secret as well, but
+    // there is no reason for it to be reachable from outside at all.
+    if request.uri().path().starts_with(site::PRIVATE_PREFIX) {
+        return Err(ProError::NotFound("No such page.".into()));
+    }
     let route = state.hosts.resolve(&state.db, host).await;
 
     let tenant_id = match route {
@@ -380,14 +403,15 @@ async fn serve_tenant(
     // Hibernation, made invisible: start the site and wait rather than
     // failing. The visitor sees a slow page, which is the whole bargain that
     // lets one machine hold far more sites than it can run at once.
-    let live = state.live();
     if !state.supervisor.is_running(&target.tenant.id) {
-        // At the ceiling, something has to be stopped first.
-        let all = pro_db::tenants::list(&state.db, None, None, 5_000, 0).await?;
-        state.supervisor.evict_to_fit(&all, live.max_running()).await;
-
-        let started = std::time::Instant::now();
-        state.supervisor.ensure_running(&target.tenant).await?;
+        sleep::make_room(state).await?;
+    }
+    // Asked on every request, not only when the site is thought to be asleep:
+    // this is what notices a process that has died since the last one. The
+    // sweeper only looks once a minute, and until it did every visitor was
+    // sent to a port nobody was listening on.
+    let started = std::time::Instant::now();
+    if sleep::wake(state, &target.tenant).await? {
         tracing::info!(
             tenant = %target.tenant.slug,
             "woke a sleeping site in {} ms",
@@ -528,19 +552,19 @@ pub async fn open_backup(
         return Err(ProError::NotFound("No such backup.".into()));
     }
 
-    let path = std::path::PathBuf::from(&backup.path);
-    let base = state.config.backup_dir();
-    let (canonical, base) = match (path.canonicalize(), base.canonicalize()) {
-        (Ok(c), Ok(b)) => (c, b),
-        _ => return Err(ProError::NotFound("That backup is no longer available.".into())),
-    };
-    if !canonical.starts_with(&base) {
-        return Err(ProError::NotFound("That backup is no longer available.".into()));
+    let gone = || ProError::NotFound("That backup is no longer available.".into());
+    let (path, fetched) = offsite::local_file(state, &backup).await?;
+    if !fetched {
+        let base = state.config.backup_dir().canonicalize().map_err(|_| gone())?;
+        if !path.canonicalize().map_err(|_| gone())?.starts_with(&base) {
+            return Err(gone());
+        }
     }
-
-    let file = tokio::fs::File::open(&canonical)
-        .await
-        .map_err(|_| ProError::NotFound("That backup is no longer available.".into()))?;
+    let file = tokio::fs::File::open(&path).await.map_err(|_| gone())?;
+    if fetched {
+        // Open, it can still be read to the end; the name is not needed.
+        let _ = tokio::fs::remove_file(&path).await;
+    }
     Ok((backup, file))
 }
 
@@ -649,6 +673,7 @@ pub async fn verify_domain_now(
         // Now routable, so the edge's cache has to let go of its "unknown".
         state.hosts.invalidate(&domain.domain);
         state.hosts.invalidate_all();
+        state.certs.nudge.notify_one();
 
         pro_db::audit::record(
             &state.db,

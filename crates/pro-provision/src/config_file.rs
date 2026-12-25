@@ -51,6 +51,12 @@ pub fn build(
     body
 }
 
+/// Everything about mail that a backup leaves out, put back as it is today.
+pub fn apply_mail(body: &mut Value, mail: &pro_core::config::MailConfig) {
+    body["mail"] = mail_block(mail);
+    apply_managed_mail(body, mail);
+}
+
 /// Update only the protected mail policy; preserve limits and billing metadata.
 pub fn apply_managed_mail(body: &mut Value, mail: &pro_core::config::MailConfig) {
     body["hostSettings"]["emailQuota"]["autoStop"] = json!(mail.auto_stop_at_limit);
@@ -81,7 +87,7 @@ pub fn apply_email_allowance(body: &mut Value, max: i64) {
 /// email allowances, billing metadata, and protected mail configuration.
 pub fn apply_plan_access(body: &mut Value, plan: &Plan) {
     let host = plan.host_settings("", "");
-    for name in ["staff", "customIntegrations", "limitSocialWeb", "limitCustomFields", "limitStripeConnect", "limitAnalytics"] {
+    for name in ["staff", "storage", "customIntegrations", "limitSocialWeb", "limitCustomFields", "limitStripeConnect", "limitAnalytics"] {
         if let Some(restriction) = host["limits"].get(name) {
             body["hostSettings"]["limits"][name] = restriction.clone();
         } else if let Some(limits) = body["hostSettings"]["limits"].as_object_mut() {

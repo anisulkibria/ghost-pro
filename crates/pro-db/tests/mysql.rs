@@ -168,10 +168,10 @@ mysql_test!(every_table_decodes_the_values_it_stores, |pool| {
 
     // jobs: payload and last_error.
     let job_id =
-        pro_db::jobs::enqueue(&pool, "verify_domain", Some(&tenant.id), serde_json::json!({"a": 1}))
+        pro_db::jobs::enqueue(&pool, "backup_tenant", Some(&tenant.id), serde_json::json!({"a": 1}))
             .await
             .unwrap();
-    let claimed = pro_db::jobs::claim(&pool).await.unwrap().expect("a queued job");
+    let claimed = pro_db::jobs::claim(&pool, pro_db::jobs::Lane::Work).await.unwrap().expect("a queued job");
     assert_eq!(claimed.id, job_id);
     // Stored as a string and parsed back, so this proves both the decode and
     // that the round trip produced valid JSON rather than a blob of bytes.
@@ -233,6 +233,50 @@ mysql_test!(a_large_webhook_payload_round_trips, |pool| {
         "the payload was truncated differently than MAX_PAYLOAD_CHARS promises"
     );
     assert!(stored.chars().all(|c| c == 'x'));
+});
+
+// The widest certificate the edge accepts has to come back as text, and the
+// two texts beside it have to fit in the same row.
+mysql_test!(a_certificate_round_trips, |pool| {
+    use pro_db::certificates as c;
+    let (chain, key) = ("c".repeat(c::MAX_CHAIN), "k".repeat(8000));
+    c::save(&pool, c::Ready {
+        hostname: "shop.example.com",
+        source: c::UPLOADED,
+        chain_pem: &chain,
+        key_sealed: &key,
+        names: "shop.example.com",
+        issuer: "Société Générale de Confiance",
+        not_before: "2026-01-01T00:00:00Z",
+        not_after: "2027-01-01T00:00:00Z",
+    }).await.unwrap();
+    let back = c::find(&pool, "shop.example.com", c::UPLOADED).await.unwrap().unwrap();
+    assert_eq!((back.chain_pem.len(), back.key_sealed.len()), (c::MAX_CHAIN, 8000));
+    assert_eq!(back.issuer, "Société Générale de Confiance");
+    c::failed(&pool, "shop.example.com", "no DNS").await.unwrap();
+    assert_eq!(c::all(&pool).await.unwrap().len(), 2, "one per source");
+});
+
+// The copies' own queries: a join, a DISTINCT count and a correlated EXISTS.
+mysql_test!(backup_copies_are_tracked, |pool| {
+    use pro_db::backups as b;
+    let account = pro_db::accounts::create(&pool, "b@example.com", "B", "h").await.unwrap();
+    let t = pro_db::tenants::create(&pool, &account.id, "b", "B", "starter", "2026-01-01T00:00:00Z", 21000, 21010).await.unwrap();
+    pro_db::tenants::set_status(&pool, &t.id, pro_core::TenantStatus::Active).await.unwrap();
+    let one = b::record(&pool, &t.id, "/x.zip", 5, "auto").await.unwrap();
+    assert_eq!(b::uncopied(&pool, "2026-01-01T00:00:00Z").await.unwrap().len(), 1);
+    b::copy_failed(&pool, &one.id, "no answer").await.unwrap();
+    assert_eq!(b::copy_health(&pool).await.unwrap(), (0, 1, Some("no answer".into())));
+    b::copied(&pool, &one.id, "sites/x").await.unwrap();
+    assert_eq!(b::copy_health(&pool).await.unwrap().0, 1);
+    assert!(b::expired_copies(&pool, "2099-01-01T00:00:00Z").await.unwrap().is_empty(), "the last copy stays");
+    let id = b::record_platform(&pool, "/p.zip", 9).await.unwrap();
+    b::platform_copy(&pool, &id, Ok("platform/p")).await.unwrap();
+    assert!(b::platform(&pool).await.unwrap()[0].remote_at.is_some());
+    // And waking: an empty time first, then the soonest.
+    assert_eq!(pro_db::tenants::due_to_wake(&pool, chrono::Utc::now()).await.unwrap(), [t.id.clone()]);
+    pro_db::tenants::set_next_wake(&pool, &t.id, Some(chrono::Utc::now() + chrono::Duration::hours(1))).await.unwrap();
+    assert!(pro_db::tenants::due_to_wake(&pool, chrono::Utc::now()).await.unwrap().is_empty());
 });
 
 // A duplicate key must read as a conflict, not as an internal error.

@@ -112,7 +112,7 @@ async fn build_and_start(
     };
 
     mail.validate_managed()?;
-    let mut body = config_file::build(
+    let body = config_file::build(
         &config.tenant_url(&tenant.slug),
         tenant.port,
         new.plan,
@@ -122,16 +122,6 @@ async fn build_and_start(
         &config_file::database_block(creds.as_ref()),
     );
 
-    // Bootstrap config: the `customIntegrations` flag is lifted for the site's
-    // first moments, because the platform's own integration — the key it will
-    // sample usage with forever after — is created in that window, and a
-    // custom plan that withholds integrations from the *customer* must not
-    // withhold them from the host. The plan is applied in full below, which
-    // rewrites the config and restarts the site; what this relaxes is one key
-    // for the length of a setup, on a site nobody knows exists yet.
-    if let Some(limits) = body["hostSettings"]["limits"].as_object_mut() {
-        limits.remove("customIntegrations");
-    }
     config_file::write(&dir, &config.tenants.env, &body).await?;
 
     // Boots, runs its migrations, and binds its port.
@@ -139,29 +129,6 @@ async fn build_and_start(
 
     complete_vuuut_setup(tenant.port, new).await?;
 
-    // While the owner's credentials are still in hand from setup, mint the
-    // platform's own long-lived way in: a custom integration whose admin key
-    // is kept in the control plane. After this returns, the credentials are
-    // forgotten and the key is the only access.
-    match create_platform_integration(tenant.port, new).await {
-        Ok((key_id, secret)) => {
-            pro_db::tenants::set_platform_key(pool, &tenant.id, Some(&key_id), Some(&secret)).await?;
-        }
-        Err(e) => {
-            // Not fatal: the site works, and only the platform's usage
-            // sampling misses out. Logged loudly because it should not
-            // quietly become the norm.
-            tracing::warn!(
-                "could not create the platform integration on {}: {e}",
-                tenant.slug
-            );
-        }
-    }
-
-    // The plan in full, restoring whatever bootstrap lifted. Runs whether or
-    // not the integration was created, so a site never ends its setup
-    // carrying the relaxed config.
-    apply_plan(pool, config, supervisor, tenant, new.plan).await?;
     Ok(())
 }
 
@@ -272,94 +239,6 @@ async fn complete_vuuut_setup(port: u16, new: &NewSite<'_>) -> Result<()> {
 
     let body = response.text().await.unwrap_or_default();
     Err(ProError::Internal(format!("site setup failed ({status}): {body}")))
-}
-
-/// Create the platform's integration on a freshly set-up site, and return
-/// its admin API key.
-///
-/// Two calls with the owner's session, made once in the site's life: sign in,
-/// then add a custom integration named for the platform. The response carries
-/// the integration's keys, and the admin one is what comes back. This is the
-/// same mechanism a customer would use to wire up Zapier, which is the point:
-/// the platform's access is exactly as powerful and exactly as revocable as
-/// any other integration's.
-async fn create_platform_integration(
-    port: u16,
-    new: &NewSite<'_>,
-) -> Result<(String, String)> {
-    let base = format!("http://127.0.0.1:{port}/vuuut/api/admin");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(ProError::internal)?;
-
-    let login = client
-        .post(format!("{base}/session/"))
-        .json(&serde_json::json!({
-            "email": new.owner_email,
-            "password": new.owner_password,
-        }))
-        .send()
-        .await
-        .map_err(|e| ProError::internal(e))?;
-    if !login.status().is_success() {
-        return Err(ProError::Internal(format!(
-            "could not sign in to the new site to create the platform integration ({})",
-            login.status()
-        )));
-    }
-    let cookie = login
-        .headers()
-        .get(reqwest::header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            ProError::Internal("the new site's sign-in returned no session".into())
-        })?
-        .to_string();
-
-    let created = client
-        .post(format!("{base}/integrations/"))
-        .header(reqwest::header::COOKIE, &cookie)
-        .json(&serde_json::json!({
-            "integrations": [{
-                // A literal, like the name it replaced. It should really
-                // follow `platform.name`, so an operator who rebrands does
-                // not leave our name inside their customers' sites — but
-                // `NewSite` does not carry the setting, and only newly
-                // provisioned sites would pick it up anyway.
-                "name": "Vuuut platform",
-                "description": "Managed hosting. Usage figures and health checks. \
-Deleting this revokes the platform's access to this site.",
-            }]
-        }))
-        .send()
-        .await
-        .map_err(ProError::internal)?;
-    if !created.status().is_success() {
-        let body = created.text().await.unwrap_or_default();
-        return Err(ProError::Internal(format!(
-            "creating the platform integration failed: {body}"
-        )));
-    }
-
-    let body: serde_json::Value = created.json().await.map_err(ProError::internal)?;
-    let key = body["integrations"][0]["api_keys"]
-        .as_array()
-        .and_then(|keys| {
-            keys.iter()
-                .find(|k| k["type"] == "admin")
-                .cloned()
-        })
-        .ok_or_else(|| {
-            ProError::Internal("the integration was created without an admin key".into())
-        })?;
-    let id = key["id"].as_str().ok_or_else(|| {
-        ProError::Internal("the integration's admin key has no id".into())
-    })?;
-    let secret = key["secret"].as_str().ok_or_else(|| {
-        ProError::Internal("the integration's admin key has no secret".into())
-    })?;
-    Ok((id.to_string(), secret.to_string()))
 }
 
 /// Rewrite a tenant's `hostSettings` for a new plan, and restart it.
@@ -536,6 +415,27 @@ pub async fn restore_site(
     }
     supervisor.stop(&tenant.id).await?;
     crate::backup::unpack(archive, &dir).await?;
+
+    // A site on MySQL: its database was dropped with it, or this is another
+    // server altogether. A fresh one, and the archive's rows into it.
+    let dump = dir.join(crate::backup::SQL_DUMP);
+    if dump.exists() {
+        let store = config.tenant_store()?;
+        if matches!(store, pro_core::TenantStore::SqliteFile) {
+            return Err(ProError::Config(
+                "this backup is of a site on MySQL, and this platform keeps its sites in SQLite. \
+                 Set database.tenantUrl to restore it"
+                    .into(),
+            ));
+        }
+        let creds = crate::tenant_db::create(&store, &tenant.id).await?;
+        crate::backup::load_mysql(&creds, &dump).await?;
+        config_file::update(&dir, &config.tenants.env, |body| {
+            body["database"] = config_file::database_block(Some(&creds));
+        })
+        .await?;
+        tokio::fs::remove_file(&dump).await?;
+    }
     Ok(())
 }
 

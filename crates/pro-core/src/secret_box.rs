@@ -79,6 +79,27 @@ impl SecretBox {
     }
 }
 
+/// The secret one site shares with the platform, and with no other site.
+///
+/// Worked out from the credential key instead of being stored, so there is
+/// nothing to leak from the database and nothing to keep in step. The prefix
+/// keeps it from ever being read as a number.
+pub fn site_secret(data_dir: &Path, tenant_id: &str) -> Result<String> {
+    let path = data_dir.join(KEY_FILE);
+    let key = match std::fs::read(&path) {
+        Ok(key) => key,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match create_key(&path) {
+            Ok(key) => key,
+            // Two sites starting at once on a new platform: the other made it.
+            Err(_) => std::fs::read(&path)?,
+        },
+        Err(e) => return Err(ProError::internal(format!("{}: {e}", path.display()))),
+    };
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
+    let tag = ring::hmac::sign(&key, format!("site:{tenant_id}").as_bytes());
+    Ok(format!("vp_{}", hex::encode(tag.as_ref())))
+}
+
 fn create_key(path: &PathBuf) -> Result<Vec<u8>> {
     let mut key = vec![0u8; 32];
     SystemRandom::new()
@@ -146,5 +167,15 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn each_site_has_its_own_secret_and_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("pro-site-secret-{}", crate::ids::object_id()));
+        let a = site_secret(&dir, "a").unwrap();
+        assert_eq!(a, site_secret(&dir, "a").unwrap());
+        assert_ne!(a, site_secret(&dir, "b").unwrap());
+        assert!(a.len() > 32 && a.starts_with("vp_"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

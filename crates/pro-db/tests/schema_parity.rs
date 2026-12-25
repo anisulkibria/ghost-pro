@@ -237,7 +237,8 @@ fn the_mysql_schema_has_no_unreadable_integer_columns() {
 }
 
 /// Every `VARCHAR` in a table has to fit MySQL's 65,535-byte row limit, and
-/// `utf8mb4` charges four bytes per declared character.
+/// `utf8mb4` charges four bytes per declared character. A table declared
+/// `CHARSET=ascii` is charged one, except for columns that say `utf8mb4`.
 ///
 /// Exceeding it is a migration-time error, so this only turns a failed deploy
 /// into a failed test — but that is the difference between finding out now and
@@ -250,6 +251,12 @@ fn no_mysql_table_exceeds_the_row_size_limit() {
     // Re-walk the DDL, summing declared VARCHAR widths per table.
     let mut current: Option<String> = None;
     let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    let ascii: Vec<String> = sql
+        .split("CREATE TABLE")
+        .skip(1)
+        .filter(|ddl| ddl.split(';').next().unwrap_or("").contains("CHARSET=ascii"))
+        .map(|ddl| ddl.split('(').next().unwrap_or("").trim().trim_matches('`').to_string())
+        .collect();
     for line in sql.lines() {
         let trimmed = line.trim();
         if let Some(at) = trimmed.find("CREATE TABLE") {
@@ -263,7 +270,8 @@ fn no_mysql_table_exceeds_the_row_size_limit() {
                 let after = &trimmed[open + "VARCHAR(".len()..];
                 if let Some(close) = after.find(')') {
                     if let Ok(n) = after[..close].parse::<usize>() {
-                        *totals.entry(table.clone()).or_default() += n * 4;
+                        *totals.entry(table.clone()).or_default() +=
+                            if ascii.contains(table) && !trimmed.contains("utf8mb4") { n } else { n * 4 };
                     }
                 }
             }

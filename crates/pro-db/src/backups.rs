@@ -15,13 +15,31 @@ use crate::Db;
 pub struct Backup {
     pub id: String,
     pub tenant_id: String,
-    /// Absolute path of the zip on this machine.
+    /// Absolute path of the zip on this machine, or empty once only the copy
+    /// away from it is left.
     pub path: String,
     pub size_bytes: i64,
     /// Why it was taken: `manual`, `auto` (nightly) or `pre_delete`.
     pub reason: String,
     pub created_at: String,
+    /// Its name in the bucket, once copied there.
+    pub remote_key: Option<String>,
+    pub remote_at: Option<String>,
+    /// Why the last attempt to copy it did not work.
+    pub remote_error: Option<String>,
 }
+
+impl Backup {
+    pub fn is_here(&self) -> bool {
+        !self.path.is_empty()
+    }
+    pub fn is_away(&self) -> bool {
+        self.remote_at.is_some()
+    }
+}
+
+const COLS: &str =
+    "id, tenant_id, path, size_bytes, reason, created_at, remote_key, remote_at, remote_error";
 
 /// A human label for a backup's `reason`, for the tables both panels show.
 pub fn reason_label(reason: &str) -> &'static str {
@@ -71,8 +89,7 @@ pub async fn list_for_tenant(
     // orders identically, so whichever rows this call shows are exactly the
     // ones pruning keeps.
     sqlx::query_as(&format!(
-        "SELECT id, tenant_id, path, size_bytes, reason, created_at \
-         FROM backups WHERE tenant_id = ? ORDER BY created_at DESC, id DESC LIMIT {limit}"
+        "SELECT {COLS} FROM backups WHERE tenant_id = ? ORDER BY created_at DESC, id DESC LIMIT {limit}"
     ))
     .bind(tenant_id)
     .fetch_all(pool)
@@ -82,10 +99,7 @@ pub async fn list_for_tenant(
 
 /// One archive by id — the lookup behind a download or restore.
 pub async fn get(pool: &Db, id: &str) -> Result<Backup> {
-    sqlx::query_as(
-        "SELECT id, tenant_id, path, size_bytes, reason, created_at \
-         FROM backups WHERE id = ?",
-    )
+    sqlx::query_as(&format!("SELECT {COLS} FROM backups WHERE id = ?"))
     .bind(id)
     .fetch_optional(pool)
     .await
@@ -120,7 +134,7 @@ pub async fn take_pruned(
     // `skip_first` is "every row after the offset", which SQLite spells with a
     // negative limit and MySQL refuses.
     sqlx::query_as(&format!(
-        "SELECT id, path FROM backups WHERE tenant_id = ? \
+        "SELECT id, path FROM backups WHERE tenant_id = ? AND path <> '' \
          ORDER BY created_at DESC, id DESC {}",
         crate::dialect::skip_first()
     ))
@@ -129,6 +143,156 @@ pub async fn take_pruned(
     .fetch_all(pool)
     .await
     .map_err(|e| ProError::Db(e.to_string()))
+}
+
+fn db<T>(r: std::result::Result<T, sqlx::Error>) -> Result<T> {
+    r.map_err(|e| ProError::Db(e.to_string()))
+}
+
+/// The local file is gone and the copy away from here is not.
+pub async fn forget_local(pool: &Db, id: &str) -> Result<()> {
+    db(sqlx::query("UPDATE backups SET path = '' WHERE id = ?").bind(id).execute(pool).await).map(|_| ())
+}
+
+pub async fn copied(pool: &Db, id: &str, key: &str) -> Result<()> {
+    db(sqlx::query("UPDATE backups SET remote_key = ?, remote_at = ?, remote_error = NULL WHERE id = ?")
+        .bind(key)
+        .bind(pro_core::now_iso())
+        .bind(id)
+        .execute(pool)
+        .await)
+    .map(|_| ())
+}
+
+pub async fn copy_failed(pool: &Db, id: &str, error: &str) -> Result<()> {
+    db(sqlx::query("UPDATE backups SET remote_error = ? WHERE id = ?")
+        .bind(error.chars().take(1000).collect::<String>())
+        .bind(id)
+        .execute(pool)
+        .await)
+    .map(|_| ())
+}
+
+/// A copy found in the bucket that this database had not heard of.
+pub async fn record_away(pool: &Db, tenant_id: &str, key: &str) -> Result<String> {
+    let backup = record(pool, tenant_id, "", 0, "auto").await?;
+    copied(pool, &backup.id, key).await?;
+    Ok(backup.id)
+}
+
+/// The copy away from here was deleted.
+pub async fn forget_remote(pool: &Db, id: &str) -> Result<()> {
+    db(sqlx::query("UPDATE backups SET remote_key = NULL, remote_at = NULL WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await)
+    .map(|_| ())
+}
+
+/// Backups taken since `since` with no copy away from here yet.
+pub async fn uncopied(pool: &Db, since: &str) -> Result<Vec<Backup>> {
+    db(sqlx::query_as(&format!(
+        "SELECT {COLS} FROM backups WHERE remote_at IS NULL AND path <> '' AND created_at >= ? \
+         ORDER BY created_at"
+    ))
+    .bind(since)
+    .fetch_all(pool)
+    .await)
+}
+
+/// Copies older than `before` that may go. The newest copy of a site that
+/// still exists stays however old it is: a site nobody backs up any more is
+/// the one whose last copy matters.
+pub async fn expired_copies(pool: &Db, before: &str) -> Result<Vec<Backup>> {
+    let cols = COLS.split(", ").map(|c| format!("b.{c}")).collect::<Vec<_>>().join(", ");
+    db(sqlx::query_as(&format!(
+        "SELECT {cols} FROM backups b JOIN tenants t ON t.id = b.tenant_id \
+         WHERE b.remote_at IS NOT NULL AND b.created_at < ? \
+           AND (t.status = 'deleted' OR EXISTS (SELECT 1 FROM backups n \
+             WHERE n.tenant_id = b.tenant_id AND n.remote_at IS NOT NULL AND n.created_at > b.created_at))"
+    ))
+    .bind(before)
+    .fetch_all(pool)
+    .await)
+}
+
+/// How the copies are going, for the owner: how many sites have one from the
+/// last two days, out of how many there are, and the last thing that failed.
+pub async fn copy_health(pool: &Db) -> Result<(i64, i64, Option<String>)> {
+    let sites: i64 =
+        db(sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE status = 'active'").fetch_one(pool).await)?;
+    let safe: i64 = db(sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT b.tenant_id) FROM backups b JOIN tenants t ON t.id = b.tenant_id \
+         WHERE t.status = 'active' AND b.remote_at IS NOT NULL AND b.created_at >= ?",
+    )
+    .bind(pro_core::days_from_now(-2))
+    .fetch_one(pool)
+    .await)?;
+    let error: Option<String> = db(sqlx::query_scalar(
+        "SELECT remote_error FROM backups WHERE remote_at IS NULL AND remote_error IS NOT NULL \
+         AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(pro_core::days_from_now(-2))
+    .fetch_optional(pool)
+    .await)?;
+    Ok((safe, sites, error))
+}
+
+// ---------------------------------------------------------------------------
+// The platform's own
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PlatformBackup {
+    pub id: String,
+    pub path: String,
+    pub size_bytes: i64,
+    pub created_at: String,
+    pub remote_key: Option<String>,
+    pub remote_at: Option<String>,
+    pub remote_error: Option<String>,
+}
+
+const PLATFORM_COLS: &str = "id, path, size_bytes, created_at, remote_key, remote_at, remote_error";
+
+pub async fn record_platform(pool: &Db, path: &str, size_bytes: i64) -> Result<String> {
+    let id = pro_core::ids::object_id();
+    db(sqlx::query("INSERT INTO platform_backups (id, path, size_bytes, created_at) VALUES (?, ?, ?, ?)")
+        .bind(&id)
+        .bind(path)
+        .bind(size_bytes)
+        .bind(pro_core::now_iso())
+        .execute(pool)
+        .await)?;
+    Ok(id)
+}
+
+/// Newest first.
+pub async fn platform(pool: &Db) -> Result<Vec<PlatformBackup>> {
+    db(sqlx::query_as(&format!(
+        "SELECT {PLATFORM_COLS} FROM platform_backups ORDER BY created_at DESC, id DESC"
+    ))
+    .fetch_all(pool)
+    .await)
+}
+
+pub async fn platform_copy(pool: &Db, id: &str, outcome: std::result::Result<&str, &str>) -> Result<()> {
+    let (key, at, error) = match outcome {
+        Ok(key) => (Some(key.to_string()), Some(pro_core::now_iso()), None),
+        Err(e) => (None, None, Some(e.chars().take(1000).collect::<String>())),
+    };
+    db(sqlx::query("UPDATE platform_backups SET remote_key = ?, remote_at = ?, remote_error = ? WHERE id = ?")
+        .bind(key)
+        .bind(at)
+        .bind(error)
+        .bind(id)
+        .execute(pool)
+        .await)
+    .map(|_| ())
+}
+
+pub async fn remove_platform(pool: &Db, id: &str) -> Result<()> {
+    db(sqlx::query("DELETE FROM platform_backups WHERE id = ?").bind(id).execute(pool).await).map(|_| ())
 }
 
 /// Remove one row, once its file is gone.
@@ -229,5 +393,37 @@ mod tests {
     fn reason_labels_read_well() {
         assert_eq!(reason_label("pre_delete"), "Before deletion");
         assert_eq!(reason_label("anything-else"), "Backup");
+    }
+
+    #[tokio::test]
+    async fn old_copies_go_and_the_last_one_stays() {
+        let pool = pool().await;
+        let old = seed(&pool, "t1", "auto", "2026-01-01T00:00:00Z").await;
+        let newer = seed(&pool, "t1", "auto", "2026-02-01T00:00:00Z").await;
+        for b in [&old, &newer] {
+            copied(&pool, &b.id, &format!("sites/{}.vbk", b.id)).await.unwrap();
+        }
+        let ids = |rows: Vec<Backup>| rows.into_iter().map(|b| b.id).collect::<Vec<_>>();
+        assert_eq!(ids(expired_copies(&pool, "2026-06-01T00:00:00Z").await.unwrap()), [old.id.clone()]);
+
+        // A deleted site keeps nothing past its time.
+        crate::tenants::mark_deleted(&pool, "t1").await.unwrap();
+        assert_eq!(expired_copies(&pool, "2026-06-01T00:00:00Z").await.unwrap().len(), 2);
+
+        // Once only the copy is left it is not pruned again as a local file.
+        forget_local(&pool, &old.id).await.unwrap();
+        assert_eq!(take_pruned(&pool, "t1", 0).await.unwrap().len(), 1);
+        assert!(!get(&pool, &old.id).await.unwrap().is_here());
+    }
+
+    #[tokio::test]
+    async fn uncopied_backups_are_found_again() {
+        let pool = pool().await;
+        let a = seed(&pool, "t1", "auto", "2026-02-01T00:00:00Z").await;
+        copy_failed(&pool, &a.id, "no answer").await.unwrap();
+        assert_eq!(uncopied(&pool, "2026-01-30T00:00:00Z").await.unwrap().len(), 1);
+        copied(&pool, &a.id, "k").await.unwrap();
+        assert!(uncopied(&pool, "2026-01-30T00:00:00Z").await.unwrap().is_empty());
+        assert!(get(&pool, &a.id).await.unwrap().remote_error.is_none());
     }
 }

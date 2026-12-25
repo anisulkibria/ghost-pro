@@ -448,6 +448,7 @@ async fn create_site_inner(
 
     // The edge caches hostname lookups, and this tenant's subdomain is new.
     state.hosts.invalidate_all();
+    state.certs.nudge.notify_one();
 
     pro_db::audit::record(
         &state.db,
@@ -922,7 +923,7 @@ creating a site.</p>"#
 /// is that promise being kept. A handful are kept, oldest pruned first, so
 /// "recent" here is all there is.
 async fn backups_section(state: &AppState, tenant: &Tenant) -> Result<String> {
-    let backups = pro_db::backups::list_for_tenant(&state.db, &tenant.id, 5).await?;
+    let backups = pro_db::backups::list_for_tenant(&state.db, &tenant.id, 14).await?;
 
     let rows = if backups.is_empty() {
         view::empty_row(

@@ -81,6 +81,8 @@ async fn build_platform(billing: serde_json::Value) -> Platform {
         supervisor,
         hosts,
         forwarder: pro_proxy::Forwarder::new(),
+        throttle: Arc::new(pro_web::throttle::Throttle::default()),
+        certs: Arc::new(pro_certs::CertStore::default()),
     };
     Platform { state, dir }
 }
@@ -1174,6 +1176,114 @@ async fn payment_first_without_a_usable_provider_builds_nothing() {
     );
 }
 
+/// A trial granted by the platform has no provider id. Ending it used to
+/// insert a second row and leave the first `trialing`, so every hourly pass
+/// added another and emailed the customer again.
+#[tokio::test]
+async fn an_expired_trial_ends_once() {
+    let p = platform().await;
+    let (account, tenant) = p.seed().await;
+    let state = &p.state;
+    let trial = pro_db::subscriptions::upsert(
+        &state.db,
+        pro_db::subscriptions::Upsert {
+            account_id: &account.id,
+            tenant_id: Some(&tenant.id),
+            plan_slug: Some("starter"),
+            provider: "manual",
+            status: Some("trialing"),
+            trial_ends_at: Some(&pro_core::days_from_now(-1)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    pro_web::worker::housekeeping_pass(state).await.unwrap();
+    let first = pro_db::subscriptions::list_for_account(&state.db, &account.id).await.unwrap();
+    pro_web::worker::housekeeping_pass(state).await.unwrap();
+    let second = pro_db::subscriptions::list_for_account(&state.db, &account.id).await.unwrap();
+
+    assert_eq!(first.len(), 1, "no second row");
+    assert_eq!(first[0].id, trial.id);
+    assert_eq!(first[0].status, "past_due");
+    assert_eq!(first[0].plan_slug, "starter");
+    assert!(first[0].past_due_since.is_some(), "the grace period has started");
+    assert_eq!(second.len(), 1, "a later pass adds nothing");
+    assert_eq!(second[0].updated_at, first[0].updated_at, "and changes nothing");
+}
+
+/// A trial on a site that is gone is closed quietly, not chased for payment.
+#[tokio::test]
+async fn a_trial_on_a_deleted_site_is_closed() {
+    let p = platform().await;
+    let (account, tenant) = p.seed().await;
+    let state = &p.state;
+    pro_db::subscriptions::upsert(
+        &state.db,
+        pro_db::subscriptions::Upsert {
+            account_id: &account.id,
+            tenant_id: Some(&tenant.id),
+            plan_slug: Some("starter"),
+            provider: "manual",
+            status: Some("trialing"),
+            trial_ends_at: Some(&pro_core::days_from_now(-1)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    pro_db::tenants::mark_deleted(&state.db, &tenant.id).await.unwrap();
+
+    pro_web::worker::housekeeping_pass(state).await.unwrap();
+    let subs = pro_db::subscriptions::list_for_account(&state.db, &account.id).await.unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].status, "expired");
+}
+
+/// A local install often holds real SMTP details. It must not write to real
+/// customers by itself; the live platform must.
+#[tokio::test]
+async fn only_a_public_platform_sends_notices() {
+    let p = platform().await;
+    assert!(!p.state.sends_notices(), "{HOST} is this machine");
+
+    let mut config = (*p.state.config).clone();
+    config.url = "https://pro.example.com".into();
+    let mut state = p.state.clone();
+    state.config = Arc::new(config);
+    assert!(state.sends_notices(), "a public address sends them");
+}
+
+/// Revenue counts money: not trials, late payers or sites nobody pays for.
+#[tokio::test]
+async fn revenue_counts_only_paid_subscriptions() {
+    let p = platform().await;
+    let (account, _) = p.seed().await;
+    for (provider, id, status) in [
+        ("polar", Some("a"), "active"),
+        ("polar", Some("b"), "trialing"),
+        ("polar", Some("c"), "past_due"),
+        ("manual", None, "active"),
+    ] {
+        pro_db::subscriptions::upsert(
+            &p.state.db,
+            pro_db::subscriptions::Upsert {
+                account_id: &account.id,
+                plan_slug: Some("starter"),
+                provider,
+                provider_subscription_id: id,
+                status: Some(status),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let paying = pro_db::subscriptions::paying_by_plan(&p.state.db).await.unwrap();
+    assert_eq!(paying, vec![("starter".to_string(), 1)]);
+}
+
 /// A tiny temporary directory, so these tests leave nothing behind.
 mod tempdir {
     use std::path::{Path, PathBuf};
@@ -1182,10 +1292,9 @@ mod tempdir {
 
     impl Dir {
         pub fn new() -> Self {
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            // Not the clock: two tests starting together read the same time, and the
+            // first to finish deleted the other's directory.
+            let unique = pro_core::ids::object_id();
             let path = std::env::temp_dir().join(format!("pro-billing-test-{unique}"));
             std::fs::create_dir_all(&path).unwrap();
             Dir(path)

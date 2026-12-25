@@ -31,6 +31,9 @@ pub fn db_path(tenant_dir: &Path) -> &'static str {
 /// while *writing* one is internal. Reading is the only case a caller can
 /// cause, so that distinction is made at the two call sites that matter and
 /// this is the generic fallback.
+/// Where the database is in an archive of a site that keeps it on a server.
+pub const SQL_DUMP: &str = "database.sql";
+
 trait ZipExt<T> {
     fn zip_err(self) -> Result<T>;
 }
@@ -52,6 +55,7 @@ fn is_excluded(rel: &Path) -> bool {
     s.ends_with("-wal")
         || s.ends_with("-shm")
         || s.ends_with(".tmp")
+        || s == ".vuuut.pid"
         || s.starts_with(".config.")
         // A nested archive would make each backup contain the last.
         || s.starts_with("backups/")
@@ -103,8 +107,8 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
                 continue;
             }
             zip.start_file(&name, options).zip_err()?;
-            let mut bytes = std::fs::read(entry.path())?;
             if rel.components().count() == 1 && name.starts_with("config.") && name.ends_with(".json") {
+                let mut bytes = std::fs::read(entry.path())?;
                 let mut config: serde_json::Value = serde_json::from_slice(&bytes)?;
                 let managed = config.get_mut("hostSettings").and_then(serde_json::Value::as_object_mut)
                     .map(|host| {let mail=host.remove("managedMail").is_some(); let click=host.contains_key("click"); if click {host.insert("click".into(),serde_json::json!({"disabled":true}));} mail || click}).unwrap_or(false);
@@ -112,8 +116,11 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
                 // lives in the tenant DB, never in this generated config.
                 let inherited = config.as_object_mut().and_then(|c| c.remove("mail")).is_some();
                 if managed || inherited { bytes = serde_json::to_vec_pretty(&config)?; }
+                zip.write_all(&bytes)?;
+            } else {
+                // Copied, not read whole: a site can hold a film.
+                std::io::copy(&mut std::fs::File::open(entry.path())?, &mut zip)?;
             }
-            zip.write_all(&bytes)?;
         }
         // Symlinks are skipped rather than followed, so an archive cannot
         // reach outside the tenant's tree.
@@ -121,13 +128,151 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
 
     if let Some(snapshot) = db_snapshot {
         if snapshot.exists() {
-            zip.start_file(db_path, options).zip_err()?;
-            zip.write_all(&std::fs::read(snapshot)?)?;
+            let name = if snapshot.extension().is_some_and(|x| x == "sql") { SQL_DUMP } else { db_path };
+            zip.start_file(name, options.large_file(true)).zip_err()?;
+            std::io::copy(&mut std::fs::File::open(snapshot)?, &mut zip)?;
         }
     }
 
     let out = zip.finish().zip_err()?;
     Ok(out.metadata()?.len())
+}
+
+/// Copy a SQLite database that is in use to a file of its own.
+///
+/// `VACUUM INTO` rather than a file copy: a write in the middle of a copy
+/// leaves a file that opens and is wrong.
+pub async fn vacuum_into(db: &Path, into: &Path) -> Result<()> {
+    if let Some(parent) = into.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::str::FromStr;
+    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db.display()))
+        .map_err(|e| ProError::Db(e.to_string()))?
+        // Read-only: a backup must never be able to modify the live site.
+        .read_only(true);
+
+    let pool = sqlx::SqlitePool::connect_with(opts)
+        .await
+        .map_err(|e| ProError::Db(format!("opening {} for backup: {e}", db.display())))?;
+
+    let result = sqlx::query(&format!("VACUUM INTO '{}'", into.display().to_string().replace('\'', "''")))
+        .execute(&pool)
+        .await;
+    pool.close().await;
+    result.map_err(|e| ProError::Db(format!("snapshotting {}: {e}", db.display())))?;
+
+    Ok(())
+}
+
+/// Put a few named files into an archive only this account can read. For the
+/// platform's own backup, which has its keys in it.
+pub async fn pack_files(files: Vec<(String, PathBuf)>, dest: &Path) -> Result<u64> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let mut zip = zip::ZipWriter::new(open.open(&dest)?);
+        let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true);
+        for (name, path) in files {
+            zip.start_file(name, options).zip_err()?;
+            std::io::copy(&mut std::fs::File::open(path)?, &mut zip)?;
+        }
+        Ok(zip.finish().zip_err()?.metadata()?.len())
+    })
+    .await
+    .map_err(ProError::internal)?
+}
+
+/// Read an archive back from start to end. Every entry carries a checksum, so
+/// this finds a file that was written badly now, and not on the day it is
+/// needed.
+pub async fn verify(archive: &Path) -> Result<()> {
+    let archive = archive.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let bad = |e: String| ProError::Internal(format!("the backup cannot be read back: {e}"));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?).map_err(|e| bad(e.to_string()))?;
+        let mut has_database = false;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).map_err(|e| bad(e.to_string()))?;
+            let name = entry.name().to_string();
+            has_database |= name == SQL_DUMP || (name.starts_with("content/data/") && name.ends_with(".db"));
+            std::io::copy(&mut entry, &mut std::io::sink()).map_err(|e| bad(format!("{name}: {e}")))?;
+        }
+        if has_database { Ok(()) } else { Err(bad("it has no database in it".into())) }
+    })
+    .await
+    .map_err(ProError::internal)?
+}
+
+/// A copy of a site's database on a MySQL server, as SQL.
+///
+/// With MySQL's own tool: it knows every type and every quoting rule of the
+/// server it came with. `--single-transaction` reads the tables as they were
+/// at one moment without stopping anybody writing to them.
+pub async fn dump_mysql(connection: &serde_json::Value, into: &Path) -> Result<PathBuf> {
+    let text = |k: &str| connection[k].as_str().unwrap_or_default().to_string();
+    if let Some(parent) = into.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let out = tokio::process::Command::new("mysqldump")
+        .args(["--single-transaction", "--skip-lock-tables", "--no-tablespaces", "--routines", "--triggers"])
+        .arg(format!("--host={}", text("host")))
+        .arg(format!("--port={}", connection["port"].as_u64().unwrap_or(3306)))
+        .arg(format!("--user={}", text("user")))
+        .arg(format!("--result-file={}", into.display()))
+        .arg(text("database"))
+        // In the environment, where it is not on show in the process list.
+        .env("MYSQL_PWD", text("password"))
+        .output()
+        .await
+        .map_err(|e| ProError::Config(format!("mysqldump is needed to back up sites on MySQL: {e}")))?;
+    if !out.status.success() {
+        let _ = tokio::fs::remove_file(into).await;
+        return Err(ProError::Db(format!(
+            "mysqldump failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(into.to_path_buf())
+}
+
+/// Put a dump back into a site's database.
+pub async fn load_mysql(creds: &crate::tenant_db::Credentials, dump: &Path) -> Result<()> {
+    let out = tokio::process::Command::new("mysql")
+        .arg(format!("--host={}", creds.host))
+        .arg(format!("--port={}", creds.port))
+        .arg(format!("--user={}", creds.user))
+        .arg(&creds.database)
+        .env("MYSQL_PWD", &creds.password)
+        .stdin(std::fs::File::open(dump)?)
+        .output()
+        .await
+        .map_err(|e| ProError::Config(format!("the mysql client is needed to restore sites on MySQL: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(ProError::Db(format!("restoring the database failed: {}", String::from_utf8_lossy(&out.stderr).trim())))
+    }
+}
+
+/// Copy a site's database to a file of its own, wherever it is kept.
+///
+/// `scratch` is without an extension: the kind of copy decides it.
+pub async fn copy_database(tenant_dir: &Path, env: &str, scratch: &Path) -> Result<Option<PathBuf>> {
+    let config = crate::config_file::read(tenant_dir, env).await.unwrap_or_default();
+    if config["database"]["client"] == "mysql" {
+        return dump_mysql(&config["database"]["connection"], &scratch.with_extension("sql")).await.map(Some);
+    }
+    snapshot_database(tenant_dir, &scratch.with_extension("db")).await
 }
 
 /// Take a consistent copy of a tenant's database.
@@ -149,23 +294,7 @@ pub async fn snapshot_database(tenant_dir: &Path, into: &Path) -> Result<Option<
         tokio::fs::remove_file(into).await?;
     }
 
-    use sqlx::sqlite::SqliteConnectOptions;
-    use std::str::FromStr;
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db.display()))
-        .map_err(|e| ProError::Db(e.to_string()))?
-        // Read-only: a backup must never be able to modify the live site.
-        .read_only(true);
-
-    let pool = sqlx::SqlitePool::connect_with(opts)
-        .await
-        .map_err(|e| ProError::Db(format!("opening {} for backup: {e}", db.display())))?;
-
-    let result = sqlx::query(&format!("VACUUM INTO '{}'", into.display().to_string().replace('\'', "''")))
-        .execute(&pool)
-        .await;
-    pool.close().await;
-    result.map_err(|e| ProError::Db(format!("snapshotting {}: {e}", db.display())))?;
-
+    vacuum_into(&db, into).await?;
     Ok(Some(into.to_path_buf()))
 }
 

@@ -360,6 +360,43 @@ pub async fn active_by_plan(pool: &Db) -> Result<Vec<(String, i64)>> {
     .db_err()
 }
 
+/// Live subscriptions somebody is paying for, per plan. The basis of the
+/// revenue figure: a trial has paid nothing, a past-due one has stopped, and
+/// a `manual` row is a site no provider charges for.
+pub async fn paying_by_plan(pool: &Db) -> Result<Vec<(String, i64)>> {
+    sqlx::query_as(
+        "SELECT plan_slug, COUNT(*) FROM subscriptions \
+         WHERE status = 'active' AND provider <> 'manual' GROUP BY plan_slug",
+    )
+    .fetch_all(pool)
+    .await
+    .db_err()
+}
+
+/// End one trial, by its own id. `true` only for the call that ended it.
+///
+/// By id because a platform-granted trial has no provider subscription id,
+/// and [`upsert`] finds an existing row by that id alone: routed through
+/// there, the trial stayed `trialing` and every hourly pass added another
+/// row and sent the customer another email.
+///
+/// `past_due` starts the grace period; anything else simply closes the row.
+pub async fn end_trial(pool: &Db, id: &str, status: &str) -> Result<bool> {
+    let now = now_iso();
+    let done = sqlx::query(
+        "UPDATE subscriptions SET status = ?, past_due_since = ?, updated_at = ? \
+         WHERE id = ? AND status = 'trialing'",
+    )
+    .bind(status)
+    .bind((status == "past_due").then(|| now.clone()))
+    .bind(&now)
+    .bind(id)
+    .execute(pool)
+    .await
+    .db_err()?;
+    Ok(done.rows_affected() == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

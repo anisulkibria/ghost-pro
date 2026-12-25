@@ -14,6 +14,10 @@ pub struct AppState {
     pub supervisor: Arc<Supervisor>,
     pub hosts: Arc<HostRouter>,
     pub forwarder: Forwarder,
+    /// Every certificate the edge answers with.
+    pub certs: Arc<pro_certs::CertStore>,
+    /// Counts attempts on the forms anybody can reach.
+    pub throttle: Arc<crate::throttle::Throttle>,
 }
 
 impl AppState {
@@ -34,6 +38,39 @@ impl AppState {
     pub fn mailer(&self) -> Mailer {
         let live = self.live();
         Mailer::new(live.mail(), live.platform_name())
+    }
+
+    /// Where this visitor is, for counting attempts.
+    pub fn visitor_ip(
+        &self,
+        headers: &axum::http::HeaderMap,
+        client: crate::client_ip::ClientAddr,
+    ) -> Option<std::net::IpAddr> {
+        pro_proxy::client_ip(headers, client.0, self.config.ssl.behind_proxy)
+    }
+
+    /// Email a customer something nobody just asked for: a trial that ended, a
+    /// site that was hidden.
+    ///
+    /// Only from a platform on a public address. A local install often holds
+    /// real SMTP details and a copy of real customers, and its clock is as
+    /// good as the live one's, so it would send them the same messages about
+    /// sites that are not theirs. What a person asks for on the screen (a
+    /// confirmation link, a password reset) still goes out, because that is
+    /// how sign-up is tested locally.
+    pub async fn notify(&self, message: pro_mail::Message) {
+        if !self.sends_notices() {
+            tracing::info!("local install: not emailing a customer “{}”", message.subject);
+            return;
+        }
+        if let Err(e) = self.mailer().send(message).await {
+            tracing::warn!("could not email a customer: {e}");
+        }
+    }
+
+    /// Whether [`Self::notify`] sends anything here.
+    pub fn sends_notices(&self) -> bool {
+        !self.config.host_is_local()
     }
 
     pub fn platform_name(&self) -> String {

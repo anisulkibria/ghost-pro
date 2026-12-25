@@ -4,33 +4,12 @@ use serde_json::Value;
 
 pub(crate) async fn fetch(state: &AppState, tenant: &Tenant, wake: bool) -> Result<Value> {
     if wake {
-        state.supervisor.ensure_running(tenant).await?;
+        crate::sleep::wake(state, tenant).await?;
     }
-    let (Some(id), Some(secret)) = (&tenant.platform_key_id, &tenant.platform_key_secret) else {
-        return Err(ProError::Unavailable(
-            "This site has no platform integration key for email reporting.".into(),
-        ));
-    };
-    let token = crate::worker::mint_admin_token(id, secret)
-        .ok_or_else(|| ProError::Unavailable("The site's reporting key is invalid.".into()))?;
-    let response = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()
-        .map_err(ProError::internal)?.get(format!("http://127.0.0.1:{}/vuuut/api/admin/email_usage/",tenant.port))
-        .header("Authorization",format!("Ghost {token}")).send().await
-        .map_err(|_| ProError::Unavailable("Could not reach this site's email report. Check the site is running the current Vuuut binary.".into()))?;
-    if !response.status().is_success() {
-        return Err(ProError::Unavailable("This site's email report is unavailable. Update Vuuut and check the platform integration key.".into()));
+    let report = crate::site::status(state, tenant).await?.email_usage;
+    if !report["sent"].is_i64() {
+        return Err(ProError::Unavailable("The site sent no email report.".into()));
     }
-    let payload: Value = response
-        .json()
-        .await
-        .map_err(|_| ProError::Unavailable("The site returned an invalid email report.".into()))?;
-    let report = payload
-        .get("email_usage")
-        .filter(|v| v["sent"].is_i64())
-        .cloned()
-        .ok_or_else(|| {
-            ProError::Unavailable("The site returned an invalid email report.".into())
-        })?;
     pro_db::email_usage::record(&state.db, &tenant.id, &report).await?;
     Ok(report)
 }

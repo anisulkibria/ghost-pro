@@ -965,6 +965,24 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
 .settings-head .settings-back svg { transform: rotate(180deg); }
 .settings-editor .row { scroll-margin-top: 112px; }
 .settings-editor .row:target { background: color-mix(in srgb, var(--primary) 8%, transparent); }
+.rows.settings .textbox { width: min(300px, 40vw); }
+.rows.settings .textbox input { width: 100%; }
+@media (max-width: 760px) { .rows.settings .textbox { width: 100%; } }
+.ssl-upload { margin-top: 12px; }
+.ssl-upload > summary { display: flex; align-items: center; gap: 16px; cursor: pointer; list-style: none; }
+.ssl-upload > summary::-webkit-details-marker { display: none; }
+.ssl-upload > summary .body { flex: 1; }
+.ssl-upload > summary b { display: block; font-weight: 600; }
+.ssl-upload > summary .hint { display: block; margin-top: 2px; }
+.ssl-upload > summary > svg { width: 22px; height: 22px; flex: none; transition: transform .2s; }
+.ssl-upload[open] > summary > svg { transform: rotate(45deg); }
+.ssl-upload form { margin-top: 24px; }
+.ssl-upload textarea { font-family: var(--mono, ui-monospace, Menlo, monospace); font-size: 13px; }
+.ssl-file { margin: -6px 0 24px; font-size: 14px; }
+.ssl-file .hint { margin: 6px 0 0; }
+.ssl-file input { font-family: inherit; color: var(--on-surface-variant); max-width: 100%; }
+.ssl-file input::file-selector-button { font: inherit; font-size: 13px; font-weight: 600; color: var(--on-surface);
+  background: var(--sc-high); border: 0; border-radius: 100px; padding: 8px 16px; margin-right: 12px; cursor: pointer; }
 .settings-providers details { scroll-margin-top: 112px; }
 .settings-providers details + details, .settings-providers details[open] > .rows { border-top: 1px solid var(--outline-variant); }
 .settings-providers summary.row { cursor: pointer; flex-wrap: nowrap; align-items: center; }

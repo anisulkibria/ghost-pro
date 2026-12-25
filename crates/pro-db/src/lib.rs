@@ -48,6 +48,7 @@ pub mod accounts;
 mod click;
 pub mod audit;
 pub mod backups;
+pub mod certificates;
 pub mod dialect;
 pub mod dns_providers;
 pub mod domains;

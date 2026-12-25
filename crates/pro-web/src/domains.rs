@@ -439,58 +439,6 @@ fn dns_section(state: &AppState, panel: Panel, l: &DomainListing, setup: DnsSetu
     out
 }
 
-/// The certificate, as far as the platform can say without reading it.
-fn https_section(state: &AppState, panel: Panel, l: &DomainListing) -> String {
-    let d = &l.domain;
-    let ssl = &state.config.ssl;
-    let (icon, tint, title, detail): (&str, &str, &str, String) = if !state.config.public_tls() {
-        (
-            "lock",
-            "slate",
-            "HTTPS is not enabled",
-            "This platform serves plain HTTP, so there is no certificate to issue.".into(),
-        )
-    } else if !ssl.enabled {
-        (
-            "lock",
-            "blue",
-            "HTTPS is handled in front of the platform",
-            "Certificates are managed by the proxy or load balancer the platform runs behind."
-                .into(),
-        )
-    } else if d.status == DomainStatus::Active {
-        (
-            "lock",
-            "green",
-            "Certificate issued automatically",
-            "From Let's Encrypt, and renewed before it expires. There is nothing to do.".into(),
-        )
-    } else {
-        (
-            "clock",
-            "amber",
-            "Certificate pending",
-            "A certificate is requested automatically as soon as this domain points here."
-                .into(),
-        )
-    };
-    let staging = if panel == Panel::Console && ssl.enabled && ssl.staging {
-        view::banner(
-            BannerKind::Warn,
-            "<code>ssl.staging</code> is on: certificates come from Let's Encrypt's test CA and \
-             browsers will not trust them.",
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "{}{}{}",
-        view::section("HTTPS"),
-        staging,
-        view::rows(&view::row(icon, tint, title, &esc(&detail), ""))
-    )
-}
-
 /// Primary address and removal.
 fn manage_section(panel: Panel, l: &DomainListing, can_write: bool) -> String {
     let d = &l.domain;
@@ -576,6 +524,9 @@ async fn history_section(state: &AppState, panel: Panel, l: &DomainListing) -> R
             "domain.verified" => "Connected — DNS verified",
             "domain.primary_changed" => "Made the primary address",
             "domain.removed" => "Removed",
+            "domain.ssl_requested" => "SSL installation requested",
+            "domain.ssl_uploaded" => "Own certificate installed",
+            "domain.ssl_removed" => "Own certificate removed",
             other => other,
         };
         let who = if e.actor == "system" {
@@ -709,7 +660,13 @@ async fn detail_body(
     body.push_str("</div>");
 
     body.push_str(&dns_section(state, panel, l, setup));
-    body.push_str(&https_section(state, panel, l));
+    let base = panel.domain_href(&d.id);
+    // A customer's own certificate belongs on their own domain; the built-in
+    // address is the platform's.
+    let may_upload = panel == Panel::Console || d.kind == DomainKind::Custom;
+    body.push_str(
+        &crate::certificates::section(state, d, can_write.then_some(base.as_str()), may_upload).await?,
+    );
     body.push_str(&manage_section(panel, l, can_write));
     body.push_str(&history_section(state, panel, l).await?);
     if panel == Panel::Console {
@@ -1230,7 +1187,7 @@ async fn console_list_inner(
         head = view::page_head(
             "Domains",
             &format!("{} shown", view::number(listings.len() as i64)),
-            ""
+            r#"<a class="btn outlined" href="/owner/certificates">Certificates</a>"#
         ),
         status_tabs = view::seg_bar(&status_tabs),
         kind_tabs = view::seg_bar(&kind_tabs),

@@ -194,6 +194,106 @@ pub fn site_suspended(platform: &str, to: &str, name: &str, billing_url: &str) -
     }
 }
 
+/// A site is running out of storage, or has.
+#[allow(clippy::too_many_arguments)]
+pub fn storage_filling(
+    platform: &str,
+    to: &str,
+    name: &str,
+    site: &str,
+    used: &str,
+    limit: &str,
+    full: bool,
+    link: &str,
+) -> Message {
+    let title = if full { format!("{site} has run out of storage") } else { format!("{site} is running out of storage") };
+    let after = if full {
+        "The site keeps working, but nothing new can be uploaded."
+    } else {
+        "When it is full, the site keeps working but nothing new can be uploaded."
+    };
+    let body = format!("It uses {used} of the {limit} in your plan. {after} Delete files you no longer need, or move to a larger plan.");
+    Message {
+        to: to.into(),
+        to_name: Some(name.into()),
+        subject: title.clone(),
+        text: format!("{title}.\n\n{body}\n\n{link}"),
+        html: Some(wrap(platform, &esc(&title), &format!("<p>{body}</p>"), Some(("Open your site", link)))),
+    }
+}
+
+/// A certificate a customer added is about to run out.
+pub fn certificate_expiring(
+    platform: &str,
+    to: &str,
+    name: &str,
+    domain: &str,
+    until: &str,
+    link: &str,
+) -> Message {
+    let title = format!("The certificate for {domain} expires on {until}");
+    let body = "Renew it where you bought it, then add the new one to your domain. If you do \
+                nothing, the site switches to a free certificate and keeps working.";
+    Message {
+        to: to.into(),
+        to_name: Some(name.into()),
+        subject: title.clone(),
+        text: format!("{title}.\n\n{body}\n\n{link}"),
+        html: Some(wrap(
+            platform,
+            &title,
+            &format!("<p>{body}</p>"),
+            Some(("Open the domain", link)),
+        )),
+    }
+}
+
+/// Text a customer typed, made safe for the HTML half of a message.
+fn esc(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// A trial has ended. The site stays up for `grace_days`, then is hidden.
+pub fn trial_ended(
+    platform: &str,
+    to: &str,
+    name: &str,
+    site: &str,
+    billing_url: &str,
+    grace_days: i64,
+) -> Message {
+    let stays = match grace_days {
+        i64::MIN..=0 => "Your site will be hidden from visitors until you do.".to_string(),
+        1 => "Your site stays online for 1 more day, and is then hidden from visitors until \
+              you do."
+            .to_string(),
+        n => format!(
+            "Your site stays online for {n} more days, and is then hidden from visitors until \
+             you do."
+        ),
+    };
+    let text = format!(
+        "The {platform} trial of {site} has ended.\n\n\
+         Add a payment method to keep it. {stays} Nothing is deleted.\n\n{billing_url}"
+    );
+    Message {
+        to: to.into(),
+        to_name: Some(name.into()),
+        subject: "Your trial has ended".into(),
+        text,
+        html: Some(wrap(
+            platform,
+            "Your trial has ended",
+            &format!(
+                "<p>The trial of {} has ended. Add a payment method to keep it.</p>\
+                 <p>{stays} Nothing is deleted.</p>",
+                esc(site)
+            ),
+            Some(("Add payment method", billing_url)),
+        )),
+    }
+}
+
 /// A trial is ending.
 pub fn trial_ending(
     platform: &str,

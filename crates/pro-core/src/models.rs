@@ -279,8 +279,10 @@ pub struct Tenant {
     /// The admin API key of the platform's integration on this site: the id
     /// (`kid`) and the secret as hex. `None` on sites created before the
     /// platform learned to keep one, or whose owner revoked it.
-    pub platform_key_id: Option<String>,
-    pub platform_key_secret: Option<String>,
+    /// When it next has to be running, while it sleeps. See `pro_web::sleep`.
+    pub next_wake_at: Option<String>,
+    /// The storage level its owner was last told about, in percent.
+    pub storage_warned: i64,
 }
 
 impl Tenant {
@@ -500,8 +502,8 @@ mod tests {
             delete_after: None,
             storage_bytes: 0,
             notes: None,
-            platform_key_id: None,
-            platform_key_secret: None,
+            next_wake_at: None,
+            storage_warned: 0,
         }
     }
 

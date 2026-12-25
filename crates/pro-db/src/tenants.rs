@@ -27,15 +27,15 @@ fn map(row: &AnyRow) -> Tenant {
         suspended_reason: row.get("suspended_reason"),
         delete_after: row.get("delete_after"),
         storage_bytes: row.get("storage_bytes"),
-        platform_key_id: row.get("platform_key_id"),
-        platform_key_secret: row.get("platform_key_secret"),
+        next_wake_at: row.get("next_wake_at"),
+        storage_warned: row.get("storage_warned"),
         notes: row.get("notes"),
     }
 }
 
 const COLS: &str = "id, slug, name, account_id, plan_slug, status, port, period_start, \
                     created_at, updated_at, last_request_at, suspended_at, suspended_reason, \
-                    delete_after, storage_bytes, notes, platform_key_id, platform_key_secret";
+                    delete_after, storage_bytes, notes, next_wake_at, storage_warned";
 
 /// Create a tenant row, allocating its port.
 ///
@@ -249,24 +249,40 @@ pub async fn unsuspend(pool: &Db, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Remember (or forget) the platform's admin key for this site.
-pub async fn set_platform_key(
+/// When this site has to be running next, or `None` for “not known, ask it”.
+pub async fn set_next_wake(
     pool: &Db,
     id: &str,
-    key_id: Option<&str>,
-    key_secret: Option<&str>,
+    at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
-    sqlx::query(
-        "UPDATE tenants SET platform_key_id = ?, platform_key_secret = ?, updated_at = ? \
-         WHERE id = ?",
+    sqlx::query("UPDATE tenants SET next_wake_at = ? WHERE id = ?")
+        .bind(at.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
+/// Active sites with work before `by`, and the ones nobody has asked.
+pub async fn due_to_wake(pool: &Db, by: chrono::DateTime<chrono::Utc>) -> Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT id FROM tenants WHERE status = 'active' \
+         AND (next_wake_at IS NULL OR next_wake_at <= ?) ORDER BY COALESCE(next_wake_at, '')",
     )
-    .bind(key_id)
-    .bind(key_secret)
-    .bind(now_iso())
-    .bind(id)
-    .execute(pool)
+    .bind(by.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    .fetch_all(pool)
     .await
-    .db_err()?;
+    .db_err()
+}
+
+pub async fn set_storage_warned(pool: &Db, id: &str, percent: i64) -> Result<()> {
+    sqlx::query("UPDATE tenants SET storage_warned = ? WHERE id = ?")
+        .bind(percent)
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
     Ok(())
 }
 

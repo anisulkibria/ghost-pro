@@ -6,6 +6,7 @@
 //! no lock held while a request runs — and a save swaps in a whole new view.
 //! That is what lets the operator change payment provider and have the next
 //! request use it, with no restart and no per-read database hit.
+use pro_core::secret_box::SecretBox;
 use pro_core::settings::{self, Effective};
 use pro_core::{Config, DbErrorExt, ProError, Result, StaffRole};
 use serde_json::Value;
@@ -21,7 +22,8 @@ pub struct SettingsStore {
 impl SettingsStore {
     /// Read every override and build the live view.
     pub async fn load(pool: &Db, config: Arc<Config>) -> Result<Self> {
-        let overrides = read_all(pool).await?;
+        seal_plain(pool, &config).await?;
+        let overrides = read_all(pool, &config).await?;
         let effective = Arc::new(Effective::new(config.clone(), overrides));
         effective.mail().validate_managed()?;
         Ok(Self { config, current: RwLock::new(effective) })
@@ -99,7 +101,7 @@ impl SettingsStore {
         for (key, value) in changes {
             match value {
                 Some(v) => {
-                    let encoded = serde_json::to_string(v)?;
+                    let encoded = encode(&self.config, key, v)?;
                     // `key` is a reserved word in MySQL, and the upsert tail is
                     // spelled differently by each engine; both come from
                     // `crate::dialect` so this statement reads the same either
@@ -169,7 +171,7 @@ impl SettingsStore {
 
     /// Re-read the overrides and swap in a fresh view.
     pub async fn refresh(&self, pool: &Db) -> Result<()> {
-        let overrides = read_all(pool).await?;
+        let overrides = read_all(pool, &self.config).await?;
         let next = Arc::new(Effective::new(self.config.clone(), overrides));
         match self.current.write() {
             Ok(mut g) => *g = next,
@@ -185,7 +187,58 @@ impl SettingsStore {
     }
 }
 
-async fn read_all(pool: &Db) -> Result<BTreeMap<String, Value>> {
+// ---- secrets at rest ----
+//
+// Payment keys, mail passwords and API tokens are sealed with the platform's
+// credential key before they are stored, so a copy of the database is not a
+// copy of the platform's payment account. The key is a file beside the data
+// (see `pro_core::secret_box`): back it up with the database.
+
+/// How a sealed value is told from a plain one.
+const SEALED: &str = "sealed";
+
+fn is_secret(key: &str) -> bool {
+    settings::def(key).is_some_and(|d| matches!(d.kind, settings::Kind::Secret))
+}
+
+fn bound_to(key: &str) -> String {
+    format!("setting:{key}")
+}
+
+/// What goes in the `value` column.
+fn encode(config: &Config, key: &str, value: &Value) -> Result<String> {
+    if is_secret(key) {
+        if let Some(plain) = value.as_str() {
+            let sealed = SecretBox::load_or_create(&config.data_dir())?.seal(plain, &bound_to(key))?;
+            return Ok(serde_json::json!({ SEALED: sealed }).to_string());
+        }
+    }
+    Ok(serde_json::to_string(value)?)
+}
+
+/// Seal the secrets an earlier version stored in the clear.
+async fn seal_plain(pool: &Db, config: &Config) -> Result<()> {
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT `key`, value FROM platform_settings")
+        .fetch_all(pool)
+        .await
+        .db_err()?;
+    for (key, raw) in rows {
+        let Ok(value @ Value::String(_)) = serde_json::from_str::<Value>(&raw) else { continue };
+        if !is_secret(&key) {
+            continue;
+        }
+        sqlx::query("UPDATE platform_settings SET value = ? WHERE `key` = ?")
+            .bind(encode(config, &key, &value)?)
+            .bind(&key)
+            .execute(pool)
+            .await
+            .db_err()?;
+        tracing::info!("{key} is now stored encrypted");
+    }
+    Ok(())
+}
+
+async fn read_all(pool: &Db, config: &Config) -> Result<BTreeMap<String, Value>> {
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT `key`, value FROM platform_settings")
         .fetch_all(pool)
         .await
@@ -200,6 +253,19 @@ async fn read_all(pool: &Db) -> Result<BTreeMap<String, Value>> {
             continue;
         }
         match serde_json::from_str::<Value>(&raw) {
+            Ok(v) if v.get(SEALED).is_some() => {
+                let sealed = v[SEALED].as_str().unwrap_or_default();
+                match SecretBox::load_or_create(&config.data_dir())?.open(sealed, &bound_to(&key)) {
+                    Some(plain) => {
+                        out.insert(key, Value::String(plain));
+                    }
+                    // Said loudly: billing or mail stops working because of it.
+                    None => tracing::error!(
+                        "{key} does not open with secrets/credentials.key, so it counts as not \
+                         set. Restore the key file, or enter the value again in the console"
+                    ),
+                }
+            }
             Ok(v) => {
                 out.insert(key, v);
             }
@@ -250,7 +316,10 @@ mod tests {
 
     async fn fixture() -> (Db, SettingsStore) {
         let pool = crate::pool::open_in_memory().await.unwrap();
+        // The credential key is a file, so each test keeps its own.
+        let dir = std::env::temp_dir().join(format!("pro-settings-{}", pro_core::ids::object_id()));
         let mut cfg: Config = serde_json::from_value(json!({
+            "paths": { "dataDir": dir.to_str().unwrap() },
             "url": "https://pro.example.com",
             "subdomainBase": "sites.example.com",
             "billing": { "provider": "stripe", "stripe": { "secretKey": "sk_file" } },
@@ -502,4 +571,50 @@ mod tests {
         assert!(store.current().mail().managed_mail().is_none());
     }
 
+
+    /// Nothing that can charge a card or send mail is readable in the table.
+    #[tokio::test]
+    async fn secrets_are_sealed_and_old_ones_are_sealed_at_the_next_start() {
+        let (pool, store) = fixture().await;
+        let raw = |key: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT value FROM platform_settings WHERE `key` = ?")
+                    .bind(key)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        store
+            .save(
+                &pool,
+                &[
+                    ("billing.stripe.secretKey".into(), Some(json!("sk_live_abc"))),
+                    ("platform.name".into(), Some(json!("Acme"))),
+                ],
+                StaffRole::Owner,
+                "staff:1",
+            )
+            .await
+            .unwrap();
+        assert!(!raw("billing.stripe.secretKey").await.contains("sk_live"));
+        assert_eq!(raw("platform.name").await, r#""Acme""#, "only secrets are sealed");
+        assert_eq!(store.current().stripe().secret_key.as_deref(), Some("sk_live_abc"));
+
+        // As an earlier version left it.
+        sqlx::query("INSERT INTO platform_settings (`key`, value, updated_at) VALUES ('mail.pass', '\"hunter2\"', 'x')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let again = SettingsStore::load(&pool, store.config().clone()).await.unwrap();
+        assert!(!raw("mail.pass").await.contains("hunter2"));
+        assert_eq!(again.current().mail().pass.as_deref(), Some("hunter2"));
+
+        // Another platform's key opens nothing, and does not stop the start.
+        let mut other = (**store.config()).clone();
+        other.paths.data_dir = format!("{}-other", other.paths.data_dir);
+        let other = SettingsStore::load(&pool, Arc::new(other)).await.unwrap();
+        assert!(other.current().mail().pass.is_none());
+    }
 }

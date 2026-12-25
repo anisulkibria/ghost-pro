@@ -131,17 +131,32 @@ impl Supervisor {
             }
         }
 
+        self.clear_port(tenant).await?;
         let child = self.spawn(tenant).await?;
         let pid = child.id().unwrap_or(0);
+        let _ = tokio::fs::write(self.pid_path(&tenant.id), pid.to_string()).await;
         *guard = Some(child);
 
         // Wait for the port before reporting success, so a caller that got
         // `Started` can proxy immediately. A tenant runs its migrations
         // before it binds, so this also covers a first boot.
+        // Watched while it starts: a site that cannot start (a broken config, a
+        // failed migration) exits at once, and waiting out the whole timeout
+        // would only make every visitor wait for the same bad news.
         let deadline = std::time::Duration::from_secs(self.config.tenants.start_timeout_secs);
-        if let Err(e) = wait_for_port(tenant.port, deadline).await {
-            // Reap the process rather than leaving it half-started: it may be
-            // stuck, and it is holding the port either way.
+        let started = {
+            let child = guard.as_mut().expect("spawned just above");
+            tokio::select! {
+                biased;
+                exit = child.wait() => Err(ProError::Unavailable(format!(
+                    "{} stopped while it was starting ({}); its log says why",
+                    tenant.slug,
+                    exit.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())
+                ))),
+                up = wait_for_port(tenant.port, deadline) => up,
+            }
+        };
+        if let Err(e) = started {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill().await;
             }
@@ -158,6 +173,61 @@ impl Supervisor {
         slot.set(Some(running));
         tracing::info!(tenant = %tenant.slug, port = tenant.port, pid, "tenant started");
         Ok(StartOutcome::Started)
+    }
+
+    fn pid_path(&self, tenant_id: &str) -> PathBuf {
+        self.config.tenant_dir(tenant_id).join(".vuuut.pid")
+    }
+
+    /// Make sure nothing answers on this site's port before it starts.
+    ///
+    /// A platform that was killed rather than stopped leaves its sites
+    /// running, still holding their ports and databases. A new process could
+    /// not bind the port, and would die while the old one went on answering,
+    /// unsupervised and on whatever version it had. So the one we started is
+    /// stopped here. Anything else on the port is somebody else's, and is
+    /// reported rather than touched.
+    async fn clear_port(&self, tenant: &Tenant) -> Result<()> {
+        let addr = format!("127.0.0.1:{}", tenant.port);
+        if tokio::net::TcpStream::connect(&addr).await.is_err() {
+            return Ok(());
+        }
+        let left_over = tokio::fs::read_to_string(self.pid_path(&tenant.id))
+            .await
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|pid| *pid > 1);
+        if let Some(pid) = left_over {
+            if self.is_site_process(pid).await {
+                tracing::warn!(tenant = %tenant.slug, pid, "stopping a site left over from an earlier run");
+                // SAFETY: a signal to one pid, checked just above to be ours.
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+                for _ in 0..100 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if tokio::net::TcpStream::connect(&addr).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(ProError::Unavailable(format!(
+            "port {} is in use by another program, so {} cannot start",
+            tenant.port, tenant.slug
+        )))
+    }
+
+    /// Whether `pid` is a process running the CMS binary. Pids are reused, so
+    /// a file naming one is not proof on its own.
+    async fn is_site_process(&self, pid: u32) -> bool {
+        let Ok(out) = Command::new("ps").args(["-o", "args=", "-p", &pid.to_string()]).output().await
+        else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .starts_with(&*self.vuuut_binary.to_string_lossy())
     }
 
     /// Launch the process.
@@ -202,6 +272,12 @@ impl Supervisor {
             // directly from outside even if its port were guessed.
             .env("VUUUT_SERVER__HOST", "127.0.0.1")
             .env("VUUUT_SERVER__PORT", tenant.port.to_string())
+            // How the platform is recognised when it asks the site something.
+            // Given here and not in the config file, so it is in no backup.
+            .env(
+                "VUUUT_HOST_SETTINGS__PLATFORM__SECRET",
+                pro_core::secret_box::site_secret(&self.config.data_dir(), &tenant.id)?,
+            )
             .stdin(std::process::Stdio::null())
             .stdout(log)
             .stderr(log_err)
@@ -310,76 +386,49 @@ impl Supervisor {
         gone
     }
 
-    /// Tenants that have been up with no traffic for longer than the idle
-    /// timeout, least recently used first.
+    /// Running sites with no request for `idle_timeout_secs`, the longest
+    /// idle first. A site that started less than `settle_secs` ago is not one
+    /// of them, whenever it was last visited: it may have been started to do
+    /// something.
     ///
-    /// `last_request_at` comes from the database rather than from this
-    /// process, so a platform restart does not make every site look freshly
-    /// used — and so idleness is measured across however many edge processes
-    /// there are.
-    pub fn idle_candidates(&self, tenants: &[Tenant], idle_timeout_secs: u64) -> Vec<String> {
+    /// `0` turns this off: every site is kept running.
+    pub fn idle_candidates(
+        &self,
+        tenants: &[Tenant],
+        idle_timeout_secs: u64,
+        settle_secs: i64,
+    ) -> Vec<String> {
         if idle_timeout_secs == 0 {
             return Vec::new();
         }
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(idle_timeout_secs as i64);
+        let now = chrono::Utc::now();
+        let visited_before = now - chrono::Duration::seconds(idle_timeout_secs as i64);
+        let started_before = now - chrono::Duration::seconds(settle_secs);
+        let past = |at: &str, cutoff| pro_core::parse_iso(at).is_none_or(|t| t < cutoff);
         let mut idle: Vec<(String, String)> = tenants
             .iter()
-            .filter(|t| self.is_running(&t.id))
             .filter_map(|t| {
-                // A tenant that is up but has never served a request is a
-                // fresh start; its process start time is what counts, and the
-                // registry has that.
-                let last = t
-                    .last_request_at
-                    .clone()
-                    .or_else(|| self.slot(&t.id).snapshot().map(|r| r.started_at))?;
-                let seen = pro_core::parse_iso(&last)?;
-                (seen < cutoff).then_some((t.id.clone(), last))
+                let running = self.slot(&t.id).snapshot()?;
+                let last = t.last_request_at.clone().unwrap_or_else(|| running.started_at.clone());
+                (past(&last, visited_before) && past(&running.started_at, started_before))
+                    .then_some((t.id.clone(), last))
             })
             .collect();
         idle.sort_by(|a, b| a.1.cmp(&b.1));
         idle.into_iter().map(|(id, _)| id).collect()
     }
 
-    /// Stop the least recently used tenants until `max_running` is satisfied.
-    ///
-    /// Called before starting one more when the platform is already at its
-    /// ceiling. Returns how many it stopped.
-    pub async fn evict_to_fit(&self, tenants: &[Tenant], max_running: usize) -> usize {
-        let running = self.running_count();
-        if running < max_running {
-            return 0;
-        }
-        let over = running + 1 - max_running;
-
-        // Order every running tenant by idleness, not just the ones past the
-        // idle timeout — at the ceiling, *something* has to go, even if
-        // everything is busy.
-        let mut by_age: Vec<(String, String)> = tenants
+    /// Every running site, the one visited longest ago first.
+    pub fn oldest_first(&self, tenants: &[Tenant]) -> Vec<String> {
+        let mut running: Vec<(String, String)> = tenants
             .iter()
-            .filter(|t| self.is_running(&t.id))
             .filter_map(|t| {
-                let last = t
-                    .last_request_at
-                    .clone()
-                    .or_else(|| self.slot(&t.id).snapshot().map(|r| r.started_at))
-                    .unwrap_or_default();
-                Some((t.id.clone(), last))
+                let r = self.slot(&t.id).snapshot()?;
+                Some((t.id.clone(), t.last_request_at.clone().unwrap_or(r.started_at)))
             })
             .collect();
-        by_age.sort_by(|a, b| a.1.cmp(&b.1));
-
-        let mut stopped = 0;
-        for (id, _) in by_age.into_iter().take(over) {
-            tracing::info!(
-                tenant = %id,
-                "at the running-site ceiling ({max_running}); hibernating the least recently used"
-            );
-            if self.stop(&id).await.is_ok() {
-                stopped += 1;
-            }
-        }
-        stopped
+        running.sort_by(|a, b| a.1.cmp(&b.1));
+        running.into_iter().map(|(id, _)| id).collect()
     }
 
     pub fn config(&self) -> &Arc<Config> {
@@ -489,8 +538,8 @@ mod tests {
             // supervisor does reads it — it spawns and signals a process —
             // so the fixture leaves it unset, which is also what a site
             // created before the platform kept one looks like.
-            platform_key_id: None,
-            platform_key_secret: None,
+            next_wake_at: None,
+            storage_warned: 0,
         }
     }
 
@@ -589,6 +638,51 @@ mod tests {
 
     /// Nothing is running on a fresh supervisor, and stopping something that
     /// is not running is not an error — callers stop defensively.
+    async fn site_running(script: &str, id: &str, port: u16) -> (Arc<Config>, Supervisor, Tenant) {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("pro-sup-{id}-{}", pro_core::ids::object_id()));
+        let mut c = (*config()).clone();
+        c.paths.data_dir = base.to_string_lossy().into_owned();
+        let binary = base.join("site.sh");
+        c.paths.vuuut_binary = binary.to_string_lossy().into_owned();
+        c.tenants.start_timeout_secs = 20;
+        let c = Arc::new(c);
+        let dir = c.tenant_dir(id);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("config.production.json"), "{}").await.unwrap();
+        tokio::fs::write(&binary, format!("#!/bin/sh\n{script}\n")).await.unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sup = Supervisor::new(c.clone()).unwrap_or_else(|e| panic!("{e}"));
+        (c, sup, tenant(id, port))
+    }
+
+    /// A site that exits while starting is reported at once, not after the
+    /// whole timeout, with every visitor waiting in the meantime.
+    #[tokio::test]
+    async fn a_site_that_dies_starting_is_reported_at_once() {
+        let (c, sup, t) = site_running("exit 3", "dies", 29125).await;
+        let began = std::time::Instant::now();
+        let err = sup.ensure_running(&t).await.unwrap_err();
+        assert!(err.to_string().contains("stopped while it was starting"), "got {err}");
+        assert!(began.elapsed().as_secs() < 10, "waited {:?}", began.elapsed());
+        assert!(!sup.is_running("dies"));
+        let _ = tokio::fs::remove_dir_all(c.data_dir()).await;
+    }
+
+    /// A port held by something this platform did not start is never taken
+    /// over, and never mistaken for the site.
+    #[tokio::test]
+    async fn another_programs_port_is_left_alone() {
+        let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (c, sup, t) = site_running("sleep 30", "held", port).await;
+        // A pid file naming a process that is not a site proves nothing.
+        tokio::fs::write(sup.pid_path("held"), std::process::id().to_string()).await.unwrap();
+        let err = sup.ensure_running(&t).await.unwrap_err();
+        assert!(err.to_string().contains("in use by another program"), "got {err}");
+        let _ = tokio::fs::remove_dir_all(c.data_dir()).await;
+    }
+
     #[tokio::test]
     async fn stopping_an_unknown_tenant_is_harmless() {
         let sup = Supervisor::new(config()).unwrap();
@@ -611,20 +705,27 @@ mod tests {
 
         // Nothing is actually running, so nothing is a candidate — the filter
         // is on the registry, not just on the timestamps.
-        assert!(sup.idle_candidates(&[old.clone(), older.clone(), fresh.clone()], 900).is_empty());
+        assert!(sup.idle_candidates(&[old.clone(), older.clone(), fresh.clone()], 900, 180).is_empty());
 
         // Register them as running without spawning anything.
-        for t in [&old, &older, &fresh] {
+        let up = |t: &Tenant, since: &str| {
             sup.slot(&t.id).set(Some(Running {
                 tenant_id: t.id.clone(),
                 port: t.port,
                 pid: 1,
-                started_at: pro_core::now_iso(),
-            }));
+                started_at: since.into(),
+            }))
+        };
+        for t in [&old, &older, &fresh] {
+            up(t, &pro_core::days_from_now(-3));
         }
+        let all = [old.clone(), older, fresh];
+        assert_eq!(sup.idle_candidates(&all, 900, 180), ["older", "old"]);
 
-        let idle = sup.idle_candidates(&[old, older, fresh], 900);
-        assert_eq!(idle, vec!["older".to_string(), "old".to_string()]);
+        // Started a moment ago, to do something: not idle yet, however long
+        // ago somebody last visited.
+        up(&old, &pro_core::now_iso());
+        assert_eq!(sup.idle_candidates(&all, 900, 180), ["older"]);
     }
 
     /// A zero timeout means "never hibernate", which an operator sets when
@@ -640,18 +741,18 @@ mod tests {
             pid: 1,
             started_at: pro_core::now_iso(),
         }));
-        assert!(sup.idle_candidates(&[t], 0).is_empty());
+        assert!(sup.idle_candidates(&[t], 0, 0).is_empty());
     }
 
-    /// At the ceiling something has to go, even when everything is busy.
-    #[tokio::test]
-    async fn evicts_the_least_recently_used_at_the_ceiling() {
+    /// At the ceiling, the site visited longest ago is the first to go.
+    #[test]
+    fn lists_running_sites_oldest_visit_first() {
         let sup = Supervisor::new(config()).unwrap();
         let mut a = tenant("a", 21001);
-        a.last_request_at = Some(pro_core::days_from_now(-3));
+        a.last_request_at = Some(pro_core::now_iso());
         let mut b = tenant("b", 21002);
-        b.last_request_at = Some(pro_core::now_iso());
-
+        b.last_request_at = Some(pro_core::days_from_now(-3));
+        let asleep = tenant("asleep", 21003);
         for t in [&a, &b] {
             sup.slot(&t.id).set(Some(Running {
                 tenant_id: t.id.clone(),
@@ -660,14 +761,6 @@ mod tests {
                 started_at: pro_core::now_iso(),
             }));
         }
-        assert_eq!(sup.running_count(), 2);
-
-        // Room for one more: nothing is evicted.
-        assert_eq!(sup.evict_to_fit(&[a.clone(), b.clone()], 5).await, 0);
-
-        // At the ceiling: the oldest goes, so the newcomer fits.
-        assert_eq!(sup.evict_to_fit(&[a, b], 2).await, 1);
-        assert!(!sup.is_running("a"), "the least recently used was stopped");
-        assert!(sup.is_running("b"));
+        assert_eq!(sup.oldest_first(&[a, b, asleep]), ["b", "a"]);
     }
 }

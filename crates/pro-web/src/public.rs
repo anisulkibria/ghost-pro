@@ -409,6 +409,11 @@ async fn signup_inner(
         ));
     }
 
+    state.throttle.take(&crate::throttle::ip_keys(
+        "signup",
+        state.visitor_ip(headers, client),
+        crate::throttle::SIGNUP_IP,
+    ))?;
     let hash = pro_db::accounts::hash_password(&form.password)?;
     let account = pro_db::accounts::create(&state.db, &email, name, &hash).await?;
 
@@ -544,8 +549,21 @@ pub async fn signin(
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard/signin", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account =
-            pro_db::accounts::authenticate(&state.db, &form.email, &form.password).await?;
+        let attempt =
+            crate::throttle::signin_keys("account", &form.email, state.visitor_ip(&headers, client));
+        state.throttle.check(&attempt)?;
+        let account = match pro_db::accounts::authenticate(&state.db, &form.email, &form.password).await {
+            Ok(found) => {
+                state.throttle.forget(&attempt[0].0);
+                found
+            }
+            Err(e) => {
+                if e.status() == 401 {
+                    state.throttle.count(&attempt);
+                }
+                return Err(e);
+            }
+        };
         let ip = client.ip_string();
         let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
         let token = sessions::create(
@@ -619,6 +637,11 @@ pub async fn resend_verification(State(state): State<AppState>, headers: HeaderM
         if account.is_verified() {
             return Ok(redirect_with("/dashboard", Flash::ok("Your email is already confirmed.")));
         }
+
+        state.throttle.take(&[(
+            format!("mail:email:{}", account.email.to_lowercase()),
+            crate::throttle::MAIL_EMAIL,
+        )])?;
 
         // Reissue, which invalidates the previous link: several live
         // confirmation links per account is several independent chances of one
@@ -705,6 +728,7 @@ pub struct ForgotForm {
 pub async fn forgot(
     State(state): State<AppState>,
     headers: HeaderMap,
+    client: crate::client_ip::ClientAddr,
     Form(form): Form<ForgotForm>,
 ) -> Response {
     let chrome = state.chrome(&headers);
@@ -712,10 +736,23 @@ pub async fn forgot(
         auth::require_same_origin(&headers, &state.config.host())?;
         let live = state.live();
 
+        let ip = state.visitor_ip(&headers, client);
+        state.throttle.take(&crate::throttle::ip_keys("mail", ip, crate::throttle::MAIL_IP))?;
+        // Over the limit for one address, the link is quietly not sent: an
+        // error here would say the address is one worth asking about.
+        let email = form.email.trim().to_lowercase();
+        let per_email = [(format!("mail:email:{email}"), crate::throttle::MAIL_EMAIL)];
+        let may_send = state.throttle.take(&per_email).is_ok();
+
         // The same answer whether or not the address is registered. Saying
         // "no such account" here would turn this form into a way to test
         // whether somebody is a customer.
-        if let Ok(Some(account)) = pro_db::accounts::find_by_email(&state.db, &form.email).await {
+        let found = if may_send {
+            pro_db::accounts::find_by_email(&state.db, &form.email).await
+        } else {
+            Ok(None)
+        };
+        if let Ok(Some(account)) = found {
             let token = pro_db::tokens::reissue(
                 &state.db,
                 pro_db::tokens::RESET_PASSWORD,
@@ -797,6 +834,7 @@ pub struct ResetForm {
 pub async fn reset(
     State(state): State<AppState>,
     headers: HeaderMap,
+    client: crate::client_ip::ClientAddr,
     Form(form): Form<ResetForm>,
 ) -> Response {
     let chrome = state.chrome(&headers);
@@ -809,9 +847,16 @@ pub async fn reset(
             ));
         }
 
+        let tries = crate::throttle::ip_keys(
+            "token",
+            state.visitor_ip(&headers, client),
+            crate::throttle::TOKEN_IP,
+        );
+        state.throttle.check(&tries)?;
         let claim =
             pro_db::tokens::consume(&state.db, pro_db::tokens::RESET_PASSWORD, &form.token)
-                .await?;
+                .await
+                .inspect_err(|_| state.throttle.count(&tries))?;
         let hash = pro_db::accounts::hash_password(&form.password)?;
         pro_db::accounts::set_password(&state.db, &claim.subject_id, &hash).await?;
 

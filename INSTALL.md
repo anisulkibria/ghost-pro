@@ -384,10 +384,10 @@ storage design, so a move is one copy:
    rsync -a ~/Vuuut/vuuut-pro/run/data/ newmachine:~/Vuuut/vuuut-pro/run/data/
    ```
 
-   This includes `data/secrets/credentials.key`, the key that encrypts the
-   DNS-provider tokens customers connect under **Domains → DNS providers**.
-   Keep it with the database: without it the stored tokens can't be read and
-   customers are asked to reconnect their providers (nothing else breaks).
+   This includes `data/secrets/credentials.key`. **Never leave it behind.** It
+   encrypts the payment keys, mail passwords, DNS tokens and the private keys
+   of certificates in the database, and it is what the platform and its sites
+   recognise each other by. Without it, all of those have to be entered again.
 
 3. On the new machine, follow Steps 1–3 above. `init` writes a fresh
    `pro.json` and leaves the copied `data/` alone. Then set `url` and
@@ -425,13 +425,14 @@ it does. Leave off any flag and it prompts for that value instead.
    reachable without a DNS change. Keep the two zones separate so no customer
    slug can collide with a platform route.
 2. **TLS.** `--ssl` gets certificates from Let's Encrypt for the platform and
-   for every site, including customer domains. Add `--staging` while testing:
+   for every site, including customer domains: one certificate for each
+   address (see [Certificates](#certificates)). Add `--staging` while testing:
    Let's Encrypt rate-limits failures on the real CA. `ssl.email` is where
    renewal warnings go, so set it.
 3. **Port 443.** Binding below 1024 needs privileges:
    `sudo setcap 'cap_net_bind_service=+ep' target/release/vuuut-pro`.
-   Open 80 and 443 on the firewall — 80 is where ACME's HTTP-01 challenge is
-   answered, so certificates do not issue without it.
+   Open 80 and 443 on the firewall. Domains are proved on 443 first, and on 80
+   when that does not work.
 4. **`publicAddresses`.** The IPs customers point an `A`/`AAAA` record at when
    they attach their own domain, and what the platform's DNS check compares
    against. It cannot reliably detect these itself behind NAT or a load
@@ -451,6 +452,63 @@ Run it under a service manager rather than `run.sh` on a real server, so it
 comes back after a reboot. `SIGTERM` is the correct stop signal: the platform
 stops each site in turn so every site closes its SQLite database properly,
 which `SIGKILL` skips.
+
+---
+
+## Certificates
+
+Every address has a certificate of its own, ordered and renewed in the
+background. **Domains → Certificates** in the owner dashboard lists them with
+their expiry date and the reason when one could not be had.
+
+- **Install SSL** appears wherever a certificate is missing or its renewal is
+  failing, for the owner and for the subscriber on their own domain. A failed
+  order is tried again by itself after 5 minutes, then more and more slowly.
+- **Add your own certificate** takes a bought certificate, its chain and its
+  key. It is used instead of the free one. Its owner is emailed three weeks
+  before it expires, and a free one takes over if nothing is done.
+- **Settings → SSL** connects the DNS host of your site addresses. All built-in
+  addresses then share one wildcard certificate, so a new site has HTTPS at
+  once and none of them count towards Let's Encrypt's weekly limit.
+
+After updating from a version that used one shared certificate, that one goes
+on being used until each address has its own.
+
+## Sleeping sites
+
+A site nobody visits is stopped after the time set in **Settings → General**.
+Before that it is asked whether it is busy and when it next has work, such as a
+scheduled post or a reminder, and it is started again a minute before. Every
+site also runs at least once a day. This needs a Vuuut that answers
+`/.vuuut/platform/status`; a site on an older version is simply not stopped.
+
+## Backups
+
+Every site is backed up nightly to `data/backups`, and the last five are kept.
+Those are on the same disk as the sites, so also set up **Settings → Backups**:
+each backup, and once a day the platform's own database, settings and keys, is
+encrypted and copied to a bucket at another company.
+
+For Cloudflare R2: create a private bucket, then an API token with *Object Read
+& Write* on that bucket only. Enter the address, the bucket, both keys and a
+password of your own, save, and press **Test the connection**. Write the
+password down somewhere other than this server.
+
+Sites kept on a MySQL server need `mysqldump` and `mysql` on this machine.
+
+### After losing the server
+
+On an empty server, with Vuuut and Vuuut Pro built, in an empty folder:
+
+```bash
+vuuut-pro restore-platform --endpoint https://<id>.r2.cloudflarestorage.com \
+    --bucket <bucket> --access-key <id>     # asks for the secret and the password
+vuuut-pro restore-sites                     # queues the newest copy of each site
+vuuut-pro serve                             # restores them while it runs
+```
+
+Check `pro.json` in between: `publicAddresses` and the paths may differ on the
+new server. Then point the DNS records at it.
 
 ---
 

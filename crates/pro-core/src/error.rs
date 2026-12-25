@@ -36,6 +36,9 @@ pub enum ProError {
     /// the only useful thing to offer alongside the refusal.
     #[error("{message}")]
     PlanLimit { message: String, upgrade_url: Option<String> },
+    /// Asked too often. Worth retrying unchanged, but later.
+    #[error("{0}")]
+    TooManyRequests(String),
     /// A dependency is down — Stripe, the DNS resolver, a tenant process that
     /// will not start. Worth retrying unchanged.
     #[error("{0}")]
@@ -97,6 +100,7 @@ impl ProError {
             // platform matches it, so a client behaves the same way whichever
             // side refused.
             ProError::PlanLimit { .. } => 403,
+            ProError::TooManyRequests(_) => 429,
             ProError::Unavailable(_) => 503,
             _ => 500,
         }
@@ -111,6 +115,7 @@ impl ProError {
             ProError::NotFound(_) => "not_found",
             ProError::Conflict(_) => "conflict",
             ProError::PlanLimit { .. } => "host_limit",
+            ProError::TooManyRequests(_) => "too_many_requests",
             ProError::Unavailable(_) => "unavailable",
             ProError::Config(_) => "config_error",
             _ => "internal_error",

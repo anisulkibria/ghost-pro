@@ -32,7 +32,9 @@ pub mod config_file;
 pub mod click;
 mod lifecycle;
 mod storage;
+pub mod offsite;
 pub mod tenant_db;
+pub mod vault;
 
 pub use lifecycle::{
     apply_plan, create_site, delete_site_files, restore_site, suspend_site, unsuspend_site,

@@ -7,14 +7,11 @@
 //!
 //! The difference is the certificate set. Vuuut serves one site and knows
 //! its hostnames at boot. This serves every tenant subdomain and every custom
-//! domain a customer attaches, and that set changes while the process runs —
-//! so the ACME state is rebuilt when a domain goes live rather than fixed at
-//! startup.
-use futures::StreamExt;
+//! domain a customer attaches, and that set changes while the process runs, so
+//! the certificate is looked up per connection (see `pro_certs::store`).
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 use tower::Service;
 
@@ -70,103 +67,63 @@ where
     }
 }
 
-/// Serve HTTPS with certificates from Let's Encrypt.
+/// Serve HTTPS, answering each connection with the certificate for the
+/// hostname it asked for.
 ///
-/// `domains` is every hostname the platform answers for right now: its own,
-/// plus every live tenant domain. `reload` is signalled when that set changes
-/// — a custom domain passing its DNS check — and the ACME state is rebuilt
-/// around the new set.
-///
-/// Rebuilding rather than mutating is the honest option: `rustls-acme` takes
-/// its domain list at construction. Certificates are cached on disk, so a
-/// rebuild re-reads what it already has and only orders what is genuinely new
-/// — which is why this is cheap enough to do on a domain being added.
-pub async fn serve_acme<S>(
-    bind: &str,
-    app: S,
-    initial_domains: Vec<String>,
-    email: Option<String>,
-    staging: bool,
-    cache_dir: &Path,
-    reload: Arc<tokio::sync::Notify>,
-    current_domains: impl Fn() -> Vec<String> + Send + Sync + 'static,
-) -> io::Result<()>
+/// The certificates themselves come and go in `certs` while this runs; nothing
+/// here has to be rebuilt, and no site notices another one being added.
+pub async fn serve_tls<S>(bind: &str, app: S, certs: Arc<pro_certs::CertStore>) -> io::Result<()>
 where
     S: AppService,
     S::Future: Send,
 {
-    use rustls_acme::caches::DirCache;
-    use rustls_acme::AcmeConfig;
-
     install_crypto_provider();
-    tokio::fs::create_dir_all(cache_dir).await?;
+    let config = |alpn: Vec<Vec<u8>>| {
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(certs.clone());
+        config.alpn_protocols = alpn;
+        Arc::new(config)
+    };
+    let everyday = config(ALPN.iter().map(|p| p.to_vec()).collect());
+    // The protocol a certificate authority uses to check a name, and nobody
+    // else does. Kept apart so a browser is never offered it.
+    let checking = config(vec![b"acme-tls/1".to_vec()]);
 
-    if staging {
-        tracing::warn!(
-            "ssl.staging is on: certificates come from Let's Encrypt's test CA and browsers \
-             will not trust them. Remove it once the setup works."
-        );
-    }
-
-    // Bound once, for the whole run. Each ACME generation gets its own
-    // duplicated descriptor, so rebuilding the certificate set never leaves
-    // the port unbound — a window in which a request would be refused.
-    let std_listener = std::net::TcpListener::bind(bind)?;
-    std_listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("listening on https://{bind}");
-    let mut domains = initial_domains;
-
     loop {
-        tracing::info!(
-            "requesting certificates for {} hostname(s){}",
-            domains.len(),
-            if staging { " from the staging CA" } else { "" }
-        );
-
-        let mut acme = AcmeConfig::new(domains.clone())
-            .cache(DirCache::new(cache_dir.to_path_buf()))
-            .directory_lets_encrypt(!staging);
-        if let Some(address) = &email {
-            acme = acme.contact_push(format!("mailto:{address}"));
-        }
-
-        // `tokio_incoming` drives the whole certificate lifecycle — the
-        // initial order, the TLS-ALPN-01 challenge and renewal weeks later —
-        // off the same stream that yields accepted connections.
-        // `TcpListenerStream` takes ownership of the listener, so each
-        // generation is handed a dup of the descriptor rather than the
-        // original.
-        let generation = tokio::net::TcpListener::from_std(std_listener.try_clone()?)?;
-        let mut incoming = acme.state().tokio_incoming(
-            tokio_stream::wrappers::TcpListenerStream::new(generation),
-            ALPN.iter().map(|p| p.to_vec()).collect(),
-        );
-
-        // Serve until the domain set changes.
-        loop {
-            tokio::select! {
-                connection = incoming.next() => match connection {
-                    Some(Ok(stream)) => {
-                        let peer = stream.get_ref().get_ref().0.get_ref().peer_addr().ok();
-                        tokio::spawn(serve_connection(stream, app.clone(), peer));
-                    }
-                    Some(Err(e)) => tracing::debug!("TLS connection failed: {e}"),
-                    None => return Ok(()),
-                },
-                _ = reload.notified() => {
-                    let next = current_domains();
-                    if next != domains {
-                        tracing::info!(
-                            "certificate hostnames changed ({} → {}); reloading",
-                            domains.len(),
-                            next.len()
-                        );
-                        domains = next;
-                        break;
-                    }
-                }
+        let (tcp, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Out of file handles, usually. Waiting lets some close;
+                // looping would spin on the same error.
+                tracing::warn!("could not accept a connection: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
             }
-        }
+        };
+        let (app, everyday, checking) = (app.clone(), everyday.clone(), checking.clone());
+        tokio::spawn(async move {
+            // Bounded, so a client that connects and says nothing does not
+            // hold a task for ever.
+            let handshake = async {
+                let start = tokio_rustls::LazyConfigAcceptor::new(Default::default(), tcp).await?;
+                if rustls_acme::is_tls_alpn_challenge(&start.client_hello()) {
+                    // Showing the certificate is the whole answer.
+                    let mut tls = start.into_stream(checking).await?;
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls).await;
+                    return io::Result::Ok(None);
+                }
+                start.into_stream(everyday).await.map(Some)
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(15), handshake).await {
+                Ok(Ok(Some(tls))) => serve_connection(tls, app, Some(peer)).await,
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => tracing::debug!("TLS connection from {peer} failed: {e}"),
+                Err(_) => tracing::debug!("TLS connection from {peer} timed out"),
+            }
+        });
     }
 }
 

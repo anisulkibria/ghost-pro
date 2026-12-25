@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/pro-core",
+    "crates/pro-certs",
     "crates/pro-db",
     "crates/pro-supervisor",
     "crates/pro-provision",
@@ -26,6 +27,7 @@ pro-proxy = { path = "crates/pro-proxy" }
 pro-billing = { path = "crates/pro-billing" }
 pro-mail = { path = "crates/pro-mail" }
 pro-web = { path = "crates/pro-web" }
+pro-certs = { path = "crates/pro-certs" }
 
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["multipart", "macros", "query"] }
@@ -68,6 +70,11 @@ tokio-util = { version = "0.7", features = ["io"] }
 hmac = "0.12"
 base64 = "0.22"
 rustls-pemfile = "2"
+# Reading and checking certificates, including ones a customer bought. The
+# versions rustls-acme already brings.
+x509-parser = "0.18"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+webpki-roots = "1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "server", "server-auto", "http1", "http2", "tokio"] }
 http-body-util = "0.1"

@@ -135,7 +135,21 @@ pub async fn signin(
     let chrome = state.chrome(&headers);
     reply::or_redirect("/owner/signin", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let member = pro_db::staff::authenticate(&state.db, &form.email, &form.password).await?;
+        let attempt =
+            crate::throttle::signin_keys("staff", &form.email, state.visitor_ip(&headers, client));
+        state.throttle.check(&attempt)?;
+        let member = match pro_db::staff::authenticate(&state.db, &form.email, &form.password).await {
+            Ok(found) => {
+                state.throttle.forget(&attempt[0].0);
+                found
+            }
+            Err(e) => {
+                if e.status() == 401 {
+                    state.throttle.count(&attempt);
+                }
+                return Err(e);
+            }
+        };
         let ip = client.ip_string();
         let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
         let token =
@@ -209,7 +223,7 @@ async fn overview_inner(
 
     // Monthly recurring revenue from entitling subscriptions, which is the one
     // number an operator checks first.
-    let by_plan = pro_db::subscriptions::active_by_plan(&state.db).await?;
+    let by_plan = pro_db::subscriptions::paying_by_plan(&state.db).await?;
     let mrr_cents: i64 = by_plan
         .iter()
         .filter_map(|(slug, n)| {
@@ -301,6 +315,17 @@ notification is refused and paid sites stay closed.
             reason = esc(&reason),
         ));
     }
+    if let Some(trouble) = crate::offsite::trouble(state).await? {
+        warnings.push(format!(r#"{} <a href="/owner/settings/backups">Backup settings</a>"#, esc(&trouble)));
+    }
+    let bare = crate::certificates::without(state).await?;
+    if !bare.is_empty() {
+        warnings.push(format!(
+            r#"{} address{} no working certificate, so HTTPS fails there. <a href="/owner/certificates">Review</a>"#,
+            bare.len(),
+            if bare.len() == 1 { " has" } else { "es have" }
+        ));
+    }
     for warning in &warnings {
         body.push_str(&view::banner(BannerKind::Warn, warning));
     }
@@ -316,7 +341,7 @@ notification is refused and paid sites stay closed.
     body.push_str(&view::metric(
         "MRR",
         &format!("${}", view::number(mrr_cents / 100)),
-        Some("from active subscriptions"),
+        Some("from paid subscriptions"),
     ));
     body.push_str("</div>");
 
@@ -924,10 +949,11 @@ pub async fn stop(
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         auth::staff_with(&state, &headers, StaffRole::Support).await?;
-        state.supervisor.stop(&id).await?;
+        let tenant = pro_db::tenants::get(&state.db, &id).await?;
+        crate::sleep::put_to_sleep(&state, &tenant, true).await?;
         Ok(redirect_with(
             &back,
-            Flash::ok("Stopped. It will start again on the next visit."),
+            Flash::ok("Stopped. It starts again on the next visit, or when it has work to do."),
         ))
     }.await)
 }
@@ -939,21 +965,22 @@ pub async fn stop(
 /// check that matters (no site directory) belongs to the restore itself,
 /// where it cannot be raced out of date by a page rendered minutes ago.
 async fn console_backups_section(state: &AppState, tenant: &pro_core::Tenant) -> Result<String> {
-    let backups = pro_db::backups::list_for_tenant(&state.db, &tenant.id, 10).await?;
+    let backups = pro_db::backups::list_for_tenant(&state.db, &tenant.id, 30).await?;
 
     let rows = if backups.is_empty() {
-        view::empty_row(4, "No backups yet.")
+        view::empty_row(5, "No backups yet.")
     } else {
         backups
             .iter()
             .map(|b| {
                 format!(
-                    r#"<tr><td>{when}</td><td class="num">{size}</td><td>{reason}</td>
+                    r#"<tr><td>{when}</td><td class="num">{size}</td><td>{reason}</td><td>{kept}</td>
 <td class="end"><a class="btn tonal small" href="/owner/sites/{tenant}/backups/{id}">{dl} Download</a>
 {restore}</td></tr>"#,
                     when = esc(&view::when(Some(&b.created_at))),
                     size = esc(&pro_core::plans::bytes_display(b.size_bytes)),
                     reason = esc(pro_db::backups::reason_label(&b.reason)),
+                    kept = kept(b),
                     tenant = attr(&tenant.id),
                     id = attr(&b.id),
                     dl = view::svg("download"),
@@ -975,8 +1002,18 @@ async fn console_backups_section(state: &AppState, tenant: &pro_core::Tenant) ->
     Ok(format!(
         "{section}{table}",
         section = view::section("Backups"),
-        table = view::table(&["Taken", "num:Size", "Type", "end:"], &rows),
+        table = view::table(&["Taken", "num:Size", "Type", "Kept", "end:"], &rows),
     ))
+}
+
+/// Where a backup is, in words.
+fn kept(b: &pro_db::backups::Backup) -> String {
+    match (b.is_here(), b.is_away(), &b.remote_error) {
+        (true, true, _) => "Here and away".into(),
+        (false, true, _) => "Away only".into(),
+        (true, false, Some(e)) => format!(r#"Here only<span class="sub">{}</span>"#, esc(e)),
+        _ => "Here only".into(),
+    }
 }
 
 pub async fn backup(
@@ -1464,6 +1501,8 @@ const SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection { slug: "signup", title: "Signup & security", group: "Signup", icon: "shield", tint: "teal", summary: "Account registration · Email verification · Disposable addresses" },
     SettingsSection { slug: "billing", title: "Billing", group: "Billing", icon: "billing", tint: "green", summary: "Payment providers · Credentials · Checkout · Payment recovery" },
     SettingsSection { slug: "email", title: "Email", group: "Mail", icon: "mail", tint: "blue", summary: "Transactional email · Amazon SES · Mailgun · Usage limits" },
+    SettingsSection { slug: "backups", title: "Backups", group: "Backups", icon: "archive", tint: "green", summary: "Encrypted copies away from this server · Cloudflare R2 and other S3 storage" },
+    SettingsSection { slug: "ssl", title: "SSL", group: "SSL", icon: "lock", tint: "teal", summary: "Wildcard certificate for site addresses" },
     SettingsSection { slug: "updates", title: "Updates", group: "Updates", icon: "rocket", tint: "blue", summary: "Vuuut repository · Branch · GitHub access token" },
 ];
 
@@ -1591,12 +1630,12 @@ pub async fn settings_group(
     let result = async {
         let member = auth::staff(&state, &headers).await?;
         let section = settings_section(&slug)?;
-        settings_group_inner(&state, chrome.theme, &member, section, &query)
+        settings_group_inner(&state, chrome.theme, &member, section, &query).await
     }.await;
     reply::or_page_or_signin("/owner/signin", &chrome, result)
 }
 
-fn settings_group_inner(
+async fn settings_group_inner(
     state: &AppState,
     theme: Theme,
     member: &Staff,
@@ -1669,6 +1708,9 @@ fn settings_group_inner(
         r#"<form method="post" action="{path}" id="settings-form">{form}</form>"#,
         path = section.path(),
     ));
+    if section.slug == "backups" {
+        body.push_str(&crate::offsite::settings_extra(state).await?);
+    }
     if section.slug == "billing" {
         let related = settings_link("/owner/plans", "Plans & email allowances", "Monthly email allowances and payment product IDs for every plan.", "key", "teal");
         body.push_str(&view::section("Related settings"));

@@ -444,6 +444,109 @@ pub static REGISTRY: &[SettingDef] = &[
         kind: Kind::Int { min: 1, max: 10_000 }, min_role: StaffRole::Admin,
         fallback: |c| Value::from(c.mail.ses.max_send_rate.unwrap_or(1)),
     },
+    // ---- Backups ---------------------------------------------------------
+    SettingDef {
+        key: "backup.offsite",
+        group: "Backups",
+        label: "Keep a copy of every backup away from this server",
+        help: "Without this, a failed disk takes the sites and their backups together.",
+        kind: Kind::Bool,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Bool(false),
+    },
+    SettingDef {
+        key: "backup.endpoint",
+        group: "Backups",
+        label: "Storage address",
+        help: "For Cloudflare R2: https://<account id>.r2.cloudflarestorage.com, without the bucket name. \
+               Any storage that speaks the S3 protocol works.",
+        kind: Kind::Text,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "backup.bucket",
+        group: "Backups",
+        label: "Bucket",
+        help: "A private bucket used for nothing else.",
+        kind: Kind::Text,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "backup.region",
+        group: "Backups",
+        label: "Region",
+        help: "“auto” for Cloudflare R2.",
+        kind: Kind::Text,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::String("auto".into()),
+    },
+    SettingDef {
+        key: "backup.accessKey",
+        group: "Backups",
+        label: "Access key ID",
+        help: "Of an API token that may read and write this bucket only.",
+        kind: Kind::Text,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "backup.secretKey",
+        group: "Backups",
+        label: "Secret access key",
+        help: "",
+        kind: Kind::Secret,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "backup.password",
+        group: "Backups",
+        label: "Backup password",
+        help: "At least 12 characters. Copies are encrypted with it before they leave this server. \
+               Write it down somewhere else: without it, nobody can open them, including you.",
+        kind: Kind::Secret,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "backup.keepDays",
+        group: "Backups",
+        label: "Keep copies for (days)",
+        help: "The newest copy of each site is kept however old it is.",
+        kind: Kind::Int { min: 7, max: 730 },
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::from(30),
+    },
+    // ---- SSL -------------------------------------------------------------
+    SettingDef {
+        key: "ssl.wildcardProvider",
+        group: "SSL",
+        label: "DNS host of your site addresses",
+        help: "With this, all built-in site addresses share one wildcard certificate: a new site \
+               has HTTPS at once. Without it, each address gets its own certificate.",
+        kind: Kind::Select(&[
+            ("none", "Not connected"),
+            ("cloudflare", "Cloudflare"),
+            ("hostinger", "Hostinger"),
+            ("digitalocean", "DigitalOcean"),
+            ("gandi", "Gandi"),
+            ("hetzner", "Hetzner"),
+            ("ionos", "IONOS"),
+        ]),
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::String("none".into()),
+    },
+    SettingDef {
+        key: "ssl.wildcardToken",
+        group: "SSL",
+        label: "API token",
+        help: "Allowed to edit DNS for the zone your site addresses are in. Stored encrypted.",
+        kind: Kind::Secret,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
     // ---- Mail ------------------------------------------------------------
     SettingDef {
         key: "mail.transport",
@@ -543,6 +646,18 @@ pub static REGISTRY: &[SettingDef] = &[
     },
 ];
 
+/// Where copies of backups are kept, and the password they are locked with.
+#[derive(Clone)]
+pub struct Offsite {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub password: String,
+    pub keep_days: i64,
+}
+
 fn opt(v: &Option<String>) -> Value {
     match v {
         Some(s) => Value::String(s.clone()),
@@ -613,6 +728,11 @@ pub fn validate(key: &str, raw: &str) -> Result<Option<Value>> {
                 "“{}” is not set from this form",
                 d.label
             )))
+        }
+        // Said in the help text, and worth holding to: the copies leave this
+        // server, and guessing at one costs an attacker nothing but time.
+        Kind::Secret if key == "backup.password" && !t.is_empty() && t.chars().count() < 12 => {
+            return Err(ProError::BadRequest("The backup password must be at least 12 characters.".into()))
         }
         Kind::Text | Kind::Secret => {
             if t.is_empty() {
@@ -983,6 +1103,42 @@ impl Effective {
     }
 
     // ---- platform --------------------------------------------------------
+
+    /// Where copies of backups go, once every part of it is filled in.
+    pub fn offsite(&self) -> Option<Offsite> {
+        if !self.bool("backup.offsite") {
+            return None;
+        }
+        self.offsite_as_entered()
+    }
+
+    /// The same, switched on or not: for trying it out first.
+    pub fn offsite_as_entered(&self) -> Option<Offsite> {
+        Some(Offsite {
+            endpoint: self.opt_string("backup.endpoint")?,
+            bucket: self.opt_string("backup.bucket")?,
+            region: self.string("backup.region"),
+            access_key: self.opt_string("backup.accessKey")?,
+            secret_key: self.opt_string("backup.secretKey")?,
+            password: self.opt_string("backup.password")?,
+            keep_days: self.int("backup.keepDays"),
+        })
+    }
+
+    /// Copies are switched on, but something they need is missing.
+    pub fn offsite_is_incomplete(&self) -> bool {
+        self.bool("backup.offsite") && self.offsite_as_entered().is_none()
+    }
+
+    /// The DNS host for the platform's wildcard certificate, and its token.
+    /// `None` until both are set.
+    pub fn wildcard_dns(&self) -> Option<(String, String)> {
+        let provider = self.string("ssl.wildcardProvider");
+        if provider.is_empty() || provider == "none" {
+            return None;
+        }
+        Some((provider, self.opt_string("ssl.wildcardToken")?))
+    }
 
     pub fn platform_name(&self) -> String {
         let n = self.string("platform.name");

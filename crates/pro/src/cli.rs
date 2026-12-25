@@ -18,6 +18,8 @@ pub enum Command {
     TenantBinary,
     Db,
     CreateStaff(Args),
+    RestorePlatform(Args),
+    RestoreSites,
     Help,
     Version,
 }
@@ -68,6 +70,8 @@ pub fn parse() -> Command {
         "doctor" | "check" => Command::Doctor,
         "tenant-binary" => Command::TenantBinary,
         "db" | "database" => Command::Db,
+        "restore-platform" => Command::RestorePlatform(args),
+        "restore-sites" => Command::RestoreSites,
         "create-staff" | "createstaff" | "staff" => Command::CreateStaff(args),
         "version" | "--version" | "-V" => Command::Version,
         _ => Command::Help,
@@ -87,6 +91,8 @@ COMMANDS
     doctor                Check this machine can serve the current config
     db                    Create and check the database, on either engine
     create-staff          Create an operator login
+    restore-platform      Rebuild a platform in an empty folder from its copy
+    restore-sites         Queue a restore for every site whose files are missing
     version               Print the version
 
 SETUP OPTIONS
@@ -104,6 +110,14 @@ CREATE-STAFF OPTIONS
     --name <name>         Required
     --password <password> Prompted for if omitted
     --role <role>         owner | admin | support (default: owner)
+
+RESTORE-PLATFORM OPTIONS
+    --endpoint <url>      The storage address, e.g. https://<id>.r2.cloudflarestorage.com
+    --bucket <name>       The bucket the copies are in
+    --access-key <id>     Access key ID
+    --region <name>       auto unless your storage says otherwise
+    The secret key and the backup password are asked for, or read from
+    VUUUT_BACKUP_SECRET_KEY and VUUUT_BACKUP_PASSWORD.
 
 DATABASE
     With no `database.url` configured the platform uses a SQLite file at
@@ -699,6 +713,59 @@ pub async fn db() -> Result<()> {
     }
 
     println!("\nReady. Run: vuuut-pro serve\n");
+    Ok(())
+}
+
+/// Rebuild a platform from its copy, in the folder this is run in.
+pub async fn restore_platform(args: Args) -> Result<()> {
+    let need = |key: &str, env: &str, prompt: &str| -> Result<String> {
+        if let Some(v) = args.get(key) {
+            return Ok(v.to_string());
+        }
+        match std::env::var(env) {
+            Ok(v) if !v.is_empty() => Ok(v),
+            _ if std::io::stdin().is_terminal() => ask(prompt, None),
+            _ => Err(ProError::Config(format!("--{key} or {env} is required"))),
+        }
+    };
+    let offsite = pro_core::settings::Offsite {
+        endpoint: need("endpoint", "VUUUT_BACKUP_ENDPOINT", "Storage address")?,
+        bucket: need("bucket", "VUUUT_BACKUP_BUCKET", "Bucket")?,
+        region: args.get("region").unwrap_or("auto").to_string(),
+        access_key: need("access-key", "VUUUT_BACKUP_ACCESS_KEY", "Access key ID")?,
+        secret_key: need("secret-key", "VUUUT_BACKUP_SECRET_KEY", "Secret access key")?,
+        password: need("password", "VUUUT_BACKUP_PASSWORD", "Backup password")?,
+        keep_days: 30,
+    };
+    let dir = std::env::current_dir()?;
+    let from = pro_web::offsite::restore_platform(&offsite, &dir).await?;
+    println!(
+        "Restored the platform from {from}.\n\n\
+         Next: check pro.json for this server's own address and paths, run\n\
+         `vuuut-pro restore-sites`, then `vuuut-pro serve`."
+    );
+    Ok(())
+}
+
+/// Queue every missing site. They are restored once the platform runs.
+pub async fn restore_sites() -> Result<()> {
+    let config = Config::load(None)?;
+    let target = config.db_target()?;
+    let db = pro_db::open(&target, config.database.pool_size(target.engine())).await?;
+    let settings = pro_db::SettingsStore::load(&db, std::sync::Arc::new(config.clone())).await?;
+    let offsite = settings.current().offsite_as_entered();
+    let found = pro_web::offsite::restore_sites(&db, &config, offsite.as_ref()).await?;
+    println!("{} site(s) will be restored when the platform runs: {}", found.queued.len(), found.queued.join(", "));
+    if !found.lost.is_empty() {
+        println!("No backup was found for: {}", found.lost.join(", "));
+    }
+    if !found.unknown.is_empty() {
+        println!(
+            "The storage also has copies of sites made after the platform's own last backup: {}.\n\
+             Create those sites again, then restore them from their copies.",
+            found.unknown.join(", ")
+        );
+    }
     Ok(())
 }
 

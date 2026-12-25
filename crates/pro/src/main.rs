@@ -66,6 +66,8 @@ async fn run(command: cli::Command) -> Result<()> {
         cli::Command::Doctor => cli::doctor().await,
         cli::Command::TenantBinary => cli::tenant_binary().await,
         cli::Command::Db => cli::db().await,
+        cli::Command::RestorePlatform(args) => cli::restore_platform(args).await,
+        cli::Command::RestoreSites => cli::restore_sites().await,
         cli::Command::CreateStaff(args) => cli::create_staff(args).await,
         cli::Command::Serve => serve_platform().await,
     }
@@ -150,6 +152,7 @@ async fn serve_platform() -> Result<()> {
         config.subdomain_base.clone(),
     ));
 
+    let certs = Arc::new(pro_certs::CertStore::default());
     let state = pro_web::AppState {
         db: db.clone(),
         config: config.clone(),
@@ -157,6 +160,8 @@ async fn serve_platform() -> Result<()> {
         supervisor: supervisor.clone(),
         hosts: hosts.clone(),
         forwarder: pro_proxy::Forwarder::new(),
+        throttle: Arc::new(pro_web::throttle::Throttle::default()),
+        certs: certs.clone(),
     };
 
     // ---- background loops ------------------------------------------------
@@ -212,34 +217,14 @@ async fn serve_platform() -> Result<()> {
         return Ok(());
     }
 
-    // The hostnames to hold certificates for: the platform's own, plus every
-    // live tenant domain.
-    let reload = Arc::new(tokio::sync::Notify::new());
-    let domains = certificate_domains(&db, &config).await?;
-    tracing::info!("holding certificates for {} hostname(s)", domains.len());
-
-    // Re-read the set on demand, so a domain that passes its DNS check is
-    // picked up without a restart.
-    let domain_source = {
-        let db = db.clone();
-        let config = config.clone();
-        move || {
-            // A blocking read inside a sync closure: this runs at most once
-            // per domain change, never per request.
-            futures::executor::block_on(certificate_domains(&db, &config)).unwrap_or_default()
-        }
-    };
-
-    // Nudge the certificate set periodically, so a newly verified domain is
-    // picked up even though nothing signals this directly.
-    {
-        let reload = reload.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                reload.notify_one();
-            }
-        });
+    // Before listening, so the first visitor after a restart has HTTPS.
+    let held = pro_web::certificates::load(&state).await?;
+    tracing::info!("holding {held} certificate(s)");
+    if config.ssl.staging {
+        tracing::warn!(
+            "ssl.staging is on: certificates come from Let's Encrypt's test CA and browsers \
+             will not trust them. Remove it once the setup works."
+        );
     }
 
     if config.server.http_port > 0 {
@@ -252,51 +237,9 @@ async fn serve_platform() -> Result<()> {
         });
     }
 
-    serve::serve_acme(
-        &bind,
-        app,
-        domains,
-        config.ssl.email.clone(),
-        config.ssl.staging,
-        &config.cert_dir(),
-        reload,
-        domain_source,
-    )
-    .await
-    .map_err(|e| ProError::Internal(format!("listening on {bind}: {e}")))?;
+    tokio::spawn(pro_web::certificates::run(state));
+    serve::serve_tls(&bind, app, certs)
+        .await
+        .map_err(|e| ProError::Internal(format!("listening on {bind}: {e}")))?;
     Ok(())
-}
-
-/// Every hostname this platform should hold a certificate for.
-///
-/// Only *live* domains. A pending custom domain has not been proved to belong
-/// to the customer who added it, and ordering a certificate for it would mean
-/// asking a certificate authority to vouch for a hostname somebody else may
-/// control — which would also fail, and burn rate limit doing so.
-async fn certificate_domains(
-    db: &pro_db::Db,
-    config: &Config,
-) -> Result<Vec<String>> {
-    let mut domains = vec![config.host()];
-    // Passthrough hostnames: their own server, our certificate.
-    for name in config.passthrough.keys() {
-        let name = pro_core::normalize_host(name);
-        if !domains.contains(&name) {
-            domains.push(name);
-        }
-    }
-    for (domain, _tenant) in pro_db::domains::all_routable(db).await? {
-        if !domains.contains(&domain) {
-            domains.push(domain);
-        }
-    }
-    // Only hostnames a public certificate authority could validate.
-    domains.retain(|d| {
-        !d.is_empty()
-            && d != "localhost"
-            && !d.ends_with(".localhost")
-            && !d.ends_with(".local")
-            && d.parse::<std::net::IpAddr>().is_err()
-    });
-    Ok(domains)
 }

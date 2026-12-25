@@ -120,18 +120,55 @@ pub async fn enqueue_unique(
     enqueue(pool, kind, tenant_id, payload).await.map(Some)
 }
 
+/// Drop every unfinished job of one kind. For a database that came back from a
+/// backup, where what was queued belongs to a server that is gone.
+pub async fn cancel(pool: &Db, kind: &str) -> Result<u64> {
+    let r = sqlx::query("DELETE FROM jobs WHERE kind = ? AND status IN ('pending', 'running')")
+        .bind(kind)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(r.rows_affected())
+}
+
+/// Two kinds of worker, so that waiting on somebody's nameservers does not
+/// hold up somebody else's backup.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lane {
+    /// Checking domains: many, quick, and now and then very slow.
+    Dns,
+    /// Everything else.
+    Work,
+}
+
 /// Take the next due job, marking it running in the same statement.
 ///
 /// The `status = 'pending'` in the WHERE clause is the lock: two workers
 /// racing on the same row produce one UPDATE that matches and one that does
 /// not, and only the winner gets the job back.
-pub async fn claim(pool: &Db) -> Result<Option<Job>> {
+///
+/// Work is never handed out twice for one site at a time: a backup running
+/// beside a restore of the same folder would keep half of each.
+pub async fn claim(pool: &Db, lane: Lane) -> Result<Option<Job>> {
+    // Choosing and marking are two statements. Between them another worker
+    // could choose a second job of the same site.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ONE_AT_A_TIME.lock().await;
+
     let now = now_iso();
+    let which = match lane {
+        Lane::Dns => "kind = 'verify_domain'",
+        Lane::Work => {
+            "kind <> 'verify_domain' AND (tenant_id IS NULL OR tenant_id NOT IN (\
+                SELECT r.tenant_id FROM jobs r WHERE r.status = 'running' \
+                  AND r.kind <> 'verify_domain' AND r.tenant_id IS NOT NULL))"
+        }
+    };
     loop {
-        let candidate: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM jobs WHERE status = 'pending' AND run_after <= ? \
-             ORDER BY run_after LIMIT 1",
-        )
+        let candidate: Option<String> = sqlx::query_scalar(&format!(
+            "SELECT id FROM jobs WHERE status = 'pending' AND run_after <= ? AND {which} \
+             ORDER BY run_after LIMIT 1"
+        ))
         .bind(&now)
         .fetch_optional(pool)
         .await
@@ -318,14 +355,14 @@ mod tests {
         let pool = pool().await;
         enqueue(&pool, "provision_tenant", Some("t1"), json!({"slug": "alice"})).await.unwrap();
 
-        let job = claim(&pool).await.unwrap().expect("a job is due");
+        let job = claim(&pool, Lane::Work).await.unwrap().expect("a job is due");
         assert_eq!(job.kind, "provision_tenant");
         assert_eq!(job.tenant_id.as_deref(), Some("t1"));
         assert_eq!(job.payload["slug"], "alice");
         assert_eq!(job.attempts, 1, "claiming counts as an attempt");
 
         complete(&pool, &job.id).await.unwrap();
-        assert!(claim(&pool).await.unwrap().is_none(), "nothing left");
+        assert!(claim(&pool, Lane::Work).await.unwrap().is_none(), "nothing left");
     }
 
     /// The crux: a job must be handed to exactly one worker. Two workers
@@ -334,8 +371,8 @@ mod tests {
     async fn a_job_is_claimed_only_once() {
         let pool = pool().await;
         enqueue(&pool, "backup_tenant", Some("t1"), json!({})).await.unwrap();
-        assert!(claim(&pool).await.unwrap().is_some());
-        assert!(claim(&pool).await.unwrap().is_none(), "already running");
+        assert!(claim(&pool, Lane::Work).await.unwrap().is_some());
+        assert!(claim(&pool, Lane::Work).await.unwrap().is_none(), "already running");
     }
 
     #[tokio::test]
@@ -344,10 +381,10 @@ mod tests {
         enqueue_at(&pool, "backup_tenant", None, json!({}), &pro_core::days_from_now(1))
             .await
             .unwrap();
-        assert!(claim(&pool).await.unwrap().is_none(), "not due yet");
+        assert!(claim(&pool, Lane::Work).await.unwrap().is_none(), "not due yet");
 
         enqueue(&pool, "measure_storage", None, json!({})).await.unwrap();
-        assert_eq!(claim(&pool).await.unwrap().unwrap().kind, "measure_storage");
+        assert_eq!(claim(&pool, Lane::Work).await.unwrap().unwrap().kind, "measure_storage");
     }
 
     /// Retries back off rather than hammering. A DNS check does not propagate
@@ -355,12 +392,12 @@ mod tests {
     #[tokio::test]
     async fn failures_back_off_then_give_up() {
         let pool = pool().await;
-        enqueue(&pool, "verify_domain", Some("t1"), json!({})).await.unwrap();
+        enqueue(&pool, "backup_tenant", Some("t1"), json!({})).await.unwrap();
 
-        let job = claim(&pool).await.unwrap().unwrap();
+        let job = claim(&pool, Lane::Work).await.unwrap().unwrap();
         fail(&pool, &job, "no A record yet").await.unwrap();
         // Rescheduled into the future, so it is not immediately re-claimable.
-        assert!(claim(&pool).await.unwrap().is_none());
+        assert!(claim(&pool, Lane::Work).await.unwrap().is_none());
 
         // Walk it up to the attempt ceiling.
         for attempt in 1..MAX_ATTEMPTS {
@@ -369,7 +406,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-            let j = claim(&pool).await.unwrap().expect("due again");
+            let j = claim(&pool, Lane::Work).await.unwrap().expect("due again");
             assert_eq!(j.attempts, attempt + 1);
             fail(&pool, &j, "still no A record").await.unwrap();
         }
@@ -380,7 +417,7 @@ mod tests {
 
         // An operator can put it back.
         retry(&pool, &failed[0].id).await.unwrap();
-        let again = claim(&pool).await.unwrap().expect("requeued");
+        let again = claim(&pool, Lane::Work).await.unwrap().expect("requeued");
         assert_eq!(again.attempts, 1, "attempts reset");
     }
 
@@ -390,11 +427,11 @@ mod tests {
     async fn recovers_jobs_interrupted_by_a_restart() {
         let pool = pool().await;
         enqueue(&pool, "provision_tenant", Some("t1"), json!({})).await.unwrap();
-        let job = claim(&pool).await.unwrap().unwrap();
+        let job = claim(&pool, Lane::Work).await.unwrap().unwrap();
         assert_eq!(job.status, "running");
 
         assert_eq!(requeue_orphans(&pool).await.unwrap(), 1);
-        assert!(claim(&pool).await.unwrap().is_some(), "claimable again");
+        assert!(claim(&pool, Lane::Work).await.unwrap().is_some(), "claimable again");
     }
 
     /// A crash loop must not retry one job forever.
@@ -410,7 +447,7 @@ mod tests {
             .unwrap();
 
         requeue_orphans(&pool).await.unwrap();
-        assert!(claim(&pool).await.unwrap().is_none());
+        assert!(claim(&pool, Lane::Work).await.unwrap().is_none());
         assert_eq!(list_failed(&pool, 10).await.unwrap().len(), 1);
     }
 
@@ -427,7 +464,7 @@ mod tests {
         assert!(enqueue_unique(&pool, "backup_tenant", Some("t2"), json!({})).await.unwrap().is_some());
 
         // Once it has run, another may be queued.
-        let job = claim(&pool).await.unwrap().unwrap();
+        let job = claim(&pool, Lane::Work).await.unwrap().unwrap();
         complete(&pool, &job.id).await.unwrap();
         assert!(enqueue_unique(&pool, "backup_tenant", Some(&job.tenant_id.unwrap()), json!({}))
             .await
@@ -440,13 +477,13 @@ mod tests {
     #[tokio::test]
     async fn survives_a_corrupt_payload() {
         let pool = pool().await;
-        let id = enqueue(&pool, "verify_domain", None, json!({})).await.unwrap();
+        let id = enqueue(&pool, "backup_tenant", None, json!({})).await.unwrap();
         sqlx::query("UPDATE jobs SET payload = '{broken' WHERE id = ?")
             .bind(&id)
             .execute(&pool)
             .await
             .unwrap();
-        let job = claim(&pool).await.unwrap().expect("still claimable");
+        let job = claim(&pool, Lane::Work).await.unwrap().expect("still claimable");
         assert!(job.payload.is_null());
     }
 
@@ -454,8 +491,8 @@ mod tests {
     #[tokio::test]
     async fn truncates_huge_errors() {
         let pool = pool().await;
-        enqueue(&pool, "verify_domain", None, json!({})).await.unwrap();
-        let job = claim(&pool).await.unwrap().unwrap();
+        enqueue(&pool, "backup_tenant", None, json!({})).await.unwrap();
+        let job = claim(&pool, Lane::Work).await.unwrap().unwrap();
         fail(&pool, &job, &"x".repeat(50_000)).await.unwrap();
         let stored: String = sqlx::query_scalar("SELECT last_error FROM jobs WHERE id = ?")
             .bind(&job.id)
@@ -469,7 +506,7 @@ mod tests {
     async fn purges_finished_work_but_keeps_failures() {
         let pool = pool().await;
         let done = enqueue(&pool, "measure_storage", None, json!({})).await.unwrap();
-        let job = claim(&pool).await.unwrap().unwrap();
+        let job = claim(&pool, Lane::Work).await.unwrap().unwrap();
         complete(&pool, &job.id).await.unwrap();
         sqlx::query("UPDATE jobs SET finished_at = ? WHERE id = ?")
             .bind(pro_core::days_from_now(-60))
@@ -480,5 +517,23 @@ mod tests {
 
         assert_eq!(purge_done(&pool, 30).await.unwrap(), 1);
         assert_eq!(count_by_status(&pool).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_slow_domain_check_holds_nothing_up() {
+        let pool = pool().await;
+        enqueue(&pool, "verify_domain", Some("t1"), json!({})).await.unwrap();
+        enqueue(&pool, "backup_tenant", Some("t1"), json!({})).await.unwrap();
+        enqueue(&pool, "restore_tenant", Some("t1"), json!({})).await.unwrap();
+        enqueue(&pool, "backup_tenant", Some("t2"), json!({})).await.unwrap();
+
+        assert_eq!(claim(&pool, Lane::Dns).await.unwrap().unwrap().kind, "verify_domain");
+        let first = claim(&pool, Lane::Work).await.unwrap().unwrap();
+        let second = claim(&pool, Lane::Work).await.unwrap().unwrap();
+        assert_ne!(first.tenant_id, second.tenant_id, "one at a time for each site");
+        assert!(claim(&pool, Lane::Work).await.unwrap().is_none(), "t1 is still busy");
+        complete(&pool, &first.id).await.unwrap();
+        complete(&pool, &second.id).await.unwrap();
+        assert_eq!(claim(&pool, Lane::Work).await.unwrap().unwrap().tenant_id.as_deref(), Some("t1"));
     }
 }

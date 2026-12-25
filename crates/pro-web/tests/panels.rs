@@ -78,6 +78,8 @@ async fn platform() -> (pro_web::AppState, tempdir::Dir) {
         supervisor,
         hosts,
         forwarder: pro_proxy::Forwarder::new(),
+        throttle: Arc::new(pro_web::throttle::Throttle::default()),
+        certs: Arc::new(pro_certs::CertStore::default()),
     };
     (state, dir)
 }
@@ -245,6 +247,30 @@ async fn every_dashboard_page_renders() {
         assert!(body.contains(r#"href="/dashboard/billing""#), "{path}: no Billing link");
         assert!(body.contains(r#"href="/dashboard/account""#), "{path}: no Account link");
         assert!(body.contains(r#"href="/dashboard/domains""#), "{path}: no Domains link");
+    }
+}
+
+/// Guessing at a password is refused after a few tries, on both doors, and
+/// the right password is refused with it until the wait is over.
+#[tokio::test]
+async fn password_guessing_is_stopped_on_both_sign_in_forms() {
+    let (state, _dir) = platform().await;
+    as_customer(&state).await;
+    as_operator(&state, StaffRole::Owner).await;
+
+    for (path, email, password) in [
+        ("/dashboard/signin", "owner@example.com", "a-long-enough-password"),
+        ("/owner/signin", "ops@example.com", "a-very-long-operator-password"),
+    ] {
+        let wrong = format!("email={email}&password=wrong");
+        for _ in 0..pro_web::throttle::SIGNIN_PAIR.max {
+            send(&state, "POST", path, None, Some(&wrong)).await;
+        }
+        let right = format!("email={email}&password={password}");
+        let (_, headers, _) = send(&state, "POST", path, None, Some(&right)).await;
+        assert!(headers.get(header::SET_COOKIE).is_none(), "{path}: signed in anyway");
+        let back = headers[header::LOCATION].to_str().unwrap();
+        assert!(back.starts_with(path) && back.contains("Too+many") || back.contains("Too%20many"), "{path}: {back}");
     }
 }
 
@@ -1377,10 +1403,9 @@ mod tempdir {
 
     impl Dir {
         pub fn new() -> Self {
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            // Not the clock: two tests starting together read the same time, and the
+            // first to finish deleted the other's directory.
+            let unique = pro_core::ids::object_id();
             let path = std::env::temp_dir().join(format!("pro-web-test-{unique}"));
             std::fs::create_dir_all(&path).unwrap();
             Dir(path)

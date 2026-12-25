@@ -171,19 +171,56 @@ async fn check_txt(
     false
 }
 
+/// Wait until `value` can be read back at `host`, or `limit` has passed.
+///
+/// A record written through a DNS host's API takes a moment to reach its
+/// nameservers, and a certificate authority that looks too early remembers
+/// the empty answer. A fresh resolver each time, for the same reason.
+pub async fn wait_for_txt(host: &str, value: &str, limit: std::time::Duration) -> bool {
+    use hickory_resolver::proto::rr::{RData, RecordType};
+    let began = std::time::Instant::now();
+    while began.elapsed() < limit {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let Ok(resolver) = resolver() else { return false };
+        let Ok(found) = resolver.lookup(format!("{host}."), RecordType::TXT).await else { continue };
+        let seen = found.answers().iter().any(|r| match &r.data {
+            RData::TXT(txt) => {
+                txt.txt_data.iter().map(|b| String::from_utf8_lossy(b)).collect::<String>() == value
+            }
+            _ => false,
+        });
+        if seen {
+            // The other nameservers of the zone may be a little behind.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn resolver() -> Result<hickory_resolver::TokioResolver> {
+    use hickory_resolver::config::{ResolverConfig, CLOUDFLARE};
+    use hickory_resolver::net::runtime::TokioRuntimeProvider;
     // The system resolver, so an operator's own DNS choices — a local
     // forwarder, a split-horizon zone — are honoured rather than bypassed.
-    // A platform whose resolver cannot be built is misconfigured in a way
-    // worth reporting, not worth silently routing around.
-    Ok(hickory_resolver::Resolver::builder_tokio()
-        .map_err(|e| {
-            pro_core::ProError::Unavailable(format!("could not read DNS configuration: {e}"))
-        })?
+    //
+    // Where that configuration cannot be read at all, a public resolver
+    // instead. It happens on ordinary machines: a `nameserver fe80::1%en0`
+    // line, which phones and home routers hand out, is refused as invalid,
+    // and every domain check then failed with nothing wrong with the domain.
+    let builder = match hickory_resolver::Resolver::builder_tokio() {
+        Ok(builder) => builder,
+        Err(e) => {
+            tracing::warn!("could not read this machine's DNS configuration ({e}); using 1.1.1.1");
+            hickory_resolver::Resolver::builder_with_config(
+                ResolverConfig::udp_and_tcp(&CLOUDFLARE),
+                TokioRuntimeProvider::default(),
+            )
+        }
+    };
+    builder
         .build()
-        .map_err(|e| {
-            pro_core::ProError::Unavailable(format!("could not start DNS resolver: {e}"))
-        })?)
+        .map_err(|e| pro_core::ProError::Unavailable(format!("could not start DNS resolver: {e}")))
 }
 
 /// The instructions shown to a customer attaching a domain.
