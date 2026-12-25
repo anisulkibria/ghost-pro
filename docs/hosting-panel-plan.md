@@ -296,12 +296,12 @@ built-in plan with no limits, which is never sold or listed. One function,
 `is_billed(site)`, is asked by every billing sweep, webhook, payment screen
 and revenue figure, so no path can suspend your own site.
 
-- [ ] 1.1 New shell and navigation for both sides, and the one-site screen
+- [x] 1.1 New shell and navigation for both sides, and the one-site screen
   with its tabs. Existing pages move into it.
-- [ ] 1.2 Migration: `billing_mode`, `purpose` (website, demo, staging, test),
+- [x] 1.2 Migration: `billing_mode`, `purpose` (website, demo, staging, test),
   `complimentary_until`, `always_on`, `noindex`, labels, and the house
   account.
-- [ ] 1.3 **New site for own use** (owner and administrators):
+- [x] 1.3 **New site for own use** (owner and administrators):
   1. Purpose and name
   2. Address: a platform address or your own domain
   3. Theme, picked from the library with screenshots
@@ -309,9 +309,9 @@ and revenue figure, so no path can suspend your own site.
      copy of an existing site
   5. Admin sign-in: a person on staff, or a generated password
   6. Options: always on, hidden from search engines, password wall, limits
-- [ ] 1.4 Progress shown step by step while the site is built, as a job, with
+- [x] 1.4 Progress shown step by step while the site is built, as a job, with
   a retry that continues where it stopped.
-- [ ] 1.5 **Theme demos as a group:**
+- [x] 1.5 **Theme demos as a group:**
   - Create demos for all themes at once, at `<theme>.demo.vuuut.com`
   - A saved clean copy per demo and a reset every night, or by button
   - Refresh one or all when a theme is updated
@@ -320,12 +320,27 @@ and revenue figure, so no path can suspend your own site.
     strictly read-only: the CMS refuses every create, edit and delete on the
     server, whatever the screen offers
   - Links written back to the theme's page on vuuut.com
-- [ ] 1.6 Hand a site over: internal to a customer (with a plan and a start
+- [x] 1.6 Hand a site over: internal to a customer (with a plan and a start
   date), and back. Create a customer and their site by hand.
-- [ ] 1.7 One-click sign-in to any site's admin, recorded in the audit log.
+- [x] 1.7 One-click sign-in to any site's admin, recorded in the audit log.
   For a customer's site, only when the customer has allowed support access.
-- [ ] 1.8 Bulk actions on a list of sites: restart, back up, update, reset,
+- [x] 1.8 Bulk actions on a list of sites: restart, back up, update, reset,
   label, delete.
+
+**What changed while building it:**
+
+- A site's address is given at creation and a domain of your own is added
+  afterwards, on its Domains tab, as for a customer.
+- The password wall (1.3) waits for 3.9, which builds it for subscribers too.
+- vuuut.com is not written to (1.5). The Themes page has a list of demo
+  addresses to copy instead.
+- The public side of a demo takes nothing in either, apart from a cart: what
+  a visitor wrote would be on show in an admin that is open to everybody, and
+  a sign-up form that sends email could be used to bother strangers.
+- "Update" is not among the bulk actions (1.8): every site runs the same
+  Vuuut, updated for all of them on the Updates page.
+- A demo that is handed over leaves the demo address, its public account is
+  switched off, and search engines may list it.
 
 **Done when:** you can go from the panel to a running demo of any theme
 without a customer account, and billing sweeps, webhooks and revenue ignore
@@ -533,3 +548,6 @@ followed unless the user says otherwise.
   build and update them together.
 - 2026-12-25: the local install was started on it (`run/pro.json` now points at
   the current CMS build). Phase 1 started.
+- 2026-12-25: phase 1 built and tested, on SQLite and MySQL, and gone through
+  in a browser: a website, a theme demo, a copy, handing over, support sign-in,
+  bulk actions. It needs the CMS of the same day. Not live. Next: phase 2.

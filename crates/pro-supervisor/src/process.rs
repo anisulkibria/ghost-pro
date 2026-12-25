@@ -431,9 +431,57 @@ impl Supervisor {
         running.into_iter().map(|(id, _)| id).collect()
     }
 
+    /// The CMS binary sites run.
+    pub fn binary(&self) -> &std::path::Path {
+        &self.vuuut_binary
+    }
+
+    /// Run one of the CMS's own commands on a site, and wait for it.
+    ///
+    /// Its last words come back as the error: they say what was wrong far
+    /// better than an exit code.
+    pub async fn command(&self, tenant: &Tenant, args: &[&str], limit: std::time::Duration) -> Result<()> {
+        let run = Command::new(&self.vuuut_binary)
+            .args(args)
+            .current_dir(self.config.tenant_dir(&tenant.id))
+            .env("VUUUT_ENV", &self.config.tenants.env)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(limit, run)
+            .await
+            .map_err(|_| ProError::Unavailable(format!("`vuuut {}` did not finish in {} minutes", args.join(" "), limit.as_secs() / 60)))?
+            .map_err(|e| ProError::Internal(format!("could not run {}: {e}", self.vuuut_binary.display())))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it said nothing");
+        Err(ProError::Unavailable(format!("`vuuut {}` failed: {}", args[0], plain(last))))
+    }
+
     pub fn config(&self) -> &Arc<Config> {
         &self.config
     }
+}
+
+/// A log line without its colours, time and module.
+fn plain(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let out = out.trim();
+    ["ERROR ", " WARN "].iter().find_map(|level| out.split_once(level)).map(|(_, rest)| rest.trim()).unwrap_or(out).to_string()
 }
 
 /// Find the `vuuut` binary, so a missing one fails at boot with a message
@@ -538,6 +586,16 @@ mod tests {
             // supervisor does reads it — it spawns and signals a process —
             // so the fixture leaves it unset, which is also what a site
             // created before the platform kept one looks like.
+            billing_mode: pro_core::BillingMode::Subscription,
+            purpose: None,
+            complimentary_until: None,
+            always_on: false,
+            noindex: false,
+            labels: String::new(),
+            theme: String::new(),
+            setup: "{}".into(),
+            reset_at: None,
+            support_until: None,
             next_wake_at: None,
             storage_warned: 0,
         }

@@ -75,10 +75,32 @@ pub fn apply_host_settings(body: &mut Value, mut host: Value) {
     if let Some(value) = body.pointer("/hostSettings/emailQuota/autoStop") {
         host["emailQuota"]["autoStop"] = value.clone();
     }
+    // A demo stays one whatever its limits: losing this would open its admin.
+    if let Some(demo) = body.pointer("/hostSettings/demo") {
+        host["demo"] = demo.clone();
+    }
     body["hostSettings"] = host;
 }
 
-pub fn apply_email_allowance(body: &mut Value, max: i64) {
+/// Make a site a demo, or stop it being one.
+pub fn set_demo(body: &mut Value, demo: Option<Value>) {
+    match demo {
+        Some(demo) => body["hostSettings"]["demo"] = demo,
+        None => {
+            if let Some(host) = body.get_mut("hostSettings").and_then(Value::as_object_mut) {
+                host.remove("demo");
+            }
+        }
+    }
+}
+
+pub fn apply_email_allowance(body: &mut Value, max: Option<i64>) {
+    let Some(max) = max else {
+        if let Some(limits) = body["hostSettings"]["limits"].as_object_mut() {
+            limits.remove("emails");
+        }
+        return;
+    };
     body["hostSettings"]["limits"]["emails"] = json!({"maxPeriodic":max,"error":"Your monthly email allowance has been reached."});
     body["hostSettings"]["emailQuota"]["autoStop"] = body.pointer("/hostSettings/emailQuota/autoStop").cloned().unwrap_or(json!(true));
 }

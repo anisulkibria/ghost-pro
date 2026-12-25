@@ -158,6 +158,16 @@ impl Plan {
         }).max(0)
     }
 
+    /// Emails a month, or `None` for as many as it likes: only the owner's
+    /// own plan says that.
+    pub fn email_limit(&self) -> Option<i64> {
+        if self.slug == INTERNAL {
+            self.max_emails_per_period
+        } else {
+            Some(self.email_allowance())
+        }
+    }
+
     /// Compile this plan into the `hostSettings` object a tenant's
     /// `config.production.json` carries.
     ///
@@ -249,8 +259,7 @@ impl Plan {
         // The one periodic limit. Dated from the subscription anniversary, so
         // a tenant's email allowance resets on their own billing day rather
         // than on the first of the month.
-        {
-            let max = self.email_allowance();
+        if let Some(max) = self.email_limit() {
             limits.insert(
                 "emails".into(),
                 json!({
@@ -314,7 +323,8 @@ impl Plan {
 
         json!({
             "siteId": Value::Null,
-            "billing": { "enabled": true, "url": billing_url },
+            // Nobody is asked to pay for the owner's own site.
+            "billing": { "enabled": self.slug != INTERNAL, "url": billing_url },
             "subscription": { "start": subscription_start },
             "limits": Value::Object(limits),
             "emailQuota": {"autoStop":true},
@@ -622,6 +632,42 @@ pub fn default_plans() -> Vec<Plan> {
     ]
 }
 
+/// The plan the owner's own sites are on.
+pub const INTERNAL: &str = "internal";
+
+/// Everything, without limits. Built in rather than in the catalogue, so it is
+/// never sold, listed or edited by accident.
+pub fn internal_plan() -> Plan {
+    Plan {
+        slug: INTERNAL.into(),
+        name: "Own site".into(),
+        description: "For the platform's own sites.".into(),
+        price_cents: 0,
+        interval: "month".into(),
+        currency: "USD".into(),
+        price_ids: BTreeMap::new(),
+        max_members: None,
+        max_staff: None,
+        max_newsletters: None,
+        max_automations: None,
+        max_emails_per_period: None,
+        max_upload_bytes: None,
+        custom_themes: true,
+        theme_allowlist: vec![],
+        custom_integrations: true,
+        paid_memberships: true,
+        analytics: true,
+        social_web: true,
+        custom_fields: true,
+        public_site_access: true,
+        max_custom_domains: i64::MAX,
+        max_storage_bytes: None,
+        trial_days: 0,
+        sort_order: 0,
+        hidden: true,
+    }
+}
+
 /// The plan a site is put on when its subscription lapses.
 ///
 /// Not a plan anybody buys: it keeps the admin reachable so the owner can fix
@@ -685,7 +731,7 @@ mod tests {
             "limitCustomFields",
             "publicSiteAccess",
         ];
-        for plan in default_plans().into_iter().chain([suspended_plan()]) {
+        for plan in default_plans().into_iter().chain([suspended_plan(), internal_plan()]) {
             let hs = plan.host_settings("2026-01-01T00:00:00Z", "https://pro.example/billing");
             for name in hs["limits"].as_object().unwrap().keys() {
                 assert!(KNOWN.contains(&name.as_str()), "plan {} emitted unknown limit {name}", plan.slug);
@@ -867,5 +913,17 @@ mod tests {
         assert_eq!(p.price_display(), "$9");
         assert_eq!(bytes_display(2 << 30), "2.0 GB");
         assert_eq!(thousands(1_000_000), "1,000,000");
+    }
+
+    #[test]
+    fn the_owners_own_plan_limits_nothing_and_asks_for_nothing() {
+        let host = internal_plan().host_settings("2026-01-01T00:00:00Z", "https://pro.example/billing");
+        assert_eq!(host["limits"], json!({}));
+        assert_eq!(host["billing"]["enabled"], false);
+        assert!(!internal_plan().is_purchasable("stripe"));
+        let mut demo = internal_plan();
+        demo.max_emails_per_period = Some(0);
+        let host = demo.host_settings("2026-01-01T00:00:00Z", "https://pro.example/billing");
+        assert_eq!(host["limits"]["emails"]["maxPeriodic"], 0);
     }
 }

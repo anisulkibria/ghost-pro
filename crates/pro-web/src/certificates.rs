@@ -124,8 +124,9 @@ pub struct Due {
 
 /// Which names to order, out of everything the platform serves.
 ///
-/// `wildcard` is the platform's own `*.zone`, when the owner has set one up.
-pub fn due(wanted: &[String], held: &[Certificate], wildcard: Option<&str>, now: DateTime<Utc>) -> Vec<Due> {
+/// `wildcards` are the platform's own `*.zone`s, when the owner has connected
+/// their DNS.
+pub fn due(wanted: &[String], held: &[Certificate], wildcards: &[String], now: DateTime<Utc>) -> Vec<Due> {
     let find = |name: &str, source: &str| held.iter().find(|c| c.hostname == name && c.source == source);
     let ends = |c: &Certificate| c.not_after.as_deref().and_then(pro_core::parse_iso);
     let still_good = |c: &Certificate, days: i64| {
@@ -150,21 +151,20 @@ pub fn due(wanted: &[String], held: &[Certificate], wildcard: Option<&str>, now:
         Some(Due { name: name.to_string(), attempts: row.map(|c| c.attempts).unwrap_or(0) })
     };
 
-    let wild = wildcard.and_then(|w| find(w, ISSUED));
-    let wild_good = wild.is_some_and(|c| still_good(c, 0));
-    let wild_failing = wild.is_some_and(|c| c.attempts > 0);
-
-    let mut out: Vec<Due> = wildcard.and_then(needs).into_iter().collect();
+    let mut out: Vec<Due> = wildcards.iter().filter_map(|w| needs(w)).collect();
     for host in wanted {
         if find(host, UPLOADED).is_some_and(|c| still_good(c, BACKSTOP_DAYS)) {
             continue;
         }
-        // Under the wildcard there is nothing to order, unless it cannot be
+        // Under a wildcard there is nothing to order, unless it cannot be
         // had: then each address gets its own rather than having none.
-        let under = wildcard.is_some() && wildcard_for(host).as_deref() == wildcard;
+        let under = wildcard_for(host).filter(|w| wildcards.contains(w));
         let asked_for = find(host, ISSUED).is_some_and(|c| c.status == "pending" && c.is_held());
-        if under && !asked_for && (wild_good || !wild_failing) {
-            continue;
+        if let (Some(star), false) = (under, asked_for) {
+            let wild = find(&star, ISSUED);
+            if wild.is_some_and(|c| still_good(c, 0)) || !wild.is_some_and(|c| c.attempts > 0) {
+                continue;
+            }
         }
         out.extend(needs(host));
     }
@@ -192,12 +192,18 @@ pub async fn wanted(state: &AppState) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The platform's wildcard, when the owner has connected the zone's DNS.
-fn wildcard(state: &AppState) -> Option<(String, Provider, String)> {
+/// The platform's wildcards, when the owner has connected their DNS: one for
+/// the built-in site addresses, and one for the theme demos if those have a
+/// zone of their own.
+fn wildcards(state: &AppState) -> Vec<(String, Provider, String)> {
     let live = state.live();
-    let (provider, token) = live.wildcard_dns()?;
+    let Some((provider, token)) = live.wildcard_dns() else { return Vec::new() };
+    let Some(provider) = Provider::from_slug(&provider) else { return Vec::new() };
     let base = state.config.subdomain_base.trim_matches('.').to_ascii_lowercase();
-    is_public(&base).then_some((format!("*.{base}"), Provider::from_slug(&provider)?, token))
+    let mut zones = vec![base];
+    zones.extend(live.demo_zone());
+    zones.dedup();
+    zones.into_iter().filter(|z| is_public(z)).map(|z| (format!("*.{z}"), provider, token.clone())).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -239,8 +245,8 @@ async fn pass(
 ) -> Result<()> {
     let wanted = wanted(state).await?;
     let held = rows::all(&state.db).await?;
-    let wildcard = wildcard(state);
-    let star = wildcard.as_ref().map(|(name, _, _)| name.as_str());
+    let wildcards = wildcards(state);
+    let stars: Vec<String> = wildcards.iter().map(|(name, _, _)| name.clone()).collect();
 
     // Names nothing uses any more, such as a domain a customer removed.
     let in_use = pro_db::domains::names(&state.db).await?;
@@ -251,12 +257,12 @@ async fn pass(
         }
     }
 
-    for d in due(&wanted, &held, star, Utc::now()) {
+    for d in due(&wanted, &held, &stars, Utc::now()) {
         if !busy.lock().unwrap_or_else(|p| p.into_inner()).insert(d.name.clone()) {
             continue;
         }
-        let proof = match &wildcard {
-            Some((name, provider, token)) if *name == d.name => {
+        let proof = match wildcards.iter().find(|(name, _, _)| *name == d.name) {
+            Some((name, provider, token)) => {
                 Proof::Dns(publisher(state, name, *provider, token))
             }
             _ if d.attempts % 2 == 1 => Proof::Http,
@@ -691,9 +697,7 @@ pub async fn owner_list(State(state): State<AppState>, headers: HeaderMap, Query
         }
         let held = rows::all(&state.db).await?;
         let mut names = wanted(&state).await?;
-        if let Some((star, _, _)) = wildcard(&state) {
-            names.insert(0, star);
-        }
+        names.splice(0..0, wildcards(&state).into_iter().map(|(star, _, _)| star));
         let platform = state.config.host();
         let now = Utc::now();
         let mut table = String::new();
@@ -767,7 +771,7 @@ pub async fn owner_install_name(State(state): State<AppState>, headers: HeaderMa
 }
 
 async fn known_name(state: &AppState, name: &str) -> Result<()> {
-    if wanted(state).await?.iter().any(|n| n == name) || wildcard(state).is_some_and(|(star, _, _)| star == name) {
+    if wanted(state).await?.iter().any(|n| n == name) || wildcards(state).iter().any(|(star, _, _)| star == name) {
         Ok(())
     } else {
         Err(ProError::NotFound("No such address.".into()))
@@ -854,7 +858,8 @@ mod tests {
 
     fn names(wanted: &[&str], held: &[Certificate], star: Option<&str>) -> Vec<String> {
         let wanted: Vec<String> = wanted.iter().map(|s| s.to_string()).collect();
-        due(&wanted, held, star, Utc::now()).into_iter().map(|d| d.name).collect()
+        let stars: Vec<String> = star.iter().map(|s| s.to_string()).collect();
+        due(&wanted, held, &stars, Utc::now()).into_iter().map(|d| d.name).collect()
     }
 
     #[test]
@@ -875,7 +880,7 @@ mod tests {
     #[test]
     fn a_failure_waits_its_turn_and_then_tries_the_other_way() {
         assert!(names(&["a.com"], &[failed("a.com", 1, 1)], None).is_empty());
-        let next = due(&["a.com".into()], &[failed("a.com", 1, -1)], None, Utc::now());
+        let next = due(&["a.com".into()], &[failed("a.com", 1, -1)], &[], Utc::now());
         assert_eq!(next, [Due { name: "a.com".into(), attempts: 1 }]);
     }
 

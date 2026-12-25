@@ -1297,3 +1297,29 @@ pub async fn console_remove(
         ))
     }.await)
 }
+
+#[derive(serde::Deserialize)]
+pub struct DomainForm {
+    pub domain: String,
+}
+
+/// `POST /owner/sites/{id}/domains`: attach a domain for a customer, or to a
+/// site of the owner's own.
+pub async fn console_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::Form(form): axum::Form<DomainForm>,
+) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect(&format!("/owner/sites/{id}/domains"), &chrome, async {
+        auth::require_same_origin(&headers, &state.config.host())?;
+        let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
+        let tenant = pro_db::tenants::get(&state.db, &id).await?;
+        let added = crate::dashboard::attach_domain(&state, &tenant, form.domain.trim(), &format!("staff:{}", member.id)).await?;
+        Ok(redirect_with(
+            &format!("/owner/domains/{}", added.id),
+            Flash::ok(format!("{} added. Its DNS records are below.", added.domain)),
+        ))
+    }.await)
+}

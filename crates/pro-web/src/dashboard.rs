@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 use crate::auth;
 use crate::reply::{self, redirect_with};
+use crate::owner_site::Part;
 use crate::state::AppState;
 use crate::view::{self, attr, esc, BannerKind, Flash, NavItem, Page, PillKind, Theme, Who};
 
@@ -140,7 +141,6 @@ async fn sites_inner(
                 .plan(&tenant.plan_slug)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| tenant.plan_slug.clone());
-            let origin = state.config.public_origin(&host);
             let address = state.config.public_authority(&host);
 
             rows.push_str(&format!(
@@ -150,12 +150,11 @@ async fn sites_inner(
 <td>{status} {sleeping}</td>
 <td>{plan}</td>
 <td class="muted">{seen}</td>
-<td class="end"><a class="btn tonal small" href="{origin}/vuuut/" rel="noopener" target="_blank">{open} Admin</a></td>
+<td class="end"><a class="btn tonal small" href="/dashboard/sites/{id}/open" rel="noopener" target="_blank">{open} Admin</a></td>
 </tr>"#,
                 id = view::attr(&tenant.id),
                 name = esc(&tenant.name),
                 address = esc(&address),
-                origin = view::attr(&origin),
                 open = view::svg("open"),
                 status = view::tenant_pill(tenant.status),
                 sleeping = if tenant.status != TenantStatus::Active {
@@ -673,19 +672,31 @@ async fn pay_site_inner(state: &AppState, headers: &HeaderMap, id: &str) -> Resu
 // One site
 // ---------------------------------------------------------------------------
 
-pub async fn site(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    reply::or_page_or_signin(
-        "/dashboard/signin",
-        &chrome,
-        site_inner(&state, chrome.theme, &headers, &id, &query).await,
-    )
+macro_rules! part {
+    ($name:ident, $part:expr) => {
+        pub async fn $name(
+            State(state): State<AppState>,
+            headers: HeaderMap,
+            Path(id): Path<String>,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> Response {
+            let chrome = state.chrome(&headers);
+            reply::or_page_or_signin(
+                "/dashboard/signin",
+                &chrome,
+                site_inner(&state, chrome.theme, &headers, &id, &query, $part).await,
+            )
+        }
+    };
 }
+part!(site, Part::Overview);
+part!(site_domains, Part::Domains);
+part!(site_backups, Part::Backups);
+part!(site_settings, Part::Settings);
+
+/// The tabs a subscriber has: the owner's, in the same order, without the ones
+/// that are the owner's business.
+const PARTS: [Part; 4] = [Part::Overview, Part::Domains, Part::Backups, Part::Settings];
 
 async fn site_inner(
     state: &AppState,
@@ -693,12 +704,13 @@ async fn site_inner(
     headers: &HeaderMap,
     id: &str,
     query: &HashMap<String, String>,
+    part: Part,
 ) -> Result<Response> {
     let account = auth::account(state, headers).await?;
     let tenant = auth::owned_tenant(state, &account, id).await?;
     let live = state.live();
 
-    let plan = live.plan(&tenant.plan_slug).unwrap_or_else(|| {
+    let plan = live.plan_for(&tenant).unwrap_or_else(|| {
         // A plan removed from the catalogue while a site is on it: show what
         // is known rather than failing the page.
         let mut placeholder = pro_core::plans::suspended_plan();
@@ -737,8 +749,9 @@ async fn site_inner(
             },
         ),
         &format!(
-            r#"<a class="btn" href="{origin}/vuuut/" rel="noopener" target="_blank">{open} Open admin</a>"#,
+            r#"<a class="btn outlined" href="{origin}" rel="noopener" target="_blank">Visit</a><a class="btn" href="/dashboard/sites/{id}/open" rel="noopener" target="_blank">{open} Open admin</a>"#,
             origin = attr(&origin),
+            id = attr(&tenant.id),
             open = view::svg("open"),
         ),
     );
@@ -797,6 +810,9 @@ as this is resolved. <a href="/dashboard/billing">Go to billing</a>"#,
     }
 
     // ---- usage ------------------------------------------------------------
+    body.push_str(&crate::owner_site::tabs(&format!("/dashboard/sites/{}", tenant.id), &PARTS, part));
+
+    if part == Part::Overview {
     let members = usage.as_ref().map(|u| u.members).unwrap_or(0);
     let posts = usage.as_ref().map(|u| u.posts).unwrap_or(0);
     body.push_str(&view::section("This month"));
@@ -827,7 +843,11 @@ creating a site.</p>"#
     });
 
     // ---- domains ----------------------------------------------------------
-    body.push_str(&domains_section(state, &tenant, &domains, &plan).await?);
+    }
+    if part == Part::Domains {
+        body.push_str(&domains_section(state, &tenant, &domains, &plan).await?);
+    }
+    if part == Part::Overview {
 
     // ---- plan -------------------------------------------------------------
     body.push_str(&view::section("Plan"));
@@ -835,7 +855,9 @@ creating a site.</p>"#
         "billing",
         "green",
         &plan.name,
-        &format!(
+        &if tenant.billing_mode == pro_core::BillingMode::Complimentary {
+            crate::dashboard::free_of_charge(&tenant)
+        } else { format!(
             "{price} / {interval} · {sub}",
             price = esc(&plan.price_display()),
             interval = esc(&plan.interval),
@@ -850,11 +872,31 @@ creating a site.</p>"#
                 Some(s) => s.status.clone(),
                 None => "no subscription".to_string(),
             }),
-        ),
+        ) },
         r#"<a class="btn outlined small" href="/dashboard/billing">Change plan</a>"#,
     )));
 
     // ---- maintenance ------------------------------------------------------
+    }
+    if part == Part::Settings {
+        let allowed = tenant.allows_support();
+        body.push_str(&view::section("Help from support"));
+        body.push_str(&view::rows(&view::row(
+            "shield",
+            if allowed { "green" } else { "slate" },
+            if allowed { "Support can sign in to this site" } else { "Support cannot sign in to this site" },
+            &esc(&if allowed {
+                format!("Until {}. Each time is recorded.", view::when(tenant.support_until.as_deref()))
+            } else {
+                "Allow it when you have asked for help with something in your site's admin. It ends by itself after 7 days.".into()
+            }),
+            &format!(
+                r#"<form method="post" action="/dashboard/sites/{}/support" class="inline"><button class="btn outlined small" name="allow" value="{}" type="submit">{}</button></form>"#,
+                attr(&tenant.id),
+                if allowed { "no" } else { "yes" },
+                if allowed { "Stop now" } else { "Allow for 7 days" },
+            ),
+        )));
     body.push_str(&view::section("Maintenance"));
     body.push_str(&view::rows(&format!(
         "{restart}{delete}",
@@ -904,7 +946,10 @@ creating a site.</p>"#
         }
         body.push_str(&format!(r#"<p><a href="{origin}/vuuut/analytics/click/" target="_blank" rel="noopener">Open native analytics in your site's Admin</a></p><form method="post" action="/dashboard/sites/{id}/click"><button class="btn outlined small" name="action" value="retry">Retry sync</button> <button class="btn outlined small" name="action" value="rotate">Rotate credential</button> <button class="btn outlined small" name="action" value="disconnect">Disconnect</button> <button class="btn outlined small" name="action" value="connect">Reconnect</button></form>"#,origin=attr(&origin),id=attr(&tenant.id)));
     }
-    body.push_str(&backups_section(state, &tenant).await?);
+    }
+    if part == Part::Backups {
+        body.push_str(&backups_section(state, &tenant).await?);
+    }
 
     Ok(shell(
         state,
@@ -1120,6 +1165,14 @@ pub struct AddDomainForm {
     pub domain: String,
 }
 
+/// What a site that was given to its customer costs them, and until when.
+pub(crate) fn free_of_charge(tenant: &pro_core::Tenant) -> String {
+    match tenant.complimentary_until.as_deref() {
+        Some(until) => format!("Free of charge until {}. After that you choose whether to subscribe.", esc(&view::when(Some(until)))),
+        None => "Free of charge".into(),
+    }
+}
+
 /// Where a domain action sends the customer afterwards.
 ///
 /// The same buttons sit on the site page and on the domain's own page, and
@@ -1137,7 +1190,7 @@ impl DomainBack {
         match self.back.as_deref() {
             Some("domain") => format!("/dashboard/domains/{domain_id}"),
             Some("domains") => "/dashboard/domains".into(),
-            _ => format!("/dashboard/sites/{tenant_id}"),
+            _ => format!("/dashboard/sites/{tenant_id}/domains"),
         }
     }
 }
@@ -1149,7 +1202,7 @@ pub async fn add_domain(
     Form(form): Form<AddDomainForm>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/dashboard/sites/{id}");
+    let back = format!("/dashboard/sites/{id}/domains");
     reply::or_redirect(&back, &chrome, async {
         let added = add_domain_inner(&state, &headers, &id, &form.domain).await?;
         let account = auth::account(&state, &headers).await?;
@@ -1171,11 +1224,15 @@ pub(crate) async fn add_domain_inner(
     auth::require_same_origin(headers, &state.config.host())?;
     let account = auth::account(state, headers).await?;
     let tenant = auth::owned_tenant(state, &account, tenant_id).await?;
-    let live = state.live();
+    attach_domain(state, &tenant, domain, &format!("account:{}", account.id)).await
+}
 
+/// Attach a domain to a site and start looking for its DNS records. Shared by
+/// both dashboards.
+pub(crate) async fn attach_domain(state: &AppState, tenant: &Tenant, domain: &str, actor: &str) -> Result<pro_core::Domain> {
+    let live = state.live();
     let plan = live
-        .config()
-        .plan(&tenant.plan_slug)
+        .plan_for(tenant)
         .ok_or_else(|| ProError::Config("this site's plan is no longer in the catalogue".into()))?;
 
     // The platform's own allowance, which Vuuut knows nothing about — domains
@@ -1202,6 +1259,7 @@ pub(crate) async fn add_domain_inner(
     let normalised = pro_db::domains::validate_hostname(domain)?;
     if state.hosts.is_tenant_zone(&normalised)
         || normalised == pro_core::normalize_host(&state.config.subdomain_base)
+        || live.demo_zone().is_some_and(|z| normalised == z || normalised.ends_with(&format!(".{z}")))
         || normalised == state.config.host()
     {
         return Err(ProError::BadRequest(
@@ -1214,10 +1272,10 @@ pub(crate) async fn add_domain_inner(
 
     pro_db::audit::record(
         &state.db,
-        &format!("account:{}", account.id),
+        actor,
         "domain.added",
         Some(&tenant.id),
-        Some(&account.id),
+        Some(&tenant.account_id),
         serde_json::json!({"domain": normalised, "domain_id": added.id}),
     )
     .await;
@@ -1306,7 +1364,7 @@ pub async fn restart_site(
     Path(id): Path<String>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/dashboard/sites/{id}");
+    let back = format!("/dashboard/sites/{id}/settings");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let account = auth::account(&state, &headers).await?;
@@ -1322,7 +1380,7 @@ pub async fn backup_site(
     Path(id): Path<String>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/dashboard/sites/{id}");
+    let back = format!("/dashboard/sites/{id}/backups");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let account = auth::account(&state, &headers).await?;
@@ -1354,7 +1412,7 @@ pub async fn download_backup(
     Path((id, backup_id)): Path<(String, String)>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/dashboard/sites/{id}");
+    let back = format!("/dashboard/sites/{id}/backups");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let account = auth::account(&state, &headers).await?;
@@ -1443,7 +1501,7 @@ pub async fn restore_site(
 /// restarts and billing; no remote or tenant credentials enter the response.
 pub async fn click_action(State(state):State<AppState>,headers:HeaderMap,Path(id):Path<String>,Form(form):Form<HashMap<String,String>>)->Response {
     let chrome=state.chrome(&headers);
-    let back=format!("/dashboard/sites/{id}");
+    let back=format!("/dashboard/sites/{id}/settings");
     reply::or_redirect(&back,&chrome,async {
         auth::require_same_origin(&headers,&state.config.host())?;
         let account=auth::account(&state,&headers).await?;

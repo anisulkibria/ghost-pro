@@ -34,7 +34,9 @@ use crate::view::{self, attr, esc, BannerKind, Flash, NavItem, Page, PillKind, T
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum Tab {
     Overview,
+    Mine,
     Sites,
+    Themes,
     Domains,
     Customers,
     Settings,
@@ -47,13 +49,15 @@ pub(crate) enum Tab {
 fn nav(active: Tab) -> Vec<NavItem> {
     vec![
         NavItem::new("Overview", "/owner/dashboard", "chart", "blue", active == Tab::Overview),
-        NavItem::new("Sites", "/owner/sites", "sites", "green", active == Tab::Sites),
+        NavItem::new("My sites", "/owner/mine", "rocket", "pink", active == Tab::Mine),
+        NavItem::new("Customer sites", "/owner/sites", "sites", "green", active == Tab::Sites),
+        NavItem::new("Subscribers", "/owner/customers", "people", "purple", active == Tab::Customers),
         NavItem::new("Domains", "/owner/domains", "globe", "teal", active == Tab::Domains),
-        NavItem::new("Customers", "/owner/customers", "people", "purple", active == Tab::Customers),
+        NavItem::new("Themes", "/owner/themes", "palette", "amber", active == Tab::Themes),
         NavItem::new("Settings", "/owner/settings", "settings", "pink", active == Tab::Settings),
         NavItem::new("Staff", "/owner/staff", "shield", "amber", active == Tab::Staff),
         NavItem::new("Activity", "/owner/activity", "history", "slate", active == Tab::Activity),
-        NavItem::new("Updates", "/owner/updates", "rocket", "blue", active == Tab::Updates),
+        NavItem::new("Updates", "/owner/updates", "upload", "blue", active == Tab::Updates),
         NavItem::new("Account", "/owner/account", "person", "purple", active == Tab::Account),
     ]
 }
@@ -210,7 +214,15 @@ async fn overview_inner(
     let member = auth::staff(state, headers).await?;
     let live = state.live();
 
-    let by_status = pro_db::tenants::count_by_status(&state.db).await?;
+    let by_status = pro_db::tenants::customers_by_status(&state.db).await?;
+    let mine = pro_db::tenants::find(
+        &state.db,
+        pro_db::tenants::Filter { own: Some(true), status: Some(TenantStatus::Active), ..Default::default() },
+        10_000,
+        0,
+    )
+    .await?
+    .len();
     let count = |name: &str| {
         by_status.iter().find(|(s, _)| s == name).map(|(_, n)| *n).unwrap_or(0)
     };
@@ -331,13 +343,13 @@ notification is refused and paid sites stay closed.
     }
 
     body.push_str(r#"<div class="tiles">"#);
-    body.push_str(&view::metric("Active sites", &view::number(count("active")), None));
+    body.push_str(&view::metric("Customer sites", &view::number(count("active")), Some(&format!("and {mine} of your own"))));
     body.push_str(&view::metric(
         "Running now",
         &view::number(running as i64),
-        Some(&format!("of {} total", view::number(count("active") + count("suspended")))),
+        Some(&format!("of {} sites", view::number(count("active") + count("suspended") + mine as i64))),
     ));
-    body.push_str(&view::metric("Customers", &view::number(accounts), None));
+    body.push_str(&view::metric("Subscribers", &view::number(accounts), None));
     body.push_str(&view::metric(
         "MRR",
         &format!("${}", view::number(mrr_cents / 100)),
@@ -420,8 +432,14 @@ async fn sites_inner(
 
     let status_filter = query.get("status").and_then(|s| TenantStatus::parse(s));
     let search = query.get("q").map(String::as_str).filter(|s| !s.trim().is_empty());
-    let tenants = pro_db::tenants::list(&state.db, status_filter, search, 200, 0).await?;
-    let by_status = pro_db::tenants::count_by_status(&state.db).await?;
+    let tenants = pro_db::tenants::find(
+        &state.db,
+        pro_db::tenants::Filter { own: Some(false), status: status_filter, search, ..Default::default() },
+        500,
+        0,
+    )
+    .await?;
+    let by_status = pro_db::tenants::customers_by_status(&state.db).await?;
     let count = |name: &str| {
         by_status.iter().find(|(s, _)| s == name).map(|(_, n)| *n).unwrap_or(0)
     };
@@ -452,35 +470,17 @@ async fn sites_inner(
     })
     .collect();
 
-    let mut rows = String::new();
-    for tenant in &tenants {
-        let running = state.supervisor.is_running(&tenant.id);
-        rows.push_str(&format!(
-            r#"<tr>
-<td><a class="lead" href="/owner/sites/{id}">{name}</a><span class="sub mono">{host}</span></td>
-<td>{status} {running}</td>
-<td>{plan}</td>
-<td class="num">{storage}</td>
-<td class="muted">{seen}</td></tr>"#,
-            id = attr(&tenant.id),
-            name = esc(&tenant.name),
-            host = esc(&state.config.public_authority(&state.config.tenant_host(&tenant.slug))),
-            status = view::tenant_pill(tenant.status),
-            running = if running {
-                view::status_pill("Up", PillKind::Ok)
-            } else {
-                view::status_pill("Asleep", PillKind::Idle)
-            },
-            plan = esc(&tenant.plan_slug),
-            storage = esc(&pro_core::plans::bytes_display(tenant.storage_bytes)),
-            seen = esc(&view::when(tenant.last_request_at.as_deref())),
-        ));
-    }
+    let shown: Vec<&pro_core::Tenant> = tenants.iter().collect();
+    let table = if shown.is_empty() {
+        view::empty("No sites match", "Try a different filter or search.", None)
+    } else {
+        crate::own::bulk_table(state, &shown, member.can(StaffRole::Admin), "/owner/sites", false).await?
+    };
 
     let body = format!(
         r#"{head}{tabs}{search}{table}"#,
         head = view::page_head(
-            "Sites",
+            "Customer sites",
             &format!("{} shown", view::number(tenants.len() as i64)),
             ""
         ),
@@ -488,16 +488,9 @@ async fn sites_inner(
         search = view::search_form(
             "/owner/sites",
             search.unwrap_or(""),
-            "Search by address or title"
+            "Search by address, title or label"
         ),
-        table = if tenants.is_empty() {
-            view::empty("No sites match", "Try a different filter or search.", None)
-        } else {
-            view::table(
-                &["Site", "Status", "Plan", "num:Storage", "Last visit"],
-                &rows,
-            )
-        },
+        table = table,
     );
 
     Ok(shell(
@@ -511,292 +504,6 @@ async fn sites_inner(
     ))
 }
 
-pub async fn site(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    reply::or_page_or_signin(
-        "/owner/signin",
-        &chrome,
-        site_inner(&state, chrome.theme, &headers, &id, &query).await,
-    )
-}
-
-async fn site_inner(
-    state: &AppState,
-    theme: Theme,
-    headers: &HeaderMap,
-    id: &str,
-    query: &HashMap<String, String>,
-) -> Result<Response> {
-    let member = auth::staff(state, headers).await?;
-    let tenant = pro_db::tenants::get(&state.db, id).await?;
-    let account = pro_db::accounts::get(&state.db, &tenant.account_id).await?;
-    let domains = pro_db::domains::list_for_tenant(&state.db, &tenant.id).await?;
-    let subscription = pro_db::subscriptions::for_tenant(&state.db, &tenant.id).await?;
-    let usage = pro_db::usage::latest(&state.db, &tenant.id).await.unwrap_or(None);
-    let events = pro_db::audit::list(&state.db, Some(&tenant.id), None, 20, 0).await?;
-    let live = state.live();
-    let running = state.supervisor.is_running(&tenant.id);
-    let can_write = member.can(StaffRole::Admin);
-
-    let host = domains
-        .iter()
-        .find(|d| d.is_primary)
-        .map(|d| d.domain.clone())
-        .unwrap_or_else(|| state.config.tenant_host(&tenant.slug));
-    let address = state.config.public_authority(&host);
-    let origin = state.config.public_origin(&host);
-
-    let mut body = view::page_head(
-        &tenant.name,
-        &format!(
-            r#"<a class="mono" href="{origin}" target="_blank" rel="noopener">{address}</a>
-· owned by <a href="/owner/customers/{account_id}">{email}</a><br>
-{status} {running} <span class="muted small">port {port} · created {created}</span>"#,
-            origin = attr(&origin),
-            address = esc(&address),
-            account_id = attr(&account.id),
-            email = esc(&account.email),
-            status = view::tenant_pill(tenant.status),
-            running = if running {
-                view::status_pill("Running", PillKind::Ok)
-            } else {
-                view::status_pill("Asleep", PillKind::Idle)
-            },
-            port = tenant.port,
-            created = esc(&view::when(Some(&tenant.created_at))),
-        ),
-        &format!(
-            r#"<a class="btn outlined" href="{origin}/vuuut/" target="_blank" rel="noopener">{open} Open admin</a>"#,
-            origin = attr(&origin),
-            open = view::svg("open"),
-        ),
-    );
-
-    if let Some(reason) = &tenant.suspended_reason {
-        body.push_str(&view::banner(
-            BannerKind::Error,
-            &format!(
-                "<strong>Suspended {}:</strong> {}",
-                esc(&view::when(tenant.suspended_at.as_deref())),
-                esc(reason)
-            ),
-        ));
-    }
-
-    // ---- figures ----------------------------------------------------------
-    body.push_str(r#"<div class="tiles">"#);
-    body.push_str(&view::metric(
-        "Members",
-        &view::number(usage.as_ref().map(|u| u.members).unwrap_or(0)),
-        None,
-    ));
-    body.push_str(&view::metric(
-        "Posts",
-        &view::number(usage.as_ref().map(|u| u.posts).unwrap_or(0)),
-        None,
-    ));
-    body.push_str(&view::metric(
-        "Storage",
-        &pro_core::plans::bytes_display(tenant.storage_bytes),
-        None,
-    ));
-    body.push_str(&view::metric(
-        "Subscription",
-        subscription.as_ref().map(|s| s.status.as_str()).unwrap_or("none"),
-        subscription.as_ref().map(|s| s.provider.as_str()),
-    ));
-    body.push_str("</div>");
-
-    body.push_str(&crate::email_usage::card(state, &tenant, can_write).await?);
-
-    // ---- plan -------------------------------------------------------------
-    let plan_options: String = live
-        .config()
-        .plans
-        .iter()
-        .map(|p| {
-            format!(
-                r#"<option value="{}"{}>{}</option>"#,
-                attr(&p.slug),
-                view::flag("selected", p.slug == tenant.plan_slug),
-                esc(&p.name)
-            )
-        })
-        .collect();
-
-    body.push_str(&view::section("Plan"));
-    body.push_str(&format!(
-        r#"<div class="card padded">
-<form method="post" action="/owner/sites/{id}/plan">
-<div class="inline-form">{plan}
-<button class="btn" type="submit"{disabled}>Apply plan</button></div>
-<p class="hint">Applying a plan rewrites the site's limits and restarts it. This does not
-change what the customer is charged.</p></form></div>"#,
-        id = attr(&tenant.id),
-        disabled = view::flag("disabled", !can_write),
-        plan = view::select("plan", "Plan", &plan_options, None, !can_write),
-    ));
-
-    // ---- domains ----------------------------------------------------------
-    let domain_rows: String = if domains.is_empty() {
-        view::empty_row(5, "No addresses on this site.")
-    } else {
-        domains
-            .iter()
-            .map(|d| {
-                format!(
-                    r#"<tr><td class="wrap"><a class="lead mono" href="/owner/domains/{id}">{domain}</a>{primary}</td>
-<td>{status}</td><td class="muted">{kind}</td><td class="muted">{checked}</td>
-<td class="muted wrap">{error}</td></tr>"#,
-                    id = attr(&d.id),
-                    domain = esc(&d.domain),
-                    primary = if d.is_primary {
-                        r#" <span class="chip tonal">Primary</span>"#
-                    } else {
-                        ""
-                    },
-                    status = if tenant.status.serves_public() {
-                        view::domain_pill(d.status)
-                    } else {
-                        view::domain_pill_closed(d.status)
-                    },
-                    kind = esc(d.kind.as_str()),
-                    checked = esc(&view::when(d.last_checked_at.as_deref())),
-                    error = esc(d.last_error.as_deref().unwrap_or("")),
-                )
-            })
-            .collect()
-    };
-    body.push_str(&view::section("Addresses"));
-    body.push_str(&view::table(
-        &["Domain", "Status", "Type", "Checked", "Last error"],
-        &domain_rows,
-    ));
-
-    // ---- actions ----------------------------------------------------------
-    if can_write {
-        let suspend_or_restore = if tenant.status == TenantStatus::Suspended {
-            view::row(
-                "check",
-                "green",
-                "Restore this site",
-                "Brings the public site back and reapplies its plan's limits.",
-                &view::action_button(
-                    &format!("/owner/sites/{}/unsuspend", tenant.id),
-                    "Restore site",
-                    "small",
-                    None,
-                ),
-            )
-        } else {
-            format!(
-                r#"<div class="row"><span class="ic tint-red">{glyph}</span>
-<div class="body" style="flex:1">
-<span class="title">Suspend</span>
-<span class="detail">Closes the public site and leaves the admin reachable, so the owner can
-still sign in and pay. Nothing is deleted.</span>
-{form}</div></div>"#,
-                glyph = view::svg("lock"),
-                form = view::form(
-                    &format!("/owner/sites/{}/suspend", tenant.id),
-                    &format!(
-                        r#"<div class="inline-form" style="margin-top:12px">{reason}
-<button class="btn danger" type="submit">Suspend</button></div>"#,
-                        reason = view::field(
-                            "reason",
-                            "Reason (shown to the customer)",
-                            "text",
-                            "",
-                            None,
-                            true
-                        )
-                    ),
-                ),
-            )
-        };
-
-        body.push_str(&view::section("Actions"));
-        body.push_str(&view::rows(&format!(
-            "{process}{backup}{suspend}",
-            process = view::row(
-                "restart",
-                "amber",
-                "Process",
-                "Restart to pick up a configuration change; stop to free memory.",
-                &format!("{restart}{stop}",
-                    restart = view::action_button(
-                        &format!("/owner/sites/{}/restart", tenant.id),
-                        "Restart",
-                        "outlined small",
-                        None
-                    ),
-                    stop = if running {
-                        view::action_button(
-                            &format!("/owner/sites/{}/stop", tenant.id),
-                            "Stop",
-                            "text small",
-                            None,
-                        )
-                    } else {
-                        String::new()
-                    },
-                ),
-            ),
-            backup = view::row(
-                "archive",
-                "blue",
-                "Backup",
-                "Queues a full snapshot of this site.",
-                &view::action_button(
-                    &format!("/owner/sites/{}/backup", tenant.id),
-                    "Back up now",
-                    "outlined small",
-                    None
-                ),
-            ),
-            suspend = suspend_or_restore,
-        )));
-    }
-
-    // ---- backups ----------------------------------------------------------
-    body.push_str(&console_backups_section(state, &tenant).await?);
-
-    // ---- history ----------------------------------------------------------
-    if !events.is_empty() {
-        let event_rows: String = events
-            .iter()
-            .map(|e| {
-                format!(
-                    r#"<tr><td>{action}</td><td class="mono muted">{actor}</td>
-<td class="muted">{when}</td></tr>"#,
-                    action = esc(&e.action),
-                    actor = esc(&e.actor),
-                    when = esc(&view::when(Some(&e.created_at))),
-                )
-            })
-            .collect();
-        body.push_str(&view::section("History"));
-        body.push_str(&view::table(&["Action", "Actor", "When"], &event_rows));
-    }
-
-    Ok(shell(
-        state,
-        theme,
-        &tenant.name,
-        Tab::Sites,
-        &member,
-        Flash::from_query(query).as_ref(),
-        &body,
-    ))
-}
-
-// ---- site actions ---------------------------------------------------------
-
 #[derive(Deserialize)]
 pub struct PlanForm {
     pub plan: String,
@@ -809,17 +516,19 @@ pub async fn set_plan(
     Form(form): Form<PlanForm>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}");
+    let back = format!("/owner/sites/{id}/settings");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
         let tenant = pro_db::tenants::get(&state.db, &id).await?;
         let live = state.live();
+        if tenant.is_own() {
+            return Err(ProError::BadRequest("Your own site needs no plan. Hand it over to a customer to give it one.".into()));
+        }
         let plan = live
-            .config()
             .plan(form.plan.trim())
-            .ok_or_else(|| ProError::BadRequest("Unknown plan.".into()))?
-            .clone();
+            .filter(|p| p.slug != pro_core::plans::INTERNAL)
+            .ok_or_else(|| ProError::BadRequest("Unknown plan.".into()))?;
 
         pro_provision::apply_plan(&state.db, &state.config, &state.supervisor, &tenant, &plan)
             .await?;
@@ -853,7 +562,7 @@ pub async fn suspend(
     Form(form): Form<SuspendForm>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}");
+    let back = format!("/owner/sites/{id}/settings");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
@@ -890,16 +599,13 @@ pub async fn unsuspend(
     Path(id): Path<String>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}");
+    let back = format!("/owner/sites/{id}/settings");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
         let tenant = pro_db::tenants::get(&state.db, &id).await?;
         let live = state.live();
-        let plan = live
-            .config()
-            .plan(&tenant.plan_slug)
-            .cloned()
+        let plan = live.plan_for(&tenant)
             .ok_or_else(|| ProError::Config("this site's plan is not in the catalogue".into()))?;
 
         pro_provision::unsuspend_site(
@@ -964,7 +670,7 @@ pub async fn stop(
 /// Restore is offered on every row, including for live sites, because the
 /// check that matters (no site directory) belongs to the restore itself,
 /// where it cannot be raced out of date by a page rendered minutes ago.
-async fn console_backups_section(state: &AppState, tenant: &pro_core::Tenant) -> Result<String> {
+pub(crate) async fn backups_section(state: &AppState, tenant: &pro_core::Tenant) -> Result<String> {
     let backups = pro_db::backups::list_for_tenant(&state.db, &tenant.id, 30).await?;
 
     let rows = if backups.is_empty() {
@@ -1000,8 +706,7 @@ async fn console_backups_section(state: &AppState, tenant: &pro_core::Tenant) ->
     };
 
     Ok(format!(
-        "{section}{table}",
-        section = view::section("Backups"),
+        "{table}",
         table = view::table(&["Taken", "num:Size", "Type", "Kept", "end:"], &rows),
     ))
 }
@@ -1022,7 +727,7 @@ pub async fn backup(
     Path(id): Path<String>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}");
+    let back = format!("/owner/sites/{id}/backups");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         auth::staff_with(&state, &headers, StaffRole::Support).await?;
@@ -1044,7 +749,7 @@ pub async fn download_backup(
     Path((id, backup_id)): Path<(String, String)>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}");
+    let back = format!("/owner/sites/{id}/backups");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         auth::staff_with(&state, &headers, StaffRole::Support).await?;
@@ -1072,7 +777,7 @@ pub async fn restore_backup(
     Path((id, backup_id)): Path<(String, String)>,
 ) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}");
+    let back = format!("/owner/sites/{id}/backups");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         auth::staff_with(&state, &headers, StaffRole::Admin).await?;
@@ -1204,7 +909,7 @@ async fn customers_inner(
     let body = format!(
         "{head}{search}{table}",
         head = view::page_head(
-            "Customers",
+            "Subscribers",
             &format!("{} shown", view::number(accounts.len() as i64)),
             ""
         ),
@@ -1226,7 +931,7 @@ async fn customers_inner(
     Ok(shell(
         state,
         theme,
-        "Customers",
+        "Subscribers",
         Tab::Customers,
         &member,
         Flash::from_query(query).as_ref(),
@@ -1443,7 +1148,7 @@ pub async fn toggle_customer(
 
 pub async fn save_email_policy(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Form(form): Form<HashMap<String,String>>) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}");
+    let back = format!("/owner/sites/{id}/email");
     reply::or_redirect(&back,&chrome,async {
         auth::require_same_origin(&headers,&state.config.host())?;
         let actor = auth::staff_with(&state,&headers,StaffRole::Admin).await?;
@@ -1461,7 +1166,7 @@ pub async fn save_email_policy(State(state): State<AppState>, Path(id): Path<Str
 
 pub async fn refresh_email_usage(State(state): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}");
+    let back = format!("/owner/sites/{id}/email");
     reply::or_redirect(&back,&chrome,async {
         auth::require_same_origin(&headers,&state.config.host())?;
         auth::staff_with(&state,&headers,StaffRole::Admin).await?;
@@ -1501,6 +1206,7 @@ const SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection { slug: "signup", title: "Signup & security", group: "Signup", icon: "shield", tint: "teal", summary: "Account registration · Email verification · Disposable addresses" },
     SettingsSection { slug: "billing", title: "Billing", group: "Billing", icon: "billing", tint: "green", summary: "Payment providers · Credentials · Checkout · Payment recovery" },
     SettingsSection { slug: "email", title: "Email", group: "Mail", icon: "mail", tint: "blue", summary: "Transactional email · Amazon SES · Mailgun · Usage limits" },
+    SettingsSection { slug: "demos", title: "Theme demos", group: "Demos", icon: "palette", tint: "amber", summary: "Address · Visitor sign-in · Strip with the price · Daily reset" },
     SettingsSection { slug: "backups", title: "Backups", group: "Backups", icon: "archive", tint: "green", summary: "Encrypted copies away from this server · Cloudflare R2 and other S3 storage" },
     SettingsSection { slug: "ssl", title: "SSL", group: "SSL", icon: "lock", tint: "teal", summary: "Wildcard certificate for site addresses" },
     SettingsSection { slug: "updates", title: "Updates", group: "Updates", icon: "rocket", tint: "blue", summary: "Vuuut repository · Branch · GitHub access token" },
@@ -1957,6 +1663,9 @@ async fn save_settings_inner(
         .save(&state.db, &changes, member.role, &format!("staff:{}", member.id))
         .await?;
     let after = state.live().billing_provider();
+    if changes.iter().any(|(key, _)| key.starts_with("demo.")) {
+        pro_db::jobs::enqueue_unique(&state.db, "sync_demos", None, serde_json::json!({})).await?;
+    }
     if changes.iter().any(|(key, _)| key.starts_with("mail.")) {
         pro_db::jobs::enqueue(&state.db, "sync_tenant_mail", None, serde_json::json!({})).await?;
     }

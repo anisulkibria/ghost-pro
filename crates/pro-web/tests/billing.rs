@@ -1284,6 +1284,126 @@ async fn revenue_counts_only_paid_subscriptions() {
     assert_eq!(paying, vec![("starter".to_string(), 1)]);
 }
 
+/// Everything that can suspend a site, thrown at one of the owner's own.
+#[tokio::test]
+async fn nothing_about_billing_touches_an_own_site() {
+    let p = platform().await;
+    let (account, tenant) = p.seed().await;
+    let db = &p.state.db;
+    pro_db::tenants::make_own(db, &tenant.id, pro_db::tenants::Own {
+        purpose: pro_core::Purpose::Website, theme: "", always_on: false, noindex: false, labels: "", setup: "{}",
+    })
+    .await
+    .unwrap();
+
+    // Left over from before: a trial long gone and a payment long overdue.
+    for (status, id) in [("trialing", None), ("past_due", Some("old_1"))] {
+        pro_db::subscriptions::upsert(db, pro_db::subscriptions::Upsert {
+            account_id: &account.id,
+            tenant_id: Some(&tenant.id),
+            plan_slug: Some("starter"),
+            provider: if id.is_some() { "stripe" } else { "manual" },
+            provider_subscription_id: id,
+            status: Some(status),
+            trial_ends_at: Some(&pro_core::days_from_now(-90)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE subscriptions SET past_due_since = ?").bind(pro_core::days_from_now(-90)).execute(db).await.unwrap();
+    pro_web::worker::housekeeping_pass(&p.state).await.unwrap();
+
+    // And the provider says the subscription has ended.
+    let custom = serde_json::json!({ "account_id": account.id, "tenant_id": tenant.id });
+    for (event, id) in [("subscription.created", "wh_1"), ("subscription.revoked", "wh_2")] {
+        p.post(&subscription_event(event, id, "sub_1", STARTER_PRODUCT, serde_json::json!({"status": "canceled"}), custom.clone())).await;
+    }
+
+    let after = p.tenant(&tenant.id).await;
+    assert_eq!(after.status, TenantStatus::Active);
+    assert_eq!((after.plan_slug.as_str(), after.is_own()), ("internal", true));
+    assert!(pro_db::subscriptions::expired_trials(db).await.unwrap().is_empty());
+    assert!(pro_db::subscriptions::past_due_beyond_grace(db, 0).await.unwrap().is_empty());
+}
+
+/// A site given away is free until its date, and then has the same grace as
+/// anybody whose trial has ended.
+#[tokio::test]
+async fn free_time_runs_out_into_a_grace_period() {
+    let p = platform().await;
+    let (account, tenant) = p.seed().await;
+    let db = &p.state.db;
+    let give = |days: i64| {
+        let (db, id, account) = (db.clone(), tenant.id.clone(), account.id.clone());
+        async move {
+            let until = pro_core::days_from_now(days);
+            pro_db::tenants::hand_over(&db, &id, &account, pro_core::BillingMode::Complimentary, "starter", Some(&until)).await.unwrap()
+        }
+    };
+    give(5).await;
+    pro_web::worker::housekeeping_pass(&p.state).await.unwrap();
+    assert!(!p.tenant(&tenant.id).await.is_billed(), "still free");
+    assert!(pro_db::subscriptions::list_for_account(db, &account.id).await.unwrap().is_empty());
+
+    give(-1).await;
+    pro_web::worker::housekeeping_pass(&p.state).await.unwrap();
+    let after = p.tenant(&tenant.id).await;
+    assert!(after.is_billed() && after.status == TenantStatus::Active, "billed from now, and still up");
+    let subs = pro_db::subscriptions::list_for_account(db, &account.id).await.unwrap();
+    assert_eq!((subs.len(), subs[0].status.as_str(), subs[0].plan_slug.as_str()), (1, "past_due", "starter"));
+}
+
+/// Taking a site over ends what its customer had, but not what they pay for.
+#[tokio::test]
+async fn a_site_can_be_handed_over_and_taken_back() {
+    let p = platform().await;
+    let (_, tenant) = p.seed().await;
+    let db = &p.state.db;
+    pro_db::tenants::make_own(db, &tenant.id, pro_db::tenants::Own {
+        purpose: pro_core::Purpose::Demo, theme: "halogen", always_on: false, noindex: true, labels: "", setup: "{}",
+    })
+    .await
+    .unwrap();
+    let own = p.tenant(&tenant.id).await;
+    assert!(own.is_demo());
+    assert!(p.state.live().demo_block(&own).is_some());
+
+    let said = pro_web::access::to_customer(&p.state, &own, "new@example.com", "New Owner", "starter", "trial", "14").await.unwrap();
+    assert!(said.contains("new@example.com"), "{said}");
+    let theirs = p.tenant(&tenant.id).await;
+    assert!(theirs.is_billed() && !theirs.is_demo());
+    assert!(p.state.live().demo_block(&theirs).is_none(), "it is not a demo any more");
+    let account = pro_db::accounts::find_by_email(db, "new@example.com").await.unwrap().unwrap();
+    assert_eq!(theirs.account_id, account.id);
+    let subs = pro_db::subscriptions::list_for_account(db, &account.id).await.unwrap();
+    assert_eq!((subs[0].status.as_str(), subs[0].plan_slug.as_str()), ("trialing", "starter"));
+
+    for (email, name, terms, days, why) in [
+        ("other@example.com", "", "trial", "14", "a new customer needs a name"),
+        ("other@example.com", "N", "trial", "0", "a trial needs a length"),
+        ("other@example.com", "N", "maybe", "5", "the terms must be known"),
+    ] {
+        assert!(pro_web::access::to_customer(&p.state, &own, email, name, "starter", terms, days).await.is_err(), "{why}");
+    }
+    assert!(pro_web::access::to_customer(&p.state, &own, "o@example.com", "O", "internal", "free", "").await.is_err(), "the owner's plan is not for customers");
+}
+
+/// The account own sites belong to is not a person.
+#[tokio::test]
+async fn the_house_account_is_not_a_customer() {
+    let p = platform().await;
+    p.seed().await;
+    let db = &p.state.db;
+    let house = pro_db::accounts::house(db).await.unwrap();
+    assert_eq!(pro_db::accounts::house(db).await.unwrap().id, house.id, "made once");
+    assert_eq!(pro_db::accounts::count(db).await.unwrap(), 1);
+    assert!(pro_db::accounts::list(db, None, 50, 0).await.unwrap().iter().all(|a| a.id != house.id));
+    for guess in ["", "!", "password"] {
+        assert!(pro_db::accounts::authenticate(db, &house.email, guess).await.is_err());
+    }
+}
+
 /// A tiny temporary directory, so these tests leave nothing behind.
 mod tempdir {
     use std::path::{Path, PathBuf};

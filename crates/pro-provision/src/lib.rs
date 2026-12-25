@@ -28,8 +28,10 @@
 //! Either way one customer's data is unreachable from another's process, which
 //! is the property worth preserving — see [`pro_core::TenantStore`].
 pub mod backup;
+pub mod build;
 pub mod config_file;
 pub mod click;
+pub mod library;
 mod lifecycle;
 mod storage;
 pub mod offsite;

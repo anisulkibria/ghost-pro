@@ -108,7 +108,7 @@ pub async fn make_room(state: &AppState) -> Result<()> {
         if state.supervisor.running_count() < most {
             return Ok(());
         }
-        let Some(tenant) = all.iter().find(|t| t.id == id) else { continue };
+        let Some(tenant) = all.iter().find(|t| t.id == id && !t.always_on) else { continue };
         match site::status(state, tenant).await {
             Ok(status) if !status.busy.is_empty() => continue,
             _ => {}
@@ -150,7 +150,7 @@ pub async fn round(state: &AppState) -> Result<()> {
     }
 
     for id in state.supervisor.idle_candidates(&tenants, live.idle_timeout_secs(), SETTLE_SECS) {
-        let Some(tenant) = tenants.iter().find(|t| t.id == id) else { continue };
+        let Some(tenant) = tenants.iter().find(|t| t.id == id && !t.always_on) else { continue };
         match put_to_sleep(state, tenant, false).await {
             Ok(Outcome::Asleep) => tracing::info!(tenant = %tenant.slug, "nobody is visiting; asleep"),
             Ok(Outcome::Awake(why)) => tracing::debug!(tenant = %tenant.slug, "kept running: {why}"),

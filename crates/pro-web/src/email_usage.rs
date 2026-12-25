@@ -8,13 +8,24 @@ pub(crate) async fn fetch(state: &AppState, tenant: &Tenant, wake: bool) -> Resu
     }
     let report = crate::site::status(state, tenant).await?.email_usage;
     if !report["sent"].is_i64() {
-        return Err(ProError::Unavailable("The site sent no email report.".into()));
+        return Err(ProError::Unavailable(
+            "The site sent no email report.".into(),
+        ));
     }
     pro_db::email_usage::record(&state.db, &tenant.id, &report).await?;
     Ok(report)
 }
 
 pub(crate) async fn card(state: &AppState, tenant: &Tenant, can_write: bool) -> Result<String> {
+    if tenant.is_demo() {
+        return Ok(view::rows(&view::row(
+            "mail",
+            "slate",
+            "A demo sends no email",
+            "Its forms take nothing in either, so that nobody can use it to write to strangers.",
+            "",
+        )));
+    }
     if state.supervisor.is_running(&tenant.id) {
         let _ = fetch(state, tenant, false).await;
     }
@@ -104,7 +115,16 @@ pub(crate) async fn card(state: &AppState, tenant: &Tenant, can_write: bool) -> 
         String::new()
     };
     let mut body = view::section("Email sending");
-    body.push_str(&format!(r#"<div class="card padded"><div class="toggle-row"><div class="label"><b>{status}</b><span>{dates}</span></div>{action}</div>
+    if tenant.is_own() {
+        body.push_str(&view::rows(&view::row(
+            "mail",
+            "green",
+            &format!("{} sent this month", number("sent")),
+            &view::esc(&format!("Your own sites have no allowance. {freshness}")),
+            &action,
+        )));
+    } else {
+        body.push_str(&format!(r#"<div class="card padded"><div class="toggle-row"><div class="label"><b>{status}</b><span>{dates}</span></div>{action}</div>
 <div class="tiles c3" style="margin-top:16px">{sent}{allowance}{remaining}</div>
 <div class="bar {full}" role="progressbar" aria-label="Monthly email allowance used" aria-valuenow="{percent}" aria-valuemin="0" aria-valuemax="100"><span style="width:{percent}%"></span></div>
 <p class="hint">{freshness} Newsletter recipients and transactional messages share one monthly allowance. Failed or blocked sends do not use the allowance.</p>
@@ -114,6 +134,7 @@ pub(crate) async fn card(state: &AppState, tenant: &Tenant, can_write: bool) -> 
         sent=view::metric("Sent this period",&number("sent"),None),allowance=view::metric("Monthly allowance",&view::number(limit),None),remaining=view::metric("Remaining",&number("remaining"),None),
         full=if percent>=100 {"full"}else{""},id=view::attr(&tenant.id),policy=view::select("policy","Auto-stop",&select,None,!can_write),disabled=view::flag("disabled",!can_write),default=if global {"stop at allowance"}else{"continue beyond allowance"},
     ));
+    }
     if !report.is_null() {
         body.push_str(&format!(
             r#"<div class="tiles">{}{}{}{}</div>"#,
@@ -127,7 +148,7 @@ pub(crate) async fn card(state: &AppState, tenant: &Tenant, can_write: bool) -> 
             "blue",
             "Send accounting",
             &view::esc(&format!(
-                "{} known sends in total · {} reserved or awaiting confirmation. {}",
+                "{} known sends in total, {} reserved or awaiting confirmation. {}",
                 number("total_sent"),
                 number("pending"),
                 report["history_note"].as_str().unwrap_or("")

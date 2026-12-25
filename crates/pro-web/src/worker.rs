@@ -98,6 +98,19 @@ async fn run_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
         "verify_domain" => verify_domain_job(state, job).await,
         "backup_tenant" => backup_job(state, job).await,
         "copy_backup" => crate::offsite::copy(state, job.payload["backup_id"].as_str().unwrap_or_default()).await,
+        "build_site" | "reset_demo" | "rebuild_demo" | "restart_site" => {
+            let id = job.tenant_id.as_deref().unwrap_or_default();
+            let tenant = pro_db::tenants::get(&state.db, id).await?;
+            match job.kind.as_str() {
+                "build_site" => crate::demos::build_job(state, &tenant).await,
+                "reset_demo" => crate::demos::reset_job(state, &tenant).await,
+                "rebuild_demo" => crate::demos::rebuild_job(state, &tenant).await,
+                // A sleeping one reads everything afresh when it next starts.
+                _ if state.supervisor.is_running(&tenant.id) => state.supervisor.restart(&tenant).await,
+                _ => Ok(()),
+            }
+        }
+        "sync_demos" => crate::demos::sync_job(state).await,
         "backup_platform" => crate::offsite::platform_backup(state).await,
         "restore_tenant" => restore_job(state, job).await,
         "delete_tenant" => delete_job(state, job).await,
@@ -138,11 +151,16 @@ async fn apply_tenant_mail_job(state: &AppState, job: &pro_db::jobs::Job) -> Res
     let mut mail = live.mail();
     mail.auto_stop_at_limit = pro_db::email_usage::policy(&state.db, &tenant.id).await?.unwrap_or(mail.auto_stop_at_limit);
     mail.validate_managed()?;
-    let allowance = if tenant.status == TenantStatus::Suspended { 0 } else { live.plan(&tenant.plan_slug).map(|p|p.email_allowance()).unwrap_or(0) };
+    let allowance = if tenant.status == TenantStatus::Suspended {
+        Some(0)
+    } else {
+        // No plan at all sends nothing; the owner's own has no limit.
+        live.plan_for(&tenant).map(|p| p.email_limit()).unwrap_or(Some(0))
+    };
     let feature_plan = if tenant.status == TenantStatus::Suspended {
         Some(pro_core::plans::suspended_plan())
     } else {
-        live.plan(&tenant.plan_slug)
+        live.plan_for(&tenant)
     };
     let dir = state.config.tenant_dir(&tenant.id);
     let changed = pro_provision::config_file::update(&dir, &state.config.tenants.env, |body| {
@@ -319,6 +337,10 @@ async fn delete_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
 
     pro_provision::delete_site_files(&state.config, &state.supervisor, &tenant).await?;
     pro_db::tenants::mark_deleted(&state.db, &tenant.id).await?;
+    if tenant.is_own() {
+        pro_db::tenants::release_names(&state.db, &tenant.id).await?;
+    }
+    let _ = tokio::fs::remove_file(pro_provision::build::clean_copy(&state.config, &tenant.id)).await;
     state.hosts.invalidate_all();
 
     pro_db::audit::record(
@@ -398,7 +420,7 @@ async fn restore_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
     // Re-apply the plan's host settings, so a site restored from before a
     // plan change does not keep serving with the old limits.
     // The plan as the console has it, not as pro.json was written.
-    if let Some(plan) = state.live().plan(&tenant.plan_slug) {
+    if let Some(plan) = state.live().plan_for(&tenant) {
         let tenant = pro_db::tenants::get(&state.db, tenant_id).await?;
         pro_provision::apply_plan(&state.db, &state.config, &state.supervisor, &tenant, &plan)
             .await?;
@@ -534,6 +556,28 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
         .await;
     }
 
+    // ---- sites given away for a time that is over ------------------------
+    // Before the trials, so that the one below catches them in the same pass.
+    for tenant in pro_db::tenants::complimentary_ended(&state.db).await? {
+        // From here on like a trial that ended: the same grace, the same way
+        // to start paying.
+        pro_db::tenants::set_billing_mode(&state.db, &tenant.id, pro_core::BillingMode::Subscription).await?;
+        pro_db::subscriptions::upsert(
+            &state.db,
+            pro_db::subscriptions::Upsert {
+                account_id: &tenant.account_id,
+                tenant_id: Some(&tenant.id),
+                plan_slug: Some(&tenant.plan_slug),
+                provider: "manual",
+                status: Some("trialing"),
+                trial_ends_at: tenant.complimentary_until.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        tracing::info!(tenant = %tenant.slug, "its free time is over");
+    }
+
     // ---- trials that have run out ----------------------------------------
     for (subscription, tenant_id) in pro_db::subscriptions::expired_trials(&state.db).await? {
         let Ok(tenant) = pro_db::tenants::get(&state.db, &tenant_id).await else { continue };
@@ -575,6 +619,11 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
         )
         .await;
         tracing::info!(tenant = %tenant.slug, "trial ended");
+    }
+
+    // ---- demos back to their clean copy ----------------------------------
+    if let Err(e) = crate::demos::daily_resets(state).await {
+        tracing::error!("could not check which demos to reset: {e}");
     }
 
     // ---- certificates somebody has to renew themselves -------------------

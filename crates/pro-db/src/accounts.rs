@@ -256,6 +256,30 @@ pub async fn rename(pool: &Db, id: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The account the owner's own sites belong to, made the first time it is
+/// needed. It has no password anything could match and an address nothing
+/// could be sent to, so nobody signs in to it and nobody writes to it.
+pub async fn house(pool: &Db) -> Result<Account> {
+    const EMAIL: &str = "own-sites@platform.invalid";
+    if let Some(found) = find_by_email(pool, EMAIL).await? {
+        return Ok(found);
+    }
+    let made = match create(pool, EMAIL, "Own sites", "!").await {
+        Ok(account) => account,
+        // Two at once: the other made it.
+        Err(ProError::Conflict(_)) => {
+            find_by_email(pool, EMAIL).await?.ok_or_else(|| ProError::internal("the house account vanished"))?
+        }
+        Err(e) => return Err(e),
+    };
+    sqlx::query("UPDATE accounts SET kind = 'house' WHERE id = ?")
+        .bind(&made.id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(made)
+}
+
 /// Accounts for the operator's console.
 pub async fn list(
     pool: &Db,
@@ -263,7 +287,7 @@ pub async fn list(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Account>> {
-    let mut sql = format!("SELECT {COLS} FROM accounts WHERE 1=1");
+    let mut sql = format!("SELECT {COLS} FROM accounts WHERE kind = 'customer'");
     if search.is_some() {
         sql.push_str(" AND (email LIKE ? OR name LIKE ?)");
     }
@@ -278,7 +302,7 @@ pub async fn list(
 }
 
 pub async fn count(pool: &Db) -> Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM accounts").fetch_one(pool).await.db_err()
+    sqlx::query_scalar("SELECT COUNT(*) FROM accounts WHERE kind = 'customer'").fetch_one(pool).await.db_err()
 }
 
 #[cfg(test)]

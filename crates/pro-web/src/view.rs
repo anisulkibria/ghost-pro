@@ -100,6 +100,7 @@ fn icon(name: &str) -> &'static str {
         "settings" => r#"<path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/>"#,
         "shield" => r#"<path d="M12 1 3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/>"#,
         "history" => r#"<path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L8.99 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/>"#,
+        "palette" => r#"<path d="M12 3a9 9 0 0 0 0 18c.83 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c2.76 0 5-2.24 5-5 0-4.42-4.03-8-9-8zm-5.5 9a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3 4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/>"#,
         "add" => r#"<path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>"#,
         "open" => r#"<path d="M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/>"#,
         "logout" => r#"<path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/>"#,
@@ -620,7 +621,7 @@ form.inline { display: inline-flex; margin: 0; }
   border-radius: 12px; padding: 22px 14px 6px; outline: none; caret-color: var(--primary);
   transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease); }
 .field textarea { resize: vertical; min-height: 96px; }
-.field > span { position: absolute; left: 11px; top: 15px; font-size: 15px; color: var(--on-surface-variant);
+.field > span:not(.car) { position: absolute; left: 11px; top: 15px; font-size: 15px; color: var(--on-surface-variant);
   padding: 0 5px; pointer-events: none; transition: all var(--dur) var(--ease); background: var(--sc-lowest); }
 .field input:focus, .field textarea:focus, .field select:focus { border-color: var(--field-focus-border);
   box-shadow: 0 0 0 3px var(--field-focus-halo); }
@@ -631,24 +632,24 @@ form.inline { display: inline-flex; margin: 0; }
    managers inject their own button directly after the input they offer to
    fill, which leaves the label sitting on top of the value. `:has()` does not
    care where in the field the control is. */
-.field:focus-within > span,
-.field:has(input:not(:placeholder-shown)) > span,
-.field:has(textarea:not(:placeholder-shown)) > span,
-.field:has(input[placeholder]:not([placeholder=" "]):not([placeholder=""])) > span,
-.field:has(select) > span,
-.field.fixed > span, .field:has(textarea) > span { top: -8px; font-size: 12px; font-weight: 600;
+.field:focus-within > span:not(.car),
+.field:has(input:not(:placeholder-shown)) > span:not(.car),
+.field:has(textarea:not(:placeholder-shown)) > span:not(.car),
+.field:has(input[placeholder]:not([placeholder=" "]):not([placeholder=""])) > span:not(.car),
+.field:has(select) > span:not(.car),
+.field.fixed > span:not(.car), .field:has(textarea) > span:not(.car) { top: -8px; font-size: 12px; font-weight: 600;
   color: var(--primary); background: var(--sc-lowest); border-radius: 4px; }
-.field:has(input[disabled]) > span, .field:has(select[disabled]) > span { color: var(--on-surface-variant); }
+.field:has(input[disabled]) > span:not(.car), .field:has(select[disabled]) > span:not(.car) { color: var(--on-surface-variant); }
 .field select { appearance: none; -webkit-appearance: none; cursor: pointer; padding-right: 40px; }
 .field .car { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none;
   color: var(--on-surface-variant); width: 20px; height: 20px; }
 .field .car svg { width: 20px; height: 20px; }
 /* A field on a card that is itself tinted needs its label's backing to match,
    or the notch in the outline reads as a white sticker. */
-.card.padded .field > span { background: var(--sc-lowest); }
-.shell .card .field > span, .auth .card .field > span { background: transparent; }
-.shell .card .field:is(:focus-within, .fixed, :has(input:not(:placeholder-shown)), :has(textarea), :has(select)) > span,
-.auth .card .field:is(:focus-within, .fixed, :has(input:not(:placeholder-shown)), :has(textarea), :has(select)) > span {
+.card.padded .field > span:not(.car) { background: var(--sc-lowest); }
+.shell .card .field > span:not(.car), .auth .card .field > span:not(.car) { background: transparent; }
+.shell .card .field:is(:focus-within, .fixed, :has(input:not(:placeholder-shown)), :has(textarea), :has(select)) > span:not(.car),
+.auth .card .field:is(:focus-within, .fixed, :has(input:not(:placeholder-shown)), :has(textarea), :has(select)) > span:not(.car) {
   background: var(--field-surface); }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 /* A field and the button that submits it, on one line. The fields carry
@@ -968,6 +969,45 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
 .rows.settings .textbox { width: min(300px, 40vw); }
 .rows.settings .textbox input { width: 100%; }
 @media (max-width: 760px) { .rows.settings .textbox { width: 100%; } }
+.tbl td.pick, .tbl th:first-child:empty { width: 44px; padding-right: 0; }
+.pick input, .tick input, .choice input { width: 18px; height: 18px; accent-color: var(--primary); }
+.bulk { margin-top: 12px; }
+.bulk .tick { margin-top: 16px; }
+.choices { display: grid; gap: 10px; }
+.choice { display: flex; gap: 14px; align-items: flex-start; padding: 14px 16px; border: 1px solid var(--outline-variant);
+  border-radius: 16px; cursor: pointer; }
+.choice:has(input:checked) { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.choice input { flex: none; margin: 2px 0 0; }
+.choice > span { flex: 1; min-width: 0; }
+.choice b { display: block; font-weight: 600; }
+.choice b + span { font-size: 14px; color: var(--on-surface-variant); }
+.choice .under { display: block; margin-top: 14px; }
+.choice .under .field { margin-bottom: 0; }
+.choice:not(:has(input[type=radio]:checked)) .under { display: none; }
+.build > .btn { margin-top: 20px; }
+.more { margin-top: 18px; }
+.more > summary { cursor: pointer; font-weight: 600; }
+.ticks { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 14px; }
+.tick { display: flex; gap: 10px; align-items: center; cursor: pointer; }
+.theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 14px; max-height: 560px; overflow: auto; padding: 4px; }
+.theme-pick { display: block; padding: 8px 8px 12px; border: 1px solid var(--outline-variant); border-radius: 16px; cursor: pointer; }
+.theme-pick:has(input:checked) { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.theme-pick:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
+.theme-pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.theme-pick b { display: block; margin: 8px 6px 0; font-weight: 600; }
+.theme-pick > span:last-child { display: block; margin: 0 6px; font-size: 13px; color: var(--on-surface-variant); }
+.shot { display: block; aspect-ratio: 16 / 10; border-radius: 10px; overflow: hidden; background: var(--sc-high); }
+.shot img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+.theme-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
+.theme-card { display: flex; flex-direction: column; background: var(--glass, var(--sc-lowest)); border: 1px solid var(--outline-variant);
+  border-radius: 22px; padding: 10px 10px 14px; }
+.theme-card .about { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 12px 8px 0; }
+.theme-card b { font-weight: 600; }
+.theme-card .price { font-size: 14px; color: var(--on-surface-variant); }
+.theme-card .kind, .theme-card .line { grid-column: 1 / -1; font-size: 13.5px; color: var(--on-surface-variant); }
+.theme-card .do { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 6px 0; margin-top: auto; }
+.wide { width: 100%; margin-top: 16px; padding: 12px; border: 1px solid var(--outline-variant); border-radius: 12px;
+  background: transparent; color: inherit; font-size: 13px; }
 .ssl-upload { margin-top: 12px; }
 .ssl-upload > summary { display: flex; align-items: center; gap: 16px; cursor: pointer; list-style: none; }
 .ssl-upload > summary::-webkit-details-marker { display: none; }

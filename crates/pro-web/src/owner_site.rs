@@ -1,0 +1,367 @@
+//! One site's page in the owner's dashboard, in tabs.
+//!
+//! The subscriber's page for the same site has the same tabs in the same
+//! order, so that somebody being helped and somebody helping are looking at
+//! the same thing. This one also has the owner's own actions.
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use pro_core::{BillingMode, Purpose, Result, Staff, StaffRole, Tenant, TenantStatus};
+use pro_provision::build::Setup;
+use std::collections::HashMap;
+
+use crate::auth;
+use crate::console::{self, shell, Tab};
+use crate::own;
+use crate::reply;
+use crate::state::AppState;
+use crate::view::{self, attr, esc, BannerKind, Flash};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Part {
+    Overview,
+    Domains,
+    Backups,
+    Email,
+    Settings,
+    Activity,
+}
+
+impl Part {
+    pub const ALL: [Part; 6] = [Part::Overview, Part::Domains, Part::Backups, Part::Email, Part::Settings, Part::Activity];
+    pub fn key(self) -> &'static str {
+        match self {
+            Part::Overview => "",
+            Part::Domains => "domains",
+            Part::Backups => "backups",
+            Part::Email => "email",
+            Part::Settings => "settings",
+            Part::Activity => "activity",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Part::Overview => "Overview",
+            Part::Domains => "Domains",
+            Part::Backups => "Backups",
+            Part::Email => "Email",
+            Part::Settings => "Settings",
+            Part::Activity => "Activity",
+        }
+    }
+}
+
+/// The tabs under a site's name. `base` is the site's page in this dashboard.
+pub fn tabs(base: &str, parts: &[Part], now: Part) -> String {
+    view::seg_bar(
+        &parts
+            .iter()
+            .map(|p| {
+                let href = if p.key().is_empty() { base.to_string() } else { format!("{base}/{}", p.key()) };
+                (href, p.label().to_string(), None, *p == now)
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+macro_rules! part {
+    ($name:ident, $part:expr) => {
+        pub async fn $name(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
+            page(state, headers, id, query, $part).await
+        }
+    };
+}
+part!(overview, Part::Overview);
+part!(domains, Part::Domains);
+part!(backups, Part::Backups);
+part!(email, Part::Email);
+part!(settings, Part::Settings);
+part!(activity, Part::Activity);
+
+async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<String, String>, part: Part) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_page_or_signin("/owner/signin", &chrome, async {
+        let member = auth::staff(&state, &headers).await?;
+        let tenant = pro_db::tenants::get(&state.db, &id).await?;
+        let mut body = head(&state, &member, &tenant).await?;
+        let building = matches!(tenant.status, TenantStatus::Provisioning) || (tenant.is_own() && tenant.status == TenantStatus::Failed);
+        if building && tenant.is_own() {
+            body.push_str(&own::progress(&tenant));
+            if tenant.status == TenantStatus::Failed {
+                body.push_str(&delete_row(&tenant));
+            }
+        } else {
+            body.push_str(&tabs(&format!("/owner/sites/{}", tenant.id), &Part::ALL, part));
+            body.push_str(&match part {
+                Part::Overview => overview_part(&state, &member, &tenant).await?,
+                Part::Domains => domains_part(&state, &tenant).await?,
+                Part::Backups => backups_part(&state, &member, &tenant).await?,
+                Part::Email => crate::email_usage::card(&state, &tenant, member.can(StaffRole::Admin)).await?,
+                Part::Settings => settings_part(&state, &member, &tenant).await?,
+                Part::Activity => activity_part(&state, &tenant).await?,
+            });
+        }
+        let tab = if tenant.is_own() { Tab::Mine } else { Tab::Sites };
+        Ok(shell(&state, chrome.theme, &tenant.name, tab, &member, Flash::from_query(&query).as_ref(), &body))
+    }.await)
+}
+
+async fn head(state: &AppState, member: &Staff, tenant: &Tenant) -> Result<String> {
+    let host = own::host_of(state, tenant).await?;
+    let origin = state.config.public_origin(&host);
+    let whose = if tenant.is_own() {
+        format!("<br>{}", esc(tenant.purpose.map(Purpose::label).unwrap_or("Your own site")))
+    } else {
+        let account = pro_db::accounts::get(&state.db, &tenant.account_id).await?;
+        format!(r#"<br>Owned by <a href="/owner/customers/{}">{}</a>"#, attr(&account.id), esc(&account.email))
+    };
+    let mut out = view::page_head(
+        &tenant.name,
+        &format!(
+            r#"<a class="mono" href="{origin}" target="_blank" rel="noopener">{address}</a>{whose} {pill}"#,
+            origin = attr(&origin),
+            address = esc(&state.config.public_authority(&host)),
+            pill = own::pill(state, tenant),
+        ),
+        &if tenant.status.is_routable() {
+            let allowed = tenant.allows_support() && member.can(StaffRole::Support);
+            format!(
+                r#"<a class="btn outlined" href="{origin}" target="_blank" rel="noopener">Visit</a><a class="btn" href="{admin}" target="_blank" rel="noopener">{icon} Open admin</a>"#,
+                origin = attr(&origin),
+                admin = if allowed { format!("/owner/sites/{}/open", attr(&tenant.id)) } else { format!("{}/vuuut/", attr(&origin)) },
+                icon = view::svg("open"),
+            )
+        } else {
+            String::new()
+        },
+    );
+    if let Some(reason) = tenant.suspended_reason.as_ref().filter(|_| tenant.status == TenantStatus::Suspended) {
+        out.push_str(&view::banner(BannerKind::Error, &format!(
+            "<strong>Suspended {}:</strong> {}", esc(&view::when(tenant.suspended_at.as_deref())), esc(reason)
+        )));
+    }
+    if tenant.status == TenantStatus::PendingDeletion {
+        out.push_str(&view::banner(BannerKind::Warn, &format!(
+            "<strong>This site is deleted {}.</strong> {}",
+            esc(&view::when(tenant.delete_after.as_deref())),
+            if tenant.is_own() && member.can(StaffRole::Admin) {
+                view::action_button(&format!("/owner/sites/{}/keep", tenant.id), "Keep it", "small", None)
+            } else { String::new() }
+        )));
+    }
+    Ok(out)
+}
+
+async fn overview_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<String> {
+    let usage = pro_db::usage::latest(&state.db, &t.id).await.unwrap_or(None);
+    let live = state.live();
+    let plan = live.plan_for(t);
+    let mut out = r#"<div class="tiles">"#.to_string();
+    out.push_str(&view::metric("Members", &usage.as_ref().map(|u| view::number(u.members)).unwrap_or_else(|| "—".into()), None));
+    out.push_str(&view::metric("Posts", &usage.as_ref().map(|u| view::number(u.posts)).unwrap_or_else(|| "—".into()), None));
+    out.push_str(&match plan.as_ref().and_then(|p| p.max_storage_bytes) {
+        Some(max) => view::meter("Storage", t.storage_bytes, Some(max), pro_core::plans::bytes_display),
+        None => view::metric("Storage", &pro_core::plans::bytes_display(t.storage_bytes), None),
+    });
+    out.push_str(&view::metric("Last visit", &view::when(t.last_request_at.as_deref()), None));
+    out.push_str("</div>");
+
+    let mut rows = String::new();
+    if t.is_own() {
+        rows.push_str(&view::row("check", "green", "Yours", "No plan, no payment and no limits. No billing check ever touches it.", ""));
+    } else {
+        let sub = pro_db::subscriptions::for_tenant(&state.db, &t.id).await?;
+        let detail = match (t.billing_mode, &sub) {
+            (BillingMode::Complimentary, _) => match &t.complimentary_until {
+                Some(until) => format!("Free of charge, until {}", view::when(Some(until))),
+                None => "Free of charge".into(),
+            },
+            (_, Some(s)) => format!("{} through {}", capital(&s.status.replace('_', " ")), s.provider),
+            (_, None) => "No subscription".into(),
+        };
+        rows.push_str(&view::row("billing", "green", &plan.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| t.plan_slug.clone()), &esc(&detail), ""));
+    }
+    if !t.theme.is_empty() {
+        let setup = Setup::of(t);
+        rows.push_str(&view::row("sites", "pink", &format!("{} theme", if setup.theme_name.is_empty() { t.theme.clone() } else { setup.theme_name.clone() }),
+            &esc(&if setup.theme_version.is_empty() { String::new() } else { format!("Built with version {}", setup.theme_version) }), ""));
+    }
+    let next = if t.always_on {
+        "Always on.".to_string()
+    } else if state.supervisor.is_running(&t.id) {
+        "Running. It goes to sleep when nobody visits.".into()
+    } else {
+        format!("Asleep. It starts on a visit, or {} for its own work.", view::when(t.next_wake_at.as_deref()))
+    };
+    let buttons = if member.can(StaffRole::Support) && t.status.is_routable() {
+        format!("{}{}",
+            view::action_button(&format!("/owner/sites/{}/restart", t.id), "Restart", "outlined small", None),
+            if state.supervisor.is_running(&t.id) { view::action_button(&format!("/owner/sites/{}/stop", t.id), "Stop", "text small", None) } else { String::new() })
+    } else { String::new() };
+    rows.push_str(&view::row("restart", "amber", "Process", &esc(&next), &buttons));
+    let last = pro_db::backups::list_for_tenant(&state.db, &t.id, 1).await?.into_iter().next();
+    rows.push_str(&view::row("archive", "blue", "Last backup", &esc(&last.map(|b| view::when(Some(&b.created_at))).unwrap_or_else(|| "None yet".into())),
+        &format!(r#"<a class="btn outlined small" href="/owner/sites/{}/backups">Backups</a>"#, attr(&t.id))));
+    if t.is_demo() && member.can(StaffRole::Admin) {
+        rows.push_str(&view::row("replay", "purple", "Clean copy",
+            &esc(&format!("Last put back {}.", view::when(t.reset_at.as_deref()))),
+            &format!("{}{}",
+                view::action_button(&format!("/owner/sites/{}/reset", t.id), "Reset now", "outlined small", Some("Reset this demo?|Everything changed since the clean copy was made is undone, your own changes too.")),
+                view::action_button(&format!("/owner/sites/{}/rebuild", t.id), "Rebuild", "text small", Some("Rebuild this demo?|It is made again from the theme and demo content in the library. It is away for a few seconds.")))));
+    }
+    out.push_str(&view::rows(&rows));
+    Ok(out)
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+async fn domains_part(state: &AppState, t: &Tenant) -> Result<String> {
+    let domains = pro_db::domains::list_for_tenant(&state.db, &t.id).await?;
+    let rows: String = domains
+        .iter()
+        .map(|d| format!(
+            r#"<tr><td class="wrap"><a class="lead mono" href="/owner/domains/{id}">{domain}</a>{primary}</td><td>{status}</td><td class="muted">{kind}</td><td class="muted">{checked}</td><td class="muted wrap">{error}</td></tr>"#,
+            id = attr(&d.id),
+            domain = esc(&d.domain),
+            primary = if d.is_primary { r#" <span class="chip tonal">Primary</span>"# } else { "" },
+            status = if t.status.serves_public() { view::domain_pill(d.status) } else { view::domain_pill_closed(d.status) },
+            kind = if d.kind == pro_core::DomainKind::Subdomain { "Built in" } else { "Own domain" },
+            checked = esc(&view::when(d.last_checked_at.as_deref())),
+            error = esc(d.last_error.as_deref().unwrap_or("")),
+        ))
+        .collect();
+    let mut out = view::table(&["Domain", "Status", "Type", "Checked", "Last problem"], &if rows.is_empty() { view::empty_row(5, "No addresses on this site.") } else { rows });
+    if t.status.is_routable() {
+        out.push_str(&view::section("Add a domain"));
+        out.push_str(&format!(
+            r#"<div class="card padded">{}<p class="hint">You then get the DNS records to set, and HTTPS is installed by itself. For a customer, their plan's number of domains applies.</p></div>"#,
+            view::form(&format!("/owner/sites/{}/domains", t.id), &format!(
+                r#"<div class="inline-form">{}<button class="btn" type="submit">Add</button></div>"#,
+                view::field_full("domain", "Domain, such as www.example.com", "text", "", None, r#" required autocapitalize="none" spellcheck="false""#)
+            ))
+        ));
+    }
+    Ok(out)
+}
+
+async fn backups_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<String> {
+    let mut out = String::new();
+    if member.can(StaffRole::Support) {
+        out.push_str(&view::rows(&view::row("archive", "blue", "Back up now", "The site's files and database, as they are at this moment. One is also taken every night.",
+            &view::action_button(&format!("/owner/sites/{}/backup", t.id), "Back up now", "outlined small", None))));
+    }
+    out.push_str(&console::backups_section(state, t).await?);
+    Ok(out)
+}
+
+async fn activity_part(state: &AppState, t: &Tenant) -> Result<String> {
+    let events = pro_db::audit::list(&state.db, Some(&t.id), None, 100, 0).await?;
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut rows = String::new();
+    for e in &events {
+        let who = match e.actor.split_once(':') {
+            Some(("staff", id)) => {
+                if !names.contains_key(id) {
+                    names.insert(id.into(), pro_db::staff::get(&state.db, id).await.map(|s| s.name).unwrap_or_else(|_| "Staff".into()));
+                }
+                names[id].clone()
+            }
+            Some(("account", _)) => "The customer".into(),
+            Some(("webhook", p)) => format!("Payment message from {p}"),
+            _ => "Automatic".into(),
+        };
+        rows.push_str(&format!(r#"<tr><td class="muted">{}</td><td>{}</td><td class="muted">{}</td></tr>"#,
+            esc(&view::when(Some(&e.created_at))), esc(&capital(&e.action.trim_start_matches("tenant.").replace(['.', '_'], " "))), esc(&who)));
+    }
+    Ok(view::table(&["When", "What", "Who"], &if rows.is_empty() { view::empty_row(3, "Nothing yet.") } else { rows }))
+}
+
+fn delete_row(t: &Tenant) -> String {
+    format!("{}{}", view::section("Delete"), view::rows(&view::row("delete", "red", "Delete this site",
+        if t.is_demo() { "At once. It can be made again from its theme." } else if t.status == TenantStatus::Failed { "It never came up, so it is removed for good." } else { "Kept for 30 days first, so this can be undone." },
+        &view::action_button(&format!("/owner/sites/{}/delete", t.id), "Delete site", "danger small", Some(if t.is_demo() { "Delete this demo?|It can be made again from its theme." } else { "Delete this site?|A site that has been up is kept for 30 days." })))))
+}
+
+async fn settings_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<String> {
+    let can = member.can(StaffRole::Admin);
+    let live = state.live();
+    let mut out = String::new();
+    let shown = t.is_own() && t.purpose != Some(Purpose::Website);
+    out.push_str(&format!(
+        r#"<form method="post" action="/owner/sites/{id}/options"><div class="card padded">{name}{labels}</div>
+<div class="card"><div class="rows settings">{always}{noindex}</div></div><button class="btn" type="submit"{off}>Save</button></form>"#,
+        id = attr(&t.id),
+        name = view::field("name", "Name in the dashboard", "text", &t.name, None, true),
+        labels = view::field("labels", "Labels, separated by commas", "text", &t.labels, None, false),
+        always = own::switch_row("always_on", "Always on", "Never put to sleep, so the first visit is never slow. It keeps using memory.", t.always_on),
+        noindex = own::switch_row("noindex", "Hidden from search engines", if shown { "Demos and test sites are always hidden." } else { "Tells search engines to leave this site out." }, t.noindex),
+        off = view::flag("disabled", !can),
+    ));
+    if !can {
+        return Ok(out);
+    }
+
+    let plans = |chosen: &str| live.plans().iter()
+        .map(|p| format!(r#"<option value="{}"{}>{}, {} / {}</option>"#, attr(&p.slug), view::flag("selected", p.slug == chosen), esc(&p.name), esc(&p.price_display()), esc(&p.interval)))
+        .collect::<String>();
+
+    if t.is_own() {
+        out.push_str(&view::section("Give this site to a customer"));
+        out.push_str(&format!(
+            r#"<form method="post" action="/owner/sites/{id}/hand-over"><input type="hidden" name="to" value="customer"><div class="card padded">
+{email}{name}{plan}{terms}{days}
+<p class="hint">{address} If the customer is new, they are sent a link to choose a password.</p>
+<button class="btn" type="submit">Hand over</button></div></form>"#,
+            id = attr(&t.id),
+            address = if t.is_demo() {
+                format!("The site stops being a demo and moves to {}. It keeps its content.", esc(&state.config.tenant_host(&t.slug)))
+            } else {
+                "The site keeps its address, content and admin accounts.".into()
+            },
+            email = view::field("email", "Customer's email", "email", "", None, true),
+            name = view::field("name", "Their name, if they are new", "text", "", None, false),
+            plan = view::select("plan", "Plan", &plans(""), None, false),
+            terms = view::select("terms", "Payment", r#"<option value="trial">They pay, after a trial</option><option value="free">Free of charge</option>"#, None, false),
+            days = view::field_full("days", "Days of the trial, or free days (empty means free for good)", "number", "14", None, r#" min="0" max="3650""#),
+        ));
+        out.push_str(&delete_row(t));
+        return Ok(out);
+    }
+
+    out.push_str(&view::section("Plan"));
+    out.push_str(&format!(
+        r#"<div class="card padded"><form method="post" action="/owner/sites/{id}/plan"><div class="inline-form">{plan}<button class="btn" type="submit">Apply plan</button></div>
+<p class="hint">Applying a plan rewrites the site's limits and restarts it. This does not change what the customer is charged.</p></form></div>"#,
+        id = attr(&t.id),
+        plan = view::select("plan", "Plan", &plans(&t.plan_slug), None, false),
+    ));
+    out.push_str(&view::section("Actions"));
+    let mut rows = String::new();
+    rows.push_str(&view::row("shield", if t.allows_support() { "green" } else { "slate" }, "Signing in to help",
+        if t.allows_support() { "The customer lets support sign in. “Open admin” takes you straight in, and each time is recorded." }
+        else { "The customer has not allowed it. They can, for 7 days at a time, under Settings on their site's page." }, ""));
+    rows.push_str(&if t.status == TenantStatus::Suspended {
+        view::row("check", "green", "Restore this site", "Brings the public site back and reapplies its plan's limits.",
+            &view::action_button(&format!("/owner/sites/{}/unsuspend", t.id), "Restore site", "small", None))
+    } else {
+        format!(
+            r#"<div class="row"><span class="ic tint-red">{icon}</span><div class="body" style="flex:1"><span class="title">Suspend</span>
+<span class="detail">Closes the public site and leaves the admin reachable, so the owner can still sign in and pay. Nothing is deleted.</span>{form}</div></div>"#,
+            icon = view::svg("lock"),
+            form = view::form(&format!("/owner/sites/{}/suspend", t.id), &format!(
+                r#"<div class="inline-form" style="margin-top:12px">{}<button class="btn danger" type="submit">Suspend</button></div>"#,
+                view::field("reason", "Reason (shown to the customer)", "text", "", None, true)
+            )),
+        )
+    });
+    rows.push_str(&view::row("person", "purple", "Make it one of your own", "Takes the site off its customer, their plan and all billing. Only while they are not paying for it.",
+        &format!(
+            r#"<form method="post" action="/owner/sites/{}/hand-over" class="inline"><input type="hidden" name="to" value="me"><details class="confirm"><summary class="btn outlined small">Take over</summary><div class="pop"><p class="pop-title">Take this site over?</p><p>The customer can no longer see it in their dashboard.</p><div><button class="btn small" type="submit">Take over</button></div></div></details></form>"#,
+            attr(&t.id)
+        )));
+    out.push_str(&view::rows(&rows));
+    Ok(out)
+}

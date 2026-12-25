@@ -455,6 +455,16 @@ async fn apply_subscription(
     let mut summary = format!("subscription {}", stored.status);
     if let Some(tenant_id) = &tenant_id {
         if let Ok(mut tenant) = pro_db::tenants::get(&state.db, tenant_id).await {
+            // One of the owner's own sites: whatever a payment provider says,
+            // it is recorded and the site is left alone.
+            if tenant.is_own() {
+                return Ok(format!("{} is the owner's own site; nothing changed", tenant.slug));
+            }
+            // Given away, and now paid for after all.
+            if !tenant.is_billed() && stored.is_entitled() && stored.provider != "manual" {
+                pro_db::tenants::set_billing_mode(&state.db, tenant_id, pro_core::BillingMode::Subscription).await?;
+                tenant = pro_db::tenants::get(&state.db, tenant_id).await?;
+            }
             if is_polar && matches!(stored.status.as_str(), "active" | "trialing") {
                 if let Some(period_start) = stored.current_period_start.as_deref() {
                     if period_start > tenant.period_start.as_str() {
@@ -545,6 +555,7 @@ async fn apply_subscription(
             // *failed payment*. An outright cancellation is immediate,
             // because the customer asked for it.
             if !stored.is_entitled()
+                && tenant.is_billed()
                 && tenant.status == pro_core::TenantStatus::Active
                 && !pro_db::subscriptions::for_tenant(&state.db, tenant_id).await?
                     .is_some_and(|other| other.id != stored.id && other.provider != "manual" && other.is_entitled())

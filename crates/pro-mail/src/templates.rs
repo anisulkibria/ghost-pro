@@ -194,6 +194,28 @@ pub fn site_suspended(platform: &str, to: &str, name: &str, billing_url: &str) -
     }
 }
 
+/// A site was passed to a customer. `link` lets a new one choose a password.
+pub fn site_handed_over(platform: &str, to: &str, name: &str, site: &str, link: &str, new: bool) -> Message {
+    let title = format!("{site} is now yours");
+    let body = if new {
+        format!("The site has been moved to a {platform} account in your name. Choose a password to open your dashboard. The link works for a limited time; after that, use “Forgot password”.")
+    } else {
+        format!("The site has been added to your {platform} account.")
+    };
+    Message {
+        to: to.into(),
+        to_name: Some(name.into()),
+        subject: title.clone(),
+        text: format!("{title}.\n\n{body}\n\n{link}"),
+        html: Some(wrap(
+            platform,
+            &esc(&title),
+            &format!("<p>{}</p>", esc(&body)),
+            Some((if new { "Choose a password" } else { "Open the site" }, link)),
+        )),
+    }
+}
+
 /// A site is running out of storage, or has.
 #[allow(clippy::too_many_arguments)]
 pub fn storage_filling(

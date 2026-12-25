@@ -474,6 +474,32 @@ their expiry date and the reason when one could not be had.
 After updating from a version that used one shared certificate, that one goes
 on being used until each address has its own.
 
+## Your own sites and theme demos
+
+**My sites** in the owner's dashboard installs Vuuut for your own use. There
+is no customer, plan, trial or payment, and no billing check touches these
+sites. Choose a theme from the library, its demo content, an empty site or a
+copy of another of your sites. The themes come from `paths.themeSource`.
+
+A **theme demo** is one of these with extra rules:
+
+- Visitors open its admin with the email and password under
+  **Settings → Theme demos**, which the sign-in page shows them. They can look
+  at everything. The CMS refuses every change and every download, and the
+  site's own forms take nothing in.
+- It keeps a clean copy and goes back to it once a day, or when you press
+  **Reset now**.
+- It is hidden from search engines and sends no email.
+
+**Themes** creates the demos of every theme at once and rebuilds those whose
+theme has a newer version. To put them at `<theme>.demo.example.com`, set the
+address under **Settings → Theme demos** and point the DNS record
+`*.demo.example.com` at this server. Certificates are then installed one by
+one, or once for all of them if a DNS provider is connected.
+
+A site can be handed to a customer from its **Settings** tab, for payment or
+free of charge, and taken back.
+
 ## Sleeping sites
 
 A site nobody visits is stopped after the time set in **Settings → General**.

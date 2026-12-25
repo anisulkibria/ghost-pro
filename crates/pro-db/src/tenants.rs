@@ -1,6 +1,6 @@
 //! Tenant records, and the two pieces of bookkeeping that only the database
 //! can do safely: allocating a port and claiming a slug.
-use pro_core::{ids, now_iso, DbErrorExt, ProError, Result, Tenant, TenantStatus};
+use pro_core::{ids, now_iso, BillingMode, DbErrorExt, ProError, Purpose, Result, Tenant, TenantStatus};
 use crate::Db;
 use sqlx::any::AnyRow;
 use sqlx::Row;
@@ -27,6 +27,16 @@ fn map(row: &AnyRow) -> Tenant {
         suspended_reason: row.get("suspended_reason"),
         delete_after: row.get("delete_after"),
         storage_bytes: row.get("storage_bytes"),
+        billing_mode: BillingMode::parse(&row.get::<String, _>("billing_mode")),
+        purpose: Purpose::parse(&row.get::<String, _>("purpose")),
+        complimentary_until: row.get("complimentary_until"),
+        always_on: row.get::<i64, _>("always_on") != 0,
+        noindex: row.get::<i64, _>("noindex") != 0,
+        labels: row.get("labels"),
+        theme: row.get("theme"),
+        setup: row.get("setup"),
+        reset_at: row.get("reset_at"),
+        support_until: row.get("support_until"),
         next_wake_at: row.get("next_wake_at"),
         storage_warned: row.get("storage_warned"),
         notes: row.get("notes"),
@@ -35,7 +45,9 @@ fn map(row: &AnyRow) -> Tenant {
 
 const COLS: &str = "id, slug, name, account_id, plan_slug, status, port, period_start, \
                     created_at, updated_at, last_request_at, suspended_at, suspended_reason, \
-                    delete_after, storage_bytes, notes, next_wake_at, storage_warned";
+                    delete_after, storage_bytes, notes, next_wake_at, storage_warned, \
+                    billing_mode, purpose, complimentary_until, always_on, noindex, labels, theme, \
+                    setup, reset_at, support_until";
 
 /// Create a tenant row, allocating its port.
 ///
@@ -156,7 +168,18 @@ pub async fn list_for_account(pool: &Db, account_id: &str) -> Result<Vec<Tenant>
     Ok(rows.iter().map(map).collect())
 }
 
-/// Tenants for the operator's console, filtered and paged.
+/// Which sites to list.
+#[derive(Debug, Default, Clone)]
+pub struct Filter<'a> {
+    /// `Some(true)` for the owner's own, `Some(false)` for customers'.
+    pub own: Option<bool>,
+    pub status: Option<TenantStatus>,
+    pub purpose: Option<Purpose>,
+    /// In the address, the title or the labels.
+    pub search: Option<&'a str>,
+}
+
+/// Every tenant, newest first.
 pub async fn list(
     pool: &Db,
     status: Option<TenantStatus>,
@@ -164,25 +187,170 @@ pub async fn list(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Tenant>> {
+    find(pool, Filter { status, search, ..Default::default() }, limit, offset).await
+}
+
+pub async fn find(pool: &Db, filter: Filter<'_>, limit: i64, offset: i64) -> Result<Vec<Tenant>> {
     let mut sql = format!("SELECT {COLS} FROM tenants WHERE 1=1");
-    if status.is_some() {
-        sql.push_str(" AND status = ?");
+    match filter.own {
+        Some(true) => sql.push_str(" AND billing_mode = 'internal'"),
+        Some(false) => sql.push_str(" AND billing_mode <> 'internal'"),
+        None => {}
     }
-    if search.is_some() {
-        sql.push_str(" AND (slug LIKE ? OR name LIKE ?)");
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(s) = filter.status {
+        sql.push_str(" AND status = ?");
+        binds.push(s.as_str().into());
+    }
+    if let Some(p) = filter.purpose {
+        sql.push_str(" AND purpose = ?");
+        binds.push(p.as_str().into());
+    }
+    if let Some(term) = filter.search.map(str::trim).filter(|t| !t.is_empty()) {
+        sql.push_str(" AND (slug LIKE ? OR name LIKE ? OR labels LIKE ? OR theme LIKE ?)");
+        binds.extend(std::iter::repeat_n(format!("%{term}%"), 4));
     }
     sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
-
     let mut q = sqlx::query(&sql);
-    if let Some(s) = status {
-        q = q.bind(s.as_str());
-    }
-    if let Some(term) = search {
-        let like = format!("%{term}%");
-        q = q.bind(like.clone()).bind(like);
+    for b in binds {
+        q = q.bind(b);
     }
     let rows = q.bind(limit).bind(offset).fetch_all(pool).await.db_err()?;
     Ok(rows.iter().map(map).collect())
+}
+
+/// How many customers' sites are in each state.
+pub async fn customers_by_status(pool: &Db) -> Result<Vec<(String, i64)>> {
+    sqlx::query_as("SELECT status, COUNT(*) FROM tenants WHERE billing_mode <> 'internal' GROUP BY status")
+        .fetch_all(pool)
+        .await
+        .db_err()
+}
+
+/// What makes a site the owner's own.
+#[derive(Debug, Clone)]
+pub struct Own<'a> {
+    pub purpose: Purpose,
+    pub theme: &'a str,
+    pub always_on: bool,
+    pub noindex: bool,
+    pub labels: &'a str,
+    pub setup: &'a str,
+}
+
+pub async fn make_own(pool: &Db, id: &str, own: Own<'_>) -> Result<()> {
+    sqlx::query(
+        "UPDATE tenants SET billing_mode = 'internal', plan_slug = 'internal', purpose = ?, theme = ?, \
+         always_on = ?, noindex = ?, labels = ?, setup = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(own.purpose.as_str())
+    .bind(own.theme)
+    .bind(i64::from(own.always_on))
+    .bind(i64::from(own.noindex))
+    .bind(own.labels)
+    .bind(own.setup)
+    .bind(now_iso())
+    .bind(id)
+    .execute(pool)
+    .await
+    .db_err()?;
+    Ok(())
+}
+
+/// Move a site to another account, and say who pays for it from now on.
+pub async fn hand_over(
+    pool: &Db,
+    id: &str,
+    account_id: &str,
+    mode: BillingMode,
+    plan_slug: &str,
+    until: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE tenants SET account_id = ?, billing_mode = ?, plan_slug = ?, complimentary_until = ?, \
+         purpose = CASE WHEN ? = 'internal' THEN 'website' ELSE '' END, \
+         noindex = CASE WHEN ? = 'internal' THEN noindex ELSE 0 END, updated_at = ? WHERE id = ?",
+    )
+    .bind(account_id)
+    .bind(mode.as_str())
+    .bind(plan_slug)
+    .bind(until)
+    .bind(mode.as_str())
+    .bind(mode.as_str())
+    .bind(now_iso())
+    .bind(id)
+    .execute(pool)
+    .await
+    .db_err()?;
+    Ok(())
+}
+
+pub async fn set_billing_mode(pool: &Db, id: &str, mode: BillingMode) -> Result<()> {
+    sqlx::query("UPDATE tenants SET billing_mode = ?, complimentary_until = NULL, updated_at = ? WHERE id = ?")
+        .bind(mode.as_str())
+        .bind(now_iso())
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
+/// Sites whose free time has run out.
+pub async fn complimentary_ended(pool: &Db) -> Result<Vec<Tenant>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLS} FROM tenants WHERE billing_mode = 'complimentary' AND status = 'active' \
+         AND complimentary_until IS NOT NULL AND complimentary_until <= ?"
+    ))
+    .bind(now_iso())
+    .fetch_all(pool)
+    .await
+    .db_err()?;
+    Ok(rows.iter().map(map).collect())
+}
+
+pub async fn set_options(pool: &Db, id: &str, always_on: bool, noindex: bool, labels: &str) -> Result<()> {
+    sqlx::query("UPDATE tenants SET always_on = ?, noindex = ?, labels = ?, updated_at = ? WHERE id = ?")
+        .bind(i64::from(always_on))
+        .bind(i64::from(noindex))
+        .bind(labels.chars().take(255).collect::<String>())
+        .bind(now_iso())
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
+/// Record how the building of a site is going.
+pub async fn set_setup(pool: &Db, id: &str, setup: &str) -> Result<()> {
+    sqlx::query("UPDATE tenants SET setup = ? WHERE id = ?")
+        .bind(setup)
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
+pub async fn set_reset_at(pool: &Db, id: &str) -> Result<()> {
+    sqlx::query("UPDATE tenants SET reset_at = ? WHERE id = ?")
+        .bind(now_iso())
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
+pub async fn set_support_until(pool: &Db, id: &str, until: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE tenants SET support_until = ? WHERE id = ?")
+        .bind(until)
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
 }
 
 pub async fn count_by_status(pool: &Db) -> Result<Vec<(String, i64)>> {
@@ -268,7 +436,7 @@ pub async fn set_next_wake(
 pub async fn due_to_wake(pool: &Db, by: chrono::DateTime<chrono::Utc>) -> Result<Vec<String>> {
     sqlx::query_scalar(
         "SELECT id FROM tenants WHERE status = 'active' \
-         AND (next_wake_at IS NULL OR next_wake_at <= ?) ORDER BY COALESCE(next_wake_at, '')",
+         AND (always_on = 1 OR next_wake_at IS NULL OR next_wake_at <= ?) ORDER BY COALESCE(next_wake_at, '')",
     )
     .bind(by.format("%Y-%m-%dT%H:%M:%SZ").to_string())
     .fetch_all(pool)
@@ -351,6 +519,26 @@ pub async fn mark_deleted(pool: &Db, id: &str) -> Result<()> {
     .execute(pool)
     .await
     .db_err()?;
+    Ok(())
+}
+
+/// Let go of a deleted site's names, so that they can be used again.
+///
+/// A customer's stay reserved for good: whoever got one next would receive
+/// visitors and links meant for somebody else. The owner's own sites have
+/// nobody to protect, and a demo has to be able to come back.
+pub async fn release_names(pool: &Db, id: &str) -> Result<()> {
+    if get(pool, id).await?.status != TenantStatus::Deleted {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM domains WHERE tenant_id = ?").bind(id).execute(pool).await.db_err()?;
+    sqlx::query("UPDATE tenants SET slug = ?, updated_at = ? WHERE id = ?")
+        .bind(format!("deleted-{id}"))
+        .bind(now_iso())
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
     Ok(())
 }
 

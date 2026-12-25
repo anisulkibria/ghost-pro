@@ -226,6 +226,74 @@ impl TenantStatus {
 /// must reopen a site that billing closed, and must not reopen one an operator
 /// shut for abuse — which means the reason has to be a value both halves agree
 /// on, not prose.
+/// Who pays for a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingMode {
+    /// A customer, through a payment provider or on a trial.
+    Subscription,
+    /// Nobody: given to a customer, perhaps until a date.
+    Complimentary,
+    /// Nobody: it is the owner's own.
+    Internal,
+}
+
+impl BillingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BillingMode::Subscription => "subscription",
+            BillingMode::Complimentary => "complimentary",
+            BillingMode::Internal => "internal",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "internal" => BillingMode::Internal,
+            "complimentary" => BillingMode::Complimentary,
+            // Anything unknown is billed as before, never quietly made free.
+            _ => BillingMode::Subscription,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            BillingMode::Subscription => "Paid by subscription",
+            BillingMode::Complimentary => "Free of charge",
+            BillingMode::Internal => "Your own",
+        }
+    }
+}
+
+/// What one of the owner's own sites is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    Website,
+    /// A theme on show: read-only for visitors, reset to a clean copy.
+    Demo,
+    Test,
+}
+
+impl Purpose {
+    pub const ALL: [Purpose; 3] = [Purpose::Website, Purpose::Demo, Purpose::Test];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Purpose::Website => "website",
+            Purpose::Demo => "demo",
+            Purpose::Test => "test",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Purpose::Website => "Website",
+            Purpose::Demo => "Theme demo",
+            Purpose::Test => "Test site",
+        }
+    }
+}
+
 pub mod suspension {
     /// Created on a platform that takes payment first, and not yet paid for.
     pub const AWAITING_PAYMENT: &str = "Awaiting payment";
@@ -279,6 +347,19 @@ pub struct Tenant {
     /// The admin API key of the platform's integration on this site: the id
     /// (`kid`) and the secret as hex. `None` on sites created before the
     /// platform learned to keep one, or whose owner revoked it.
+    pub billing_mode: BillingMode,
+    /// Only for the owner's own sites.
+    pub purpose: Option<Purpose>,
+    pub complimentary_until: Option<String>,
+    pub always_on: bool,
+    pub noindex: bool,
+    /// Comma separated, for finding it again.
+    pub labels: String,
+    pub theme: String,
+    /// JSON; see `pro_provision::build::Setup`.
+    pub setup: String,
+    pub reset_at: Option<String>,
+    pub support_until: Option<String>,
     /// When it next has to be running, while it sleeps. See `pro_web::sleep`.
     pub next_wake_at: Option<String>,
     /// The storage level its owner was last told about, in percent.
@@ -286,6 +367,28 @@ pub struct Tenant {
 }
 
 impl Tenant {
+    /// Whether money has anything to do with this site. **Every** billing
+    /// sweep, webhook, payment screen and revenue figure asks this first, so
+    /// that nothing can suspend a site nobody is meant to pay for.
+    pub fn is_billed(&self) -> bool {
+        self.billing_mode == BillingMode::Subscription
+    }
+
+    /// One of the owner's own.
+    pub fn is_own(&self) -> bool {
+        self.billing_mode == BillingMode::Internal
+    }
+
+    pub fn is_demo(&self) -> bool {
+        self.is_own() && self.purpose == Some(Purpose::Demo)
+    }
+
+    /// Whether its owner lets platform staff sign in to it right now. The
+    /// platform's own sites need no asking.
+    pub fn allows_support(&self) -> bool {
+        self.is_own() || (self.support_until.is_some() && !crate::has_passed(self.support_until.as_deref()))
+    }
+
     /// Whether this site is closed by billing, and so may be reopened by a
     /// payment arriving.
     ///
@@ -502,6 +605,16 @@ mod tests {
             delete_after: None,
             storage_bytes: 0,
             notes: None,
+            billing_mode: BillingMode::Subscription,
+            purpose: None,
+            complimentary_until: None,
+            always_on: false,
+            noindex: false,
+            labels: String::new(),
+            theme: String::new(),
+            setup: "{}".into(),
+            reset_at: None,
+            support_until: None,
             next_wake_at: None,
             storage_warned: 0,
         }

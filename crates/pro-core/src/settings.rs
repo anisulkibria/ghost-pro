@@ -519,6 +519,62 @@ pub static REGISTRY: &[SettingDef] = &[
         min_role: StaffRole::Owner,
         fallback: |_| Value::from(30),
     },
+    // ---- Theme demos -----------------------------------------------------
+    SettingDef {
+        key: "demo.zone",
+        group: "Demos",
+        label: "Address of the demos",
+        help: "For example demo.vuuut.com: the Halogen demo is then at halogen.demo.vuuut.com. Needs a \
+               wildcard DNS record, *.demo.vuuut.com, pointing here. Empty puts them with the other sites.",
+        kind: Kind::Text,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "demo.email",
+        group: "Demos",
+        label: "Visitors sign in as",
+        help: "Shown on the sign-in page of every demo. They can look at everything and change nothing.",
+        kind: Kind::Text,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::String("demo@example.com".into()),
+    },
+    SettingDef {
+        key: "demo.password",
+        group: "Demos",
+        label: "With the password",
+        help: "Public, so use it nowhere else.",
+        kind: Kind::Text,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::String("look-around".into()),
+    },
+    SettingDef {
+        key: "demo.bar",
+        group: "Demos",
+        label: "Show a strip with the theme's name and price",
+        help: "",
+        kind: Kind::Bool,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::Bool(true),
+    },
+    SettingDef {
+        key: "demo.shopUrl",
+        group: "Demos",
+        label: "Where a theme is sold",
+        help: "{theme} is replaced by the theme's folder name. Empty leaves out the button.",
+        kind: Kind::Text,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::String("https://vuuut.com/themes/{theme}/".into()),
+    },
+    SettingDef {
+        key: "demo.resetDaily",
+        group: "Demos",
+        label: "Put demos back to their clean copy every day",
+        help: "Also brings back anything you changed in one by hand, and clears what visits left, such as counts and carts.",
+        kind: Kind::Bool,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::Bool(true),
+    },
     // ---- SSL -------------------------------------------------------------
     SettingDef {
         key: "ssl.wildcardProvider",
@@ -923,7 +979,55 @@ impl Effective {
 
     /// One plan by slug, from the overridden catalogue.
     pub fn plan(&self, slug: &str) -> Option<crate::plans::Plan> {
+        if slug == crate::plans::INTERNAL {
+            return Some(crate::plans::internal_plan());
+        }
         self.plans().into_iter().find(|p| p.slug == slug)
+    }
+
+    /// The plan one site runs on, with what its purpose changes about it.
+    pub fn plan_for(&self, tenant: &crate::Tenant) -> Option<crate::plans::Plan> {
+        let mut plan = self.plan(&tenant.plan_slug)?;
+        if tenant.is_demo() {
+            // Anybody may fill in a demo's forms, with anybody's address.
+            plan.max_emails_per_period = Some(0);
+        }
+        Some(plan)
+    }
+
+    /// What a demo site is told about being one: how visitors sign in, and
+    /// the strip along the bottom of its pages.
+    pub fn demo_block(&self, tenant: &crate::Tenant) -> Option<Value> {
+        if !tenant.is_demo() {
+            return None;
+        }
+        let setup: Value = serde_json::from_str(&tenant.setup).unwrap_or_default();
+        let mut demo = serde_json::json!({
+            "email": self.string("demo.email"),
+            "password": self.string("demo.password"),
+        });
+        if self.bool("demo.bar") {
+            demo["bar"] = serde_json::json!({
+                "name": setup["theme_name"].as_str().unwrap_or(&tenant.name),
+                "price": match setup["price"].as_i64() {
+                    Some(0) => "free".to_string(),
+                    Some(n) => format!("${n}"),
+                    None => String::new(),
+                },
+                "url": self.string("demo.shopUrl").replace("{theme}", &tenant.theme),
+            });
+        }
+        Some(demo)
+    }
+
+    /// The zone theme demos are in, `demo.example.com`, when it is not the
+    /// same as customers' sites.
+    pub fn demo_zone(&self) -> Option<String> {
+        self.opt_string("demo.zone").map(|z| crate::normalize_host(z.trim_start_matches("*.")))
+    }
+
+    pub fn demo_resets_daily(&self) -> bool {
+        self.bool("demo.resetDaily")
     }
 
     /// Plans a new customer may buy, cheapest first — the overridden

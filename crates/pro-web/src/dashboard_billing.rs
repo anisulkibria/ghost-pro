@@ -143,6 +143,10 @@ async fn billing_inner(
                     "Granted by the platform.".to_string(),
                 ),
                 Some(s) => (view::status_pill(&s.status, view::PillKind::Idle), String::new()),
+                None if tenant.billing_mode == pro_core::BillingMode::Complimentary => (
+                    view::status_pill("Free", view::PillKind::Ok),
+                    crate::dashboard::free_of_charge(tenant),
+                ),
                 None => (
                     view::status_pill("No subscription", view::PillKind::Idle),
                     String::new(),

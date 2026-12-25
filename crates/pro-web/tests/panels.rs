@@ -313,7 +313,14 @@ async fn a_brand_new_site_page_renders() {
     assert!(body.contains(r#"class="tile""#), "the usage tiles");
     assert!(body.contains("Usage is measured daily"), "says why the figures are empty");
     assert!(body.contains("no subscription"), "and that nothing is paying for it yet");
-    assert!(body.contains("Create backup"));
+
+    for (part, shows) in [("domains", "fresh.localhost"), ("backups", "Create backup"), ("settings", "Help from support")] {
+        let path = format!("/dashboard/sites/{}/{part}", tenant.id);
+        let (status, body) = get(&state, &path, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_m3_shell(&body, &path);
+        assert!(body.contains(shows), "{path}: no “{shows}”");
+    }
 }
 
 /// Every link to a tenant goes through the same edge as the panel itself, so
@@ -350,17 +357,12 @@ async fn links_to_a_site_carry_the_edge_port() {
         }
     }
 
-    // And the button itself, on both panels.
-    for (path, who) in [
-        (format!("/dashboard/sites/{}", tenant.id), &cookie),
-        (format!("/owner/sites/{}", tenant.id), &operator),
-    ] {
-        let (_, body) = get(&state, &path, Some(who)).await;
-        assert!(
-            body.contains(r#"href="http://fresh.localhost:8080/vuuut/""#),
-            "{path}: Open admin does not point at the admin"
-        );
-    }
+    // And the button itself. The customer is signed in on the way; an
+    // operator the customer has not let in gets the site's own sign-in page.
+    let (_, body) = get(&state, &format!("/dashboard/sites/{}", tenant.id), Some(&cookie)).await;
+    assert!(body.contains(&format!(r#"href="/dashboard/sites/{}/open""#, tenant.id)));
+    let (_, body) = get(&state, &format!("/owner/sites/{}", tenant.id), Some(&operator)).await;
+    assert!(body.contains(r#"href="http://fresh.localhost:8080/vuuut/""#), "Open admin does not point at the admin");
 }
 
 /// Another customer's site id must be a 404, not somebody else's dashboard.
@@ -803,11 +805,11 @@ async fn a_support_operator_is_shown_no_controls_they_cannot_use() {
         .unwrap();
     let tenant = seed_site(&state, &account.id, "somebodys-site").await;
 
-    let (status, body) = get(&state, &format!("/owner/sites/{}", tenant.id), Some(&cookie)).await;
+    let (status, body) = get(&state, &format!("/owner/sites/{}/settings", tenant.id), Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!body.contains("/suspend"), "suspend is Admin and above");
-    assert!(body.contains("Apply plan"), "the plan control is shown…");
-    assert!(body.contains("disabled"), "…but locked");
+    assert!(!body.contains("/hand-over") && !body.contains("Apply plan"), "so are plans and owners");
+    assert!(body.contains("disabled"), "the options are shown but locked");
 
     // And the handler refuses regardless of what the page offered.
     let (status, _, _) = send(
@@ -1333,7 +1335,7 @@ async fn destructive_actions_ask_before_acting() {
     let (account, cookie) = as_customer(&state).await;
     let tenant = seed_site(&state, &account.id, "adas-journal").await;
 
-    let (_, body) = get(&state, &format!("/dashboard/sites/{}", tenant.id), Some(&cookie)).await;
+    let (_, body) = get(&state, &format!("/dashboard/sites/{}/settings", tenant.id), Some(&cookie)).await;
     assert!(body.contains(r#"<details class="confirm">"#), "no confirmation step");
     assert!(body.contains("Delete this site?"));
     assert!(!body.contains("onsubmit"), "an inline handler would be blocked by the CSP");
@@ -1508,7 +1510,7 @@ async fn site_email_details_show_volume_and_support_individual_auto_stop_policy(
     let report=json!({"sent":50,"limit":5000,"pending":2,"failed":3,"blocked":4,"newsletter_sent":40,"transactional_sent":10,"total_sent":250,"remaining":4948,"period_start":"2026-11-01T00:00:00Z","period_end":"2026-12-01T00:00:00Z","daily":[{"date":"2026-11-02","sent":50,"failed":3,"blocked":4}],"providers":[{"provider":"ses","sent":50}],"history_note":"Accepted submissions"});
     pro_db::email_usage::record(&state.db,&tenant.id,&report).await.unwrap();
     let path=format!("/owner/sites/{}",tenant.id);
-    let (status,html)=get(&state,&path,Some(&cookie)).await;
+    let (status,html)=get(&state,&format!("{path}/email"),Some(&cookie)).await;
     assert_eq!(status,StatusCode::OK);
     for label in ["Sent this period","Monthly allowance","Remaining","Newsletter sends","Transactional sends","Daily email activity","Sending providers","Save sending policy","5,000","4,948"] {assert!(html.contains(label),"missing {label}");}
     let policy_url=format!("{path}/email-policy");
@@ -1933,4 +1935,222 @@ async fn dns_providers_show_what_is_connected_and_can_be_disconnected() {
     let (status, _, _) = send(&state, "POST", "/dashboard/dns-providers/cloudflare/remove", Some(&cookie), Some("")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(pro_db::dns_providers::get(&state.db, &account.id, "cloudflare").await.unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// The owner's own sites
+// ---------------------------------------------------------------------------
+
+/// An own site as the form makes it, but already up.
+async fn seed_own(state: &pro_web::AppState, slug: &str, purpose: pro_core::Purpose) -> pro_core::Tenant {
+    let house = pro_db::accounts::house(&state.db).await.unwrap();
+    let tenant = seed_site(state, &house.id, slug).await;
+    pro_db::tenants::make_own(&state.db, &tenant.id, pro_db::tenants::Own {
+        purpose, theme: "wayletter", always_on: false, noindex: false, labels: "", setup: "",
+    })
+    .await
+    .unwrap();
+    pro_db::tenants::get(&state.db, &tenant.id).await.unwrap()
+}
+
+fn flash(headers: &axum::http::HeaderMap) -> String {
+    headers[header::LOCATION].to_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn every_page_about_an_own_site_renders() {
+    let (state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Admin).await;
+    let (status, empty) = get(&state, "/owner/mine", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(empty.contains("No sites of your own yet"));
+
+    let own = seed_own(&state, "studio", pro_core::Purpose::Website).await;
+    let demo = seed_own(&state, "wayletter-demo", pro_core::Purpose::Demo).await;
+    let hash = pro_db::accounts::hash_password("a-long-enough-password").unwrap();
+    let account = pro_db::accounts::create(&state.db, "cust@example.com", "A Customer", &hash).await.unwrap();
+    let theirs = seed_site(&state, &account.id, "theirs").await;
+
+    for path in ["/owner/mine", "/owner/mine?purpose=demo", "/owner/mine/new", "/owner/mine/new?purpose=demo", "/owner/themes"] {
+        let (status, body) = get(&state, path, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_m3_shell(&body, path);
+    }
+    for id in [&own.id, &demo.id, &theirs.id] {
+        for part in ["", "/domains", "/backups", "/email", "/settings", "/activity"] {
+            let path = format!("/owner/sites/{id}{part}");
+            let (status, body) = get(&state, &path, Some(&cookie)).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_m3_shell(&body, &path);
+        }
+    }
+
+    // Each kind of site is in its own list, and the house account in none.
+    let (_, mine) = get(&state, "/owner/mine", Some(&cookie)).await;
+    assert!(mine.contains("studio.localhost") && !mine.contains("theirs.localhost"));
+    let (_, customers) = get(&state, "/owner/sites", Some(&cookie)).await;
+    assert!(customers.contains("theirs.localhost") && !customers.contains("studio.localhost"));
+    let (_, people) = get(&state, "/owner/customers", Some(&cookie)).await;
+    assert!(people.contains("cust@example.com") && !people.contains("own-sites@"));
+
+    // Only a demo has a clean copy, and only a customer's site can be billed.
+    let (_, page) = get(&state, &format!("/owner/sites/{}", demo.id), Some(&cookie)).await;
+    assert!(page.contains("Reset now"));
+    let (_, page) = get(&state, &format!("/owner/sites/{}", own.id), Some(&cookie)).await;
+    assert!(!page.contains("Reset now") && page.contains(&format!("/owner/sites/{}/open", own.id)));
+    let (_, page) = get(&state, &format!("/owner/sites/{}/settings", own.id), Some(&cookie)).await;
+    assert!(page.contains("Give this site to a customer") && !page.contains("Apply plan"));
+}
+
+/// "Every site in this list" is the list that was on the page: with a filter
+/// on, the sites it hides are left alone.
+#[tokio::test]
+async fn an_action_on_a_whole_list_stays_inside_that_list() {
+    let (state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Admin).await;
+    let site = seed_own(&state, "studio", pro_core::Purpose::Website).await;
+    let demo = seed_own(&state, "wayletter-demo", pro_core::Purpose::Demo).await;
+    let hash = pro_db::accounts::hash_password("a-long-enough-password").unwrap();
+    let account = pro_db::accounts::create(&state.db, "cust@example.com", "A Customer", &hash).await.unwrap();
+    let theirs = seed_site(&state, &account.id, "theirs").await;
+    let status = async |id: &str| pro_db::tenants::get(&state.db, id).await.unwrap().status;
+
+    let (_, page) = get(&state, "/owner/mine?purpose=demo", Some(&cookie)).await;
+    let listed: Vec<&str> = page.split(r#"name="listed" value=""#).skip(1).map(|s| s.split('"').next().unwrap()).collect();
+    assert_eq!(listed, [demo.id.as_str()]);
+
+    // Deleting asks to be confirmed first.
+    let form = format!("back=/owner/mine&which=all&what=delete&listed={}", demo.id);
+    let (_, headers, _) = send(&state, "POST", "/owner/bulk", Some(&cookie), Some(&form)).await;
+    assert!(flash(&headers).contains("err="), "{}", flash(&headers));
+    assert_eq!(status(&demo.id).await, pro_core::TenantStatus::Active);
+
+    // A customer's site cannot be slipped in, nor deleted from its own list.
+    let form = format!("{form}&listed={}&sure=1", theirs.id);
+    send(&state, "POST", "/owner/bulk", Some(&cookie), Some(&form)).await;
+    assert_eq!(status(&demo.id).await, pro_core::TenantStatus::PendingDeletion);
+    assert_eq!(status(&site.id).await, pro_core::TenantStatus::Active, "it was not in the list");
+    assert_eq!(status(&theirs.id).await, pro_core::TenantStatus::Active);
+    let form = format!("back=/owner/sites&which=all&what=delete&sure=1&listed={}", theirs.id);
+    send(&state, "POST", "/owner/bulk", Some(&cookie), Some(&form)).await;
+    assert_eq!(status(&theirs.id).await, pro_core::TenantStatus::Active);
+
+    // A demo goes at once, and its names are free for the next one.
+    let job = pro_db::jobs::claim(&state.db, pro_db::jobs::Lane::Work).await.unwrap();
+    assert!(job.is_some_and(|j| j.kind == "delete_tenant"));
+
+    // Labels are added once each.
+    for _ in 0..2 {
+        let form = format!("back=/owner/mine&which=ticked&what=label&label=Clients&site={}", site.id);
+        send(&state, "POST", "/owner/bulk", Some(&cookie), Some(&form)).await;
+    }
+    assert_eq!(pro_db::tenants::get(&state.db, &site.id).await.unwrap().labels, "Clients");
+}
+
+/// Support signs in to a customer's site only while the customer says so, and
+/// opening an admin cannot be started from another website.
+#[tokio::test]
+async fn support_needs_the_customers_permission_to_sign_in() {
+    let (state, _dir) = platform().await;
+    let (account, customer) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "fresh").await;
+    let operator = as_operator(&state, StaffRole::Owner).await;
+    let open = format!("/owner/sites/{}/open", tenant.id);
+    let refused = "has+not+allowed";
+
+    let (_, headers, _) = send(&state, "GET", &open, Some(&operator), None).await;
+    assert!(flash(&headers).replace("%20", "+").contains(refused), "{}", flash(&headers));
+
+    let toggle = format!("/dashboard/sites/{}/support", tenant.id);
+    send(&state, "POST", &toggle, Some(&customer), Some("allow=yes")).await;
+    assert!(pro_db::tenants::get(&state.db, &tenant.id).await.unwrap().allows_support());
+    // Let in now; there is no real site behind this one, so it goes no further.
+    let (_, headers, body) = send(&state, "GET", &open, Some(&operator), None).await;
+    let said = headers.get(header::LOCATION).map(|v| v.to_str().unwrap().to_string()).unwrap_or(body);
+    assert!(!said.replace("%20", "+").contains(refused));
+
+    send(&state, "POST", &toggle, Some(&customer), Some("allow=no")).await;
+    assert!(!pro_db::tenants::get(&state.db, &tenant.id).await.unwrap().allows_support());
+
+    let request = Request::builder()
+        .uri(format!("/dashboard/sites/{}/open", tenant.id))
+        .header(header::HOST, HOST)
+        .header(header::COOKIE, &customer)
+        .header("sec-fetch-site", "cross-site")
+        .body(Body::empty())
+        .unwrap();
+    let response = pro_web::entry(state.clone()).oneshot(request).await.unwrap();
+    assert!(flash(response.headers()).starts_with(&format!("/dashboard/sites/{}?", tenant.id)));
+}
+
+/// An operator without the rights cannot create, hand over, reset or delete.
+#[tokio::test]
+async fn own_sites_are_for_admins_and_same_site_forms_only() {
+    let (state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Support).await;
+    let demo = seed_own(&state, "wayletter-demo", pro_core::Purpose::Demo).await;
+    for action in ["reset", "rebuild", "delete", "options", "hand-over"] {
+        let path = format!("/owner/sites/{}/{action}", demo.id);
+        send(&state, "POST", &path, Some(&cookie), Some("to=customer&name=x")).await;
+    }
+    send(&state, "POST", "/owner/mine/new", Some(&cookie), Some("title=X&slug=x&purpose=test&theme=wayletter&content=empty")).await;
+    let after = pro_db::tenants::get(&state.db, &demo.id).await.unwrap();
+    assert_eq!((after.status, after.name.as_str()), (pro_core::TenantStatus::Active, "Ada's Journal"));
+    assert_eq!(pro_db::tenants::list(&state.db, None, None, 10, 0).await.unwrap().len(), 1);
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs").fetch_one(&state.db).await.unwrap();
+    assert_eq!(jobs, 0, "nothing was queued");
+}
+
+/// A demo that becomes a customer's stops being one in every way: search
+/// engines may have it, and the theme gets its demo address back.
+#[tokio::test]
+async fn a_demo_that_is_handed_over_leaves_the_shop_window() {
+    let (state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Admin).await;
+    send(&state, "POST", "/owner/settings/demos", Some(&cookie), Some("demo.zone=demo.localhost")).await;
+    assert_eq!(state.live().demo_zone().as_deref(), Some("demo.localhost"));
+    let demo = seed_own(&state, "bellhop-demo", pro_core::Purpose::Demo).await;
+    let shown = pro_db::domains::primary_for_tenant(&state.db, &demo.id).await.unwrap().unwrap();
+    pro_db::domains::move_built_in(&state.db, &shown.id, "bellhop.demo.localhost").await.unwrap();
+    pro_db::tenants::set_options(&state.db, &demo.id, false, true, "").await.unwrap();
+    let demo = pro_db::tenants::get(&state.db, &demo.id).await.unwrap();
+    let dir = state.config.tenant_dir(&demo.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.production.json"), r#"{"url":"http://bellhop.demo.localhost","hostSettings":{"demo":{"email":"a@b.c","password":"x"}}}"#).unwrap();
+
+    pro_web::access::to_customer(&state, &demo, "kim@example.com", "Kim", "starter", "free", "").await.unwrap();
+
+    let site = pro_db::tenants::get(&state.db, &demo.id).await.unwrap();
+    assert!(!site.noindex && !site.is_demo() && !site.is_own());
+    let account = pro_db::accounts::find_by_email(&state.db, "kim@example.com").await.unwrap().unwrap();
+    let hash = pro_db::accounts::hash_password("kims-long-password").unwrap();
+    pro_db::accounts::set_password(&state.db, &account.id, &hash).await.unwrap();
+    let (_, headers, _) = send(&state, "POST", "/dashboard/signin", None, Some("email=kim@example.com&password=kims-long-password")).await;
+    let kim = session_from(&headers);
+    for path in [format!("/dashboard/sites/{}", site.id), "/dashboard/billing".into()] {
+        let (_, body) = get(&state, &path, Some(&kim)).await;
+        assert!(body.contains("Free of charge") && !body.contains("no subscription"), "{path}");
+    }
+    let host = pro_db::domains::primary_for_tenant(&state.db, &demo.id).await.unwrap().unwrap().domain;
+    assert_eq!(host, "bellhop-demo.localhost");
+    assert!(pro_db::domains::find_by_host(&state.db, "bellhop.demo.localhost").await.unwrap().is_none());
+    let config = std::fs::read_to_string(dir.join("config.production.json")).unwrap();
+    assert!(config.contains("http://bellhop-demo.localhost:8080") && !config.contains("a@b.c"), "{config}");
+    // The next demo of the theme takes the next free name.
+    assert_eq!(pro_web::own::free_slug(&state, "bellhop-demo").await.unwrap(), "bellhop-demo-2");
+}
+
+/// The names of the owner's own sites can be used again once they are gone.
+/// A customer's never are.
+#[tokio::test]
+async fn a_deleted_own_site_gives_its_names_back() {
+    let (state, _dir) = platform().await;
+    let site = seed_own(&state, "studio", pro_core::Purpose::Website).await;
+    pro_db::tenants::release_names(&state.db, &site.id).await.unwrap();
+    assert_eq!(pro_db::tenants::get(&state.db, &site.id).await.unwrap().slug, "studio", "it is still there");
+    pro_db::tenants::mark_deleted(&state.db, &site.id).await.unwrap();
+    pro_db::tenants::release_names(&state.db, &site.id).await.unwrap();
+    assert!(pro_db::tenants::find_by_slug(&state.db, "studio").await.unwrap().is_none());
+    assert!(pro_db::domains::find_by_host(&state.db, "studio.localhost").await.unwrap().is_none());
+    seed_own(&state, "studio", pro_core::Purpose::Website).await;
 }

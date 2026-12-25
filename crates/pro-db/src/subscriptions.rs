@@ -270,7 +270,8 @@ pub async fn past_due_beyond_grace(
         "SELECT {COLS} FROM subscriptions s \
          WHERE s.status = 'past_due' AND s.past_due_since IS NOT NULL \
            AND s.past_due_since <= ? AND s.tenant_id IS NOT NULL \
-           AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = s.tenant_id AND t.status = 'active') \
+           AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = s.tenant_id AND t.status = 'active' \
+             AND t.billing_mode = 'subscription') \
            AND NOT EXISTS (SELECT 1 FROM subscriptions other WHERE other.tenant_id = s.tenant_id \
              AND other.provider <> 'manual' AND other.status IN ('active', 'trialing'))"
     ))
@@ -294,6 +295,7 @@ pub async fn expired_trials(pool: &Db) -> Result<Vec<(Subscription, String)>> {
         "SELECT {COLS} FROM subscriptions s \
          WHERE s.status = 'trialing' AND s.trial_ends_at IS NOT NULL \
            AND s.trial_ends_at <= ? AND s.tenant_id IS NOT NULL AND s.provider <> 'polar' \
+           AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = s.tenant_id AND t.billing_mode = 'subscription') \
            AND NOT EXISTS (SELECT 1 FROM subscriptions other WHERE other.tenant_id = s.tenant_id \
              AND other.id <> s.id AND other.provider <> 'manual' AND other.status IN ('active', 'trialing'))"
     ))
@@ -371,6 +373,20 @@ pub async fn paying_by_plan(pool: &Db) -> Result<Vec<(String, i64)>> {
     .fetch_all(pool)
     .await
     .db_err()
+}
+
+/// Close what a site was granted by hand, when it changes hands.
+pub async fn close_manual(pool: &Db, tenant_id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE subscriptions SET status = 'canceled', past_due_since = NULL, updated_at = ? \
+         WHERE tenant_id = ? AND provider = 'manual' AND status IN ('trialing', 'active', 'past_due')",
+    )
+    .bind(now_iso())
+    .bind(tenant_id)
+    .execute(pool)
+    .await
+    .db_err()?;
+    Ok(())
 }
 
 /// End one trial, by its own id. `true` only for the call that ended it.

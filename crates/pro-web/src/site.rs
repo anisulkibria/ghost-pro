@@ -54,6 +54,32 @@ pub async fn status(state: &AppState, tenant: &Tenant) -> Result<Status> {
         .map_err(|_| ProError::Unavailable("The site sent an answer that could not be read.".into()))
 }
 
+/// A path on the site that signs somebody in, once, within a minute.
+pub async fn sign_in_path(state: &AppState, tenant: &Tenant, email: Option<&str>) -> Result<String> {
+    let ask = |body: Value| async move {
+        let response = request(state, tenant, reqwest::Method::POST, "login")?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| ProError::Unavailable("The site did not answer.".into()))?;
+        let status = response.status().as_u16();
+        let body: Value = response.json().await.unwrap_or_default();
+        match (status, body["path"].as_str()) {
+            (200, Some(path)) if path.starts_with('/') => Ok(path.to_string()),
+            (404, _) => Err(ProError::NotFound("nobody to sign in as".into())),
+            _ => Err(ProError::Unavailable("The site could not make a sign-in link.".into())),
+        }
+    };
+    if let Some(email) = email {
+        // Not on this site's staff under that address: its owner, then.
+        match ask(serde_json::json!({ "email": email })).await {
+            Err(ProError::NotFound(_)) => {}
+            answer => return answer,
+        }
+    }
+    ask(serde_json::json!({})).await
+}
+
 fn request(
     state: &AppState,
     tenant: &Tenant,
@@ -76,7 +102,7 @@ fn request(
 /// Measure a site's storage, and tell its owner when it is filling up.
 pub async fn measure(state: &AppState, tenant: &Tenant) -> Result<i64> {
     let used = pro_provision::measure_tenant(&state.db, &state.config, &tenant.id).await? as i64;
-    let limit = state.live().plan(&tenant.plan_slug).and_then(|p| p.max_storage_bytes).filter(|m| *m > 0);
+    let limit = state.live().plan_for(tenant).and_then(|p| p.max_storage_bytes).filter(|m| *m > 0);
     let level = match limit.map(|max| used.saturating_mul(100) / max) {
         Some(percent) if percent >= 100 => 100,
         Some(percent) if percent >= 80 => 80,

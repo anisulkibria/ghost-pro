@@ -327,6 +327,20 @@ pub async fn set_primary(pool: &Db, tenant_id: &str, domain_id: &str) -> Result<
     Ok(())
 }
 
+/// Move a site's built-in address to another name in the platform's own zone.
+pub async fn move_built_in(pool: &Db, id: &str, host: &str) -> Result<()> {
+    if find_by_host(pool, host).await?.is_some_and(|d| d.id != id) {
+        return Err(ProError::Conflict(format!("{host} is taken.")));
+    }
+    sqlx::query("UPDATE domains SET domain = ? WHERE id = ? AND kind = 'subdomain'")
+        .bind(host)
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
 /// Detach a domain.
 ///
 /// The platform subdomain cannot be removed: it is the address of last resort,

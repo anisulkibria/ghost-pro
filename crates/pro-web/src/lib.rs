@@ -24,16 +24,20 @@ use axum::routing::{get, post};
 use axum::Router;
 use pro_core::{ProError, Result};
 
+pub mod access;
 pub mod auth;
 pub mod certificates;
 pub mod client_ip;
 pub mod console;
 pub mod updates;
 pub mod dashboard;
+pub mod demos;
 pub mod dashboard_billing;
 pub mod dns_providers;
 pub mod domains;
 pub mod offsite;
+pub mod own;
+pub mod owner_site;
 pub mod public;
 pub mod reply;
 pub mod site;
@@ -92,6 +96,11 @@ fn platform_routes() -> Router<AppState> {
         .route("/dashboard/resend-verification", post(public::resend_verification))
         .route("/dashboard/new", get(dashboard::new_site_form).post(dashboard::create_site))
         .route("/dashboard/sites/{id}", get(dashboard::site))
+        .route("/dashboard/sites/{id}/domains", get(dashboard::site_domains).post(dashboard::add_domain))
+        .route("/dashboard/sites/{id}/backups", get(dashboard::site_backups))
+        .route("/dashboard/sites/{id}/settings", get(dashboard::site_settings))
+        .route("/dashboard/sites/{id}/open", get(access::customer_open))
+        .route("/dashboard/sites/{id}/support", post(access::customer_support))
         .route("/dashboard/sites/{id}/restart", post(dashboard::restart_site))
         .route("/dashboard/sites/{id}/click", post(dashboard::click_action))
         // Starting (or restarting) the payment a closed site is waiting for.
@@ -105,7 +114,6 @@ fn platform_routes() -> Router<AppState> {
         )
         .route("/dashboard/sites/{id}/delete", post(dashboard::delete_site))
         .route("/dashboard/sites/{id}/restore", post(dashboard::restore_site))
-        .route("/dashboard/sites/{id}/domains", post(dashboard::add_domain))
         .route(
             "/dashboard/sites/{id}/domains/{domain_id}/check",
             post(dashboard::check_domain),
@@ -162,7 +170,28 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/signin", get(console::signin_form).post(console::signin))
         .route("/owner/signout", get(console::signout).post(console::signout))
         .route("/owner/sites", get(console::sites))
-        .route("/owner/sites/{id}", get(console::site))
+        .route("/owner/mine", get(own::list))
+        .route("/owner/mine/new", get(own::new_form).post(own::create))
+        .route("/owner/bulk", post(own::bulk))
+        .route("/owner/themes", get(demos::library))
+        .route("/owner/themes/demos", post(demos::create_missing))
+        .route("/owner/themes/refresh", post(demos::refresh))
+        .route("/owner/themes/{slug}/shot", get(demos::shot))
+        .route("/owner/themes/{slug}/demo", post(demos::create_one))
+        .route("/owner/sites/{id}", get(owner_site::overview))
+        .route("/owner/sites/{id}/domains", get(owner_site::domains).post(domains::console_add))
+        .route("/owner/sites/{id}/backups", get(owner_site::backups))
+        .route("/owner/sites/{id}/email", get(owner_site::email))
+        .route("/owner/sites/{id}/settings", get(owner_site::settings))
+        .route("/owner/sites/{id}/activity", get(owner_site::activity))
+        .route("/owner/sites/{id}/open", get(access::owner_open))
+        .route("/owner/sites/{id}/hand-over", post(access::hand_over))
+        .route("/owner/sites/{id}/build", post(own::rebuild_failed))
+        .route("/owner/sites/{id}/reset", post(own::reset))
+        .route("/owner/sites/{id}/rebuild", post(own::rebuild))
+        .route("/owner/sites/{id}/options", post(own::options))
+        .route("/owner/sites/{id}/delete", post(own::delete))
+        .route("/owner/sites/{id}/keep", post(own::keep))
         .route("/owner/sites/{id}/plan", post(console::set_plan))
         .route("/owner/sites/{id}/email-policy", post(console::save_email_policy))
         .route("/owner/sites/{id}/email-usage", post(console::refresh_email_usage))
@@ -436,10 +465,19 @@ async fn serve_tenant(
         behind_proxy,
     );
 
-    state
+    let hidden = target.tenant.noindex;
+    let mut response = state
         .forwarder
         .send(request, target.tenant.port, client_ip, host, scheme)
-        .await
+        .await?;
+    if hidden {
+        // Every kind of answer, images included: a page can keep itself out
+        // of a search engine with a tag, a picture cannot.
+        response
+            .headers_mut()
+            .insert("x-robots-tag", axum::http::HeaderValue::from_static("noindex, nofollow"));
+    }
+    Ok(response)
 }
 
 /// The page shown for a hostname this platform does not serve.

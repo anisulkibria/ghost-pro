@@ -91,7 +91,7 @@ async fn build_and_start(
 ) -> Result<()> {
     let dir = config.tenant_dir(&tenant.id);
     create_tree(&dir).await?;
-    install_themes(config, &dir).await?;
+    install_themes(config, supervisor, &dir).await?;
 
     // The platform subdomain, which is live immediately and is this tenant's
     // canonical address until the customer attaches their own domain.
@@ -133,7 +133,7 @@ async fn build_and_start(
 }
 
 /// The directory layout a Vuuut expects, relative to its working directory.
-async fn create_tree(dir: &Path) -> Result<()> {
+pub(crate) async fn create_tree(dir: &Path) -> Result<()> {
     for sub in [
         "content/themes",
         "content/images",
@@ -148,51 +148,22 @@ async fn create_tree(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copy the starting themes in.
+/// Copy the free themes in.
 ///
-/// Every tenant gets its own copy rather than a shared directory, because
-/// Vuuut writes into a theme's directory — activation state, and the
-/// `custom_theme_settings` a theme declares. A shared tree would let one
-/// tenant's theme change show up on another's site.
-async fn install_themes(config: &Arc<Config>, dir: &Path) -> Result<()> {
-    // Relative paths are taken from the deployment directory, so a config can
-    // point at the Vuuut checkout beside it without naming this machine.
-    let Some(source) = config.theme_source_path() else {
-        // Not fatal. Vuuut falls back to its built-in rendering, and a
-        // platform may deliberately ship no themes and let customers upload.
-        tracing::warn!(
-            "paths.themeSource is unset, so new sites start with no theme installed"
-        );
-        return Ok(());
-    };
-    if !source.exists() {
-        tracing::warn!("paths.themeSource {} does not exist; skipping", source.display());
-        return Ok(());
-    }
-    let dest = dir.join("content/themes");
-    // A recursive copy is blocking work.
-    tokio::task::spawn_blocking(move || copy_dir(&source, &dest))
+/// Only those the catalogue says are free. The library also holds the ones
+/// that are for sale, and a site is not a way round paying for them. With no
+/// free theme in the library, the CMS puts its built-in one in place itself.
+async fn install_themes(config: &Arc<Config>, supervisor: &Supervisor, dir: &Path) -> Result<()> {
+    let free: Vec<_> = crate::library::themes(config, supervisor.binary())
         .await
-        .map_err(|e| ProError::internal(format!("theme copy failed: {e}")))?
-}
-
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    for entry in walkdir::WalkDir::new(from).follow_links(false).into_iter().filter_map(|e| e.ok()) {
-        let rel = match entry.path().strip_prefix(from) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let target = to.join(rel);
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
-        } else if entry.file_type().is_file() {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(entry.path(), &target)?;
-        }
-        // Symlinks are skipped: a theme source containing one would otherwise
-        // be copied as a link pointing outside the tenant's tree.
+        .into_iter()
+        .filter(|t| t.is_free())
+        .collect();
+    if free.is_empty() {
+        tracing::warn!("the theme library has no free theme, so new sites start with the built-in one");
+    }
+    for theme in &free {
+        crate::library::install(theme, dir).await?;
     }
     Ok(())
 }
@@ -203,6 +174,10 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 /// would reach in a browser, it refuses once setup is complete, and it means
 /// the platform holds no knowledge of how the CMS stores users.
 async fn complete_vuuut_setup(port: u16, new: &NewSite<'_>) -> Result<()> {
+    complete_setup(port, new.owner_name, new.owner_email, new.owner_password, new.title).await
+}
+
+pub(crate) async fn complete_setup(port: u16, name: &str, email: &str, password: &str, title: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -212,10 +187,10 @@ async fn complete_vuuut_setup(port: u16, new: &NewSite<'_>) -> Result<()> {
         .post(format!("http://127.0.0.1:{port}/vuuut/api/admin/authentication/setup"))
         .json(&serde_json::json!({
             "setup": [{
-                "name": new.owner_name,
-                "email": new.owner_email,
-                "password": new.owner_password,
-                "blogTitle": new.title,
+                "name": name,
+                "email": email,
+                "password": password,
+                "blogTitle": title,
             }]
         }))
         .send()
@@ -595,40 +570,53 @@ mod tests {
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 
-    /// Each tenant gets its own copy of the themes, because Vuuut writes into
-    /// a theme's directory.
+    /// A customer's site starts with the free themes and with none of those
+    /// that are for sale, though the library holds both.
     #[tokio::test]
-    async fn copies_themes_per_tenant() {
+    async fn a_new_site_gets_the_free_themes_only() {
+        use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!("pro-themes-{}", pro_core::ids::object_id()));
         let source = base.join("source");
-        tokio::fs::create_dir_all(source.join("casper/partials")).await.unwrap();
-        tokio::fs::write(source.join("casper/index.hbs"), "{{title}}").await.unwrap();
-        tokio::fs::write(source.join("casper/partials/x.hbs"), "x").await.unwrap();
+        for slug in ["wayletter", "halogen", "home-made"] {
+            std::fs::create_dir_all(source.join(slug).join("partials")).unwrap();
+            std::fs::write(source.join(slug).join("package.json"), "{}").unwrap();
+            std::fs::write(source.join(slug).join("partials/x.hbs"), "x").unwrap();
+        }
+        let binary = base.join("vuuut");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho '{\"themes\":[{\"slug\":\"wayletter\",\"name\":\"Wayletter\",\"kind\":\"Newsletter\",\"price\":0},{\"slug\":\"halogen\",\"name\":\"Halogen\",\"kind\":\"Store\",\"price\":149}]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut c = (*config()).clone();
         c.paths.theme_source = Some(source.to_str().unwrap().to_string());
+        c.paths.vuuut_binary = binary.to_str().unwrap().to_string();
         let cfg = Arc::new(c);
+        let supervisor = Supervisor::new(cfg.clone()).unwrap();
 
-        let tenant_dir = base.join("tenant");
-        create_tree(&tenant_dir).await.unwrap();
-        install_themes(&cfg, &tenant_dir).await.unwrap();
-
-        assert!(tenant_dir.join("content/themes/casper/index.hbs").exists());
-        assert!(tenant_dir.join("content/themes/casper/partials/x.hbs").exists());
-
-        tokio::fs::remove_dir_all(&base).await.unwrap();
+        let dir = base.join("tenant");
+        create_tree(&dir).await.unwrap();
+        install_themes(&cfg, &supervisor, &dir).await.unwrap();
+        let themes = dir.join("content/themes");
+        assert!(themes.join("wayletter/partials/x.hbs").exists());
+        assert!(!themes.join("halogen").exists(), "a paid theme was given away");
+        assert!(!themes.join("home-made").exists(), "nor one without a price");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
-    /// A missing theme source is a warning, not a failure — a platform may
-    /// ship none and let customers upload.
+    /// A missing theme source is a warning, not a failure: the CMS has a
+    /// built-in theme, and customers can upload their own.
     #[tokio::test]
     async fn a_missing_theme_source_is_not_fatal() {
         let mut c = (*config()).clone();
         c.paths.theme_source = Some("/nonexistent/themes".into());
         let cfg = Arc::new(c);
+        let supervisor = Supervisor::new(cfg.clone()).unwrap();
         let dir = std::env::temp_dir().join(format!("pro-nothemes-{}", pro_core::ids::object_id()));
         create_tree(&dir).await.unwrap();
-        assert!(install_themes(&cfg, &dir).await.is_ok());
+        assert!(install_themes(&cfg, &supervisor, &dir).await.is_ok());
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 

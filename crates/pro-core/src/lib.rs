@@ -44,7 +44,7 @@ pub mod settings;
 pub use config::Config;
 pub use database::{Engine, Target as DbTarget, TenantStore};
 pub use error::{DbErrorExt, ProError, Result};
-pub use models::{
+pub use models::{BillingMode, Purpose,
     suspension, Account, AuditEvent, Domain, DomainKind, DomainStatus, Staff, StaffRole,
     Subscription, Tenant, TenantStatus,
 };
