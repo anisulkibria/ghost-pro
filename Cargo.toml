@@ -55,6 +55,10 @@ walkdir = "2"
 # Graceful shutdown of a tenant process needs SIGTERM; tokio only offers kill
 # (SIGKILL), which would skip SQLite's own clean close.
 libc = "0.2"
+# Processor and memory use, of the server and of each site. An older release on
+# purpose: the newest needs a newer compiler than a server may have.
+sysinfo = { version = "0.36", default-features = false, features = ["system", "network"] }
+http-body = "1"
 percent-encoding = "2"
 form_urlencoded = "1"
 

@@ -27,6 +27,7 @@ sqlx = { workspace = true }
 form_urlencoded = { workspace = true }
 percent-encoding = { workspace = true }
 reqwest = { workspace = true }
+http-body = { workspace = true }
 
 [dev-dependencies]
 hmac = { workspace = true }

@@ -575,6 +575,44 @@ pub static REGISTRY: &[SettingDef] = &[
         min_role: StaffRole::Admin,
         fallback: |_| Value::Bool(true),
     },
+    // ---- Alerts ----------------------------------------------------------
+    SettingDef {
+        key: "alerts.email",
+        group: "Alerts",
+        label: "Email alerts",
+        help: "One message when something new is wrong, and not again about the same thing for 12 hours. \
+               An install on your own computer never sends any.",
+        kind: Kind::Bool,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::Bool(true),
+    },
+    SettingDef {
+        key: "alerts.to",
+        group: "Alerts",
+        label: "Send them to",
+        help: "Addresses separated by commas. Empty sends them to every owner.",
+        kind: Kind::Text,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "alerts.diskPercent",
+        group: "Alerts",
+        label: "Disk is nearly full at (percent)",
+        help: "",
+        kind: Kind::Int { min: 50, max: 99 },
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::from(85),
+    },
+    SettingDef {
+        key: "alerts.memoryPercent",
+        group: "Alerts",
+        label: "Memory is nearly full at (percent)",
+        help: "On average over a quarter of an hour.",
+        kind: Kind::Int { min: 50, max: 99 },
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::from(90),
+    },
     // ---- SSL -------------------------------------------------------------
     SettingDef {
         key: "ssl.wildcardProvider",
@@ -1232,6 +1270,22 @@ impl Effective {
     /// Copies are switched on, but something they need is missing.
     pub fn offsite_is_incomplete(&self) -> bool {
         self.bool("backup.offsite") && self.offsite_as_entered().is_none()
+    }
+
+    pub fn alert_by_email(&self) -> bool {
+        self.bool("alerts.email")
+    }
+
+    pub fn alert_addresses(&self) -> Vec<String> {
+        self.string("alerts.to").split(',').map(str::trim).filter(|a| crate::looks_like_email(a)).map(str::to_string).collect()
+    }
+
+    pub fn alert_disk_percent(&self) -> i64 {
+        self.int("alerts.diskPercent")
+    }
+
+    pub fn alert_memory_percent(&self) -> i64 {
+        self.int("alerts.memoryPercent")
     }
 
     /// The DNS host for the platform's wildcard certificate, and its token.

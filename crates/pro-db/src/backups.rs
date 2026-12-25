@@ -120,6 +120,13 @@ pub async fn last_backup_at(pool: &Db, tenant_id: &str) -> Result<Option<String>
     Ok(row.map(|(at,)| at))
 }
 
+/// When each site was last backed up.
+pub async fn last_per_site(pool: &Db) -> Result<std::collections::HashMap<String, String>> {
+    let rows: Vec<(String, String)> =
+        db(sqlx::query_as("SELECT tenant_id, MAX(created_at) FROM backups GROUP BY tenant_id").fetch_all(pool).await)?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Drop the rows past `keep`, returning their `(id, path)` so the caller can
 /// remove the files. The caller deletes the file *and* the row, or neither —
 /// a row for a deleted file is a download that 404s; a file with no row is

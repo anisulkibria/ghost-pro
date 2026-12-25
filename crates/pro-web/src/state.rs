@@ -18,6 +18,8 @@ pub struct AppState {
     pub certs: Arc<pro_certs::CertStore>,
     /// Counts attempts on the forms anybody can reach.
     pub throttle: Arc<crate::throttle::Throttle>,
+    /// What every site uses, counted since it was last written down.
+    pub metering: Arc<crate::metering::Metering>,
 }
 
 impl AppState {
@@ -38,6 +40,23 @@ impl AppState {
     pub fn mailer(&self) -> Mailer {
         let live = self.live();
         Mailer::new(live.mail(), live.platform_name())
+    }
+
+    /// Email somebody, and note on their account that it was sent.
+    ///
+    /// Every message to a customer goes through here, so that staff can answer
+    /// “did you send me that?”.
+    pub async fn send(&self, message: pro_mail::Message) -> pro_core::Result<()> {
+        let mailer = self.mailer();
+        let (to, subject) = (message.to.clone(), message.subject.clone());
+        let sent = mailer.send(message).await;
+        let problem = match (&sent, mailer.not_live_reason()) {
+            (Err(e), _) => e.to_string(),
+            (_, Some(reason)) => format!("Not sent: {reason}"),
+            _ => String::new(),
+        };
+        pro_db::subscribers::sent(&self.db, &to, &subject, &problem).await;
+        sent
     }
 
     /// Where this visitor is, for counting attempts.
@@ -63,7 +82,7 @@ impl AppState {
             tracing::info!("local install: not emailing a customer “{}”", message.subject);
             return;
         }
-        if let Err(e) = self.mailer().send(message).await {
+        if let Err(e) = self.send(message).await {
             tracing::warn!("could not email a customer: {e}");
         }
     }

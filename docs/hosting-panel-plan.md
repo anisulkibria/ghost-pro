@@ -360,15 +360,15 @@ The edge counts in memory and writes once a minute, so a visit never waits
 for a database write. Readings are kept per minute for 48 hours, per hour for
 90 days and per day for 2 years.
 
-- [ ] 2.1 Collection, the `site_metrics`, `server_metrics` and `site_storage`
+- [x] 2.1 Collection, the `site_metrics`, `server_metrics` and `site_storage`
   tables, and the clean-up of old readings.
-- [ ] 2.2 **Resources screen:** CPU, memory, disk and network over time;
+- [x] 2.2 **Resources screen:** CPU, memory, disk and network over time;
   running and sleeping sites; the busiest sites by each measure; disk split
   into sites, backups, logs, builds and free; days until the disk is full at
   the current rate; room for how many more sites.
-- [ ] 2.3 **Resources tab per site,** with storage split into images, media,
+- [x] 2.3 **Resources tab per site,** with storage split into images, media,
   files, themes, database and backups, and the largest files.
-- [ ] 2.4 **Subscriber screen:**
+- [x] 2.4 **Subscriber screen:**
   - *Profile:* contact details, verified email, sign-ins, devices, team
   - *Money:* plan, price paid, next renewal, trial end, total paid, every
     invoice and refund, failed payments, discount
@@ -380,13 +380,34 @@ for a database write. Readings are kept per minute for 48 hours, per hour for
   - *Notes and labels* for staff
   - *Actions:* change plan, extend trial, give a free period, credit, refund,
     suspend, export their data, delete the account
-- [ ] 2.5 Subscriber list with filters that answer real questions: trials
+- [x] 2.5 Subscriber list with filters that answer real questions: trials
   ending this week, late payments, over 80% of a limit, no visit in 30 days,
   highest usage, never finished setting up. Saved filters and CSV export.
-- [ ] 2.6 **Usage for the customer too:** the same charts for their own sites.
-- [ ] 2.7 Alerts by email and in the panel: disk nearly full, memory nearly
+- [x] 2.6 **Usage for the customer too:** the same charts for their own sites.
+- [x] 2.7 Alerts by email and in the panel: disk nearly full, memory nearly
   full, a site that keeps crashing, a failed backup, a certificate near its
   end, errors above normal, a site using far more than its plan expects.
+
+**What changed while building it:**
+
+- There is no job that turns minutes into hours: each minute is added to its
+  minute, hour and day at once (`pro_db::metrics`).
+- Payments and refunds (part of 5.3) are recorded here already, because a
+  subscriber's page needs them. PDFs and tax details stay in 5.3.
+- Refunds and credits for somebody who pays through a provider are made at the
+  provider, with a link from each payment. Buttons for them here belong with
+  5.8, where every provider is tried in its test mode.
+- Extending a trial or giving free time works for sites that no provider
+  charges for.
+- "Using far more than its plan expects" (2.7) means half of the server's
+  processor over an hour, until plans have limits for it (4.3, 5.2).
+- "Apps in use" comes from the CMS, so sites report it once they run the CMS
+  of the same day.
+- The panels run no script, so what a chart shows on hover is in the page
+  already and the stylesheet reveals it (`pro_web::charts`).
+- Found on the way: a refund from Gumroad was taken for the sale arriving
+  twice and dropped; Stripe moved the subscription's place on an invoice in
+  2025, and both places are read now.
 
 **Done when:** you can say, from the panel alone, which site used the most of
 the server yesterday, what a given subscriber has paid, and when the disk will
@@ -551,3 +572,8 @@ followed unless the user says otherwise.
 - 2026-12-25: phase 1 built and tested, on SQLite and MySQL, and gone through
   in a browser: a website, a theme demo, a copy, handing over, support sign-in,
   bulk actions. It needs the CMS of the same day. Not live. Next: phase 2.
+- 2026-12-26: phase 2 built and tested, on SQLite and MySQL, and tried in a
+  browser with real traffic and with a month of made-up history. Payments were
+  tested with the providers' message formats, not with a real provider. Reading
+  processor and memory was tried on a Mac only; Linux is next at the live
+  update. Not live. Next: phase 3.

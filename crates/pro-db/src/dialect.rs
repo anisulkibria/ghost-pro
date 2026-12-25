@@ -80,6 +80,32 @@ fn upsert_for(engine: Engine, conflict: &[&str], set: &[&str]) -> String {
     }
 }
 
+/// The tail of an insert that adds to a row already there: `add` columns grow
+/// by the new value, `most` keep the larger of the two, `set` take the new one.
+///
+/// As with [`upsert`], only for a table with a single unique key.
+pub fn add_up(conflict: &[&str], add: &[&str], most: &[&str], set: &[&str]) -> String {
+    add_up_for(engine(), conflict, add, most, set)
+}
+
+fn add_up_for(engine: Engine, conflict: &[&str], add: &[&str], most: &[&str], set: &[&str]) -> String {
+    let (new, largest): (fn(&str) -> String, &str) = match engine {
+        Engine::Sqlite => (|c| format!("excluded.{c}"), "MAX"),
+        Engine::MySql => (|c| format!("VALUES({c})"), "GREATEST"),
+    };
+    let mut parts: Vec<String> = add.iter().map(|c| quote(c)).map(|c| format!("{c} = {c} + {}", new(&c))).collect();
+    parts.extend(most.iter().map(|c| quote(c)).map(|c| format!("{c} = {largest}({c}, {})", new(&c))));
+    parts.extend(set.iter().map(|c| quote(c)).map(|c| format!("{c} = {}", new(&c))));
+    let parts = parts.join(", ");
+    match engine {
+        Engine::Sqlite => {
+            let keys = conflict.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+            format!("ON CONFLICT({keys}) DO UPDATE SET {parts}")
+        }
+        Engine::MySql => format!("ON DUPLICATE KEY UPDATE {parts}"),
+    }
+}
+
 /// `LIMIT`/`OFFSET` for "every row after the first `n`".
 ///
 /// SQLite accepts a negative limit to mean "no limit", which MySQL rejects.

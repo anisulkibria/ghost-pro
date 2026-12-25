@@ -43,8 +43,14 @@
 //! | [`jobs`] | durable background work |
 //! | [`audit`] | the audit trail and webhook idempotency |
 //! | [`usage`] | sampled per-tenant usage, for quotas and charts |
+//! | [`metrics`] | what sites and the server used, per minute, hour and day |
+//! | [`storage`] | what each site's storage is made of, and what it said about itself |
+//! | [`payments`] | money received and given back |
+//! | [`subscribers`] | staff notes, sent emails and saved lists |
+//! | [`alerts`] | things the owner should know about |
 //! | [`backups`] | snapshot archives, kept a few per tenant |
 pub mod accounts;
+pub mod alerts;
 mod click;
 pub mod audit;
 pub mod backups;
@@ -53,10 +59,14 @@ pub mod dialect;
 pub mod dns_providers;
 pub mod domains;
 pub mod jobs;
+pub mod metrics;
+pub mod payments;
 pub mod pool;
 pub mod sessions;
 pub mod settings;
 pub mod staff;
+pub mod storage;
+pub mod subscribers;
 pub mod subscriptions;
 pub mod tenants;
 pub mod tokens;

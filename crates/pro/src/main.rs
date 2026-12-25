@@ -162,12 +162,14 @@ async fn serve_platform() -> Result<()> {
         forwarder: pro_proxy::Forwarder::new(),
         throttle: Arc::new(pro_web::throttle::Throttle::default()),
         certs: certs.clone(),
+        metering: Default::default(),
     };
 
     // ---- background loops ------------------------------------------------
     tokio::spawn(pro_web::worker::run_jobs(state.clone()));
     tokio::spawn(pro_web::worker::run_click(state.clone()));
     tokio::spawn(pro_web::worker::run_hibernation(state.clone()));
+    tokio::spawn(pro_web::metering::run(state.clone()));
     tokio::spawn(pro_web::worker::run_housekeeping(state.clone()));
     tokio::spawn(pro_web::updates::run_updates(state.clone()));
 
@@ -178,6 +180,7 @@ async fn serve_platform() -> Result<()> {
     // does not begin with journal recovery.
     {
         let supervisor = supervisor.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             let mut term = match tokio::signal::unix::signal(
                 tokio::signal::unix::SignalKind::terminate(),
@@ -193,6 +196,7 @@ async fn serve_platform() -> Result<()> {
                 _ = term.recv() => {}
             }
             tracing::info!("shutting down; stopping tenant sites");
+            state.metering.flush(&state, None).await;
             supervisor.stop_all().await;
             std::process::exit(0);
         });

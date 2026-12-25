@@ -277,6 +277,8 @@ production deployment.
    credentials**. Enter the token, set the environment, and enter the signing
    secret for `POST /webhooks/polar`. Subscribe the
    endpoint to `subscription.created` and `subscription.updated`.
+   Add `order.paid` and `order.refunded` as well: they are what the payments
+   and refunds on a subscriber's page come from.
 3. In **Owner → Settings → Billing**, select **Polar** as the active provider.
    For file or environment configuration use `billing.provider` and
    `billing.polar.{accessToken,webhookSecret,sandbox}`, or
@@ -499,6 +501,39 @@ one, or once for all of them if a DNS provider is connected.
 
 A site can be handed to a customer from its **Settings** tab, for payment or
 free of charge, and taken back.
+
+## What the server and the sites use
+
+**Resources** in the owner's dashboard shows processor, memory, network and
+disk over time, the busiest sites, what is on the disk, when it will be full
+and how many more sites fit. Every site has the same under its **Resources**
+tab, in both dashboards, and subscribers see all their sites under **Usage**.
+
+Figures are kept per minute for two days, per hour for 90 days and per day for
+two years, in the platform's own database. Counting never holds up a visitor:
+it happens in memory and is written once a minute. Page views leave out the
+admin and robots that say who they are.
+
+**Alerts** are checked every five minutes: disk or memory nearly full, a site
+that keeps stopping, unusual errors, a site using half the processor, two days
+without a backup, HTTPS about to end. They are on the overview, and new ones
+are emailed to the owners. The limits and addresses are under **Settings →
+Alerts**. An install on `localhost` never sends any.
+
+## Subscribers
+
+**Subscribers** lists who pays, whose trial ends this week, who is late, who is
+near a limit and who never finished. Any search can be saved for all staff or
+downloaded for a spreadsheet. A subscriber's page has their sites, usage,
+payments, every email they were sent, a history, and notes only staff see.
+
+Payments and refunds are written down as the payment provider reports them,
+so its webhook must be subscribed to the events listed under **Plans**. Refunds
+are made at the provider. A trial can be lengthened and a site made free of
+charge under **Manage**, for a site nobody pays for through a provider.
+
+Deleting an account closes its sites, deletes them after 30 days, and then
+removes the person's name, address and notes. Payments stay, without a name.
 
 ## Sleeping sites
 

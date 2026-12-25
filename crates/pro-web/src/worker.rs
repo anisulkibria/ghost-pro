@@ -636,6 +636,11 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
         tracing::error!("could not look after the copies of the backups: {e}");
     }
 
+    // ---- accounts whose last site has gone -------------------------------
+    if let Err(e) = crate::subscribers::forget_closed(state).await {
+        tracing::error!("could not remove closed accounts: {e}");
+    }
+
     // ---- sites whose deletion window has closed --------------------------
     for tenant in pro_db::tenants::due_for_deletion(&state.db).await? {
         pro_db::jobs::enqueue_unique(
@@ -716,7 +721,10 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
     let _ = pro_db::tokens::purge(&state.db).await;
     let _ = pro_db::jobs::purge_done(&state.db, 14).await;
     let _ = pro_db::audit::purge_webhooks(&state.db, 60).await;
-    let _ = pro_db::usage::purge(&state.db, 120).await;
+    let _ = pro_db::usage::purge(&state.db, 400).await;
+    let _ = pro_db::metrics::purge(&state.db).await;
+    let _ = pro_db::subscribers::purge_emails(&state.db, 400).await;
+    let _ = pro_db::alerts::purge(&state.db, 90).await;
     let _ = pro_db::audit::purge(&state.db, 400).await;
 
     Ok(())

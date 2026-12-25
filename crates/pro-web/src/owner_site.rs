@@ -20,6 +20,7 @@ use crate::view::{self, attr, esc, BannerKind, Flash};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Part {
     Overview,
+    Resources,
     Domains,
     Backups,
     Email,
@@ -28,10 +29,11 @@ pub enum Part {
 }
 
 impl Part {
-    pub const ALL: [Part; 6] = [Part::Overview, Part::Domains, Part::Backups, Part::Email, Part::Settings, Part::Activity];
+    pub const ALL: [Part; 7] = [Part::Overview, Part::Resources, Part::Domains, Part::Backups, Part::Email, Part::Settings, Part::Activity];
     pub fn key(self) -> &'static str {
         match self {
             Part::Overview => "",
+            Part::Resources => "resources",
             Part::Domains => "domains",
             Part::Backups => "backups",
             Part::Email => "email",
@@ -42,6 +44,7 @@ impl Part {
     pub fn label(self) -> &'static str {
         match self {
             Part::Overview => "Overview",
+            Part::Resources => "Resources",
             Part::Domains => "Domains",
             Part::Backups => "Backups",
             Part::Email => "Email",
@@ -72,6 +75,7 @@ macro_rules! part {
     };
 }
 part!(overview, Part::Overview);
+part!(resources, Part::Resources);
 part!(domains, Part::Domains);
 part!(backups, Part::Backups);
 part!(email, Part::Email);
@@ -94,6 +98,7 @@ async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<St
             body.push_str(&tabs(&format!("/owner/sites/{}", tenant.id), &Part::ALL, part));
             body.push_str(&match part {
                 Part::Overview => overview_part(&state, &member, &tenant).await?,
+                Part::Resources => crate::resources::site_part(&state, &tenant, &query, &format!("/owner/sites/{}", tenant.id), member.can(StaffRole::Support)).await?,
                 Part::Domains => domains_part(&state, &tenant).await?,
                 Part::Backups => backups_part(&state, &member, &tenant).await?,
                 Part::Email => crate::email_usage::card(&state, &tenant, member.can(StaffRole::Admin)).await?,
@@ -213,7 +218,31 @@ async fn overview_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<S
     Ok(out)
 }
 
-fn capital(s: &str) -> String {
+/// An entry of the audit trail in words: `tenant.plan_changed` is
+/// “Plan changed”.
+pub fn deed(action: &str) -> String {
+    match action {
+        "account.created" => "Signed up".into(),
+        "account.toggled" => "Blocked or unblocked".into(),
+        "checkout.started" => "Went to pay".into(),
+        "subscription.updated" => "Subscription changed".into(),
+        "subscription.attached" => "Subscription attached to a site".into(),
+        "subscription.cancelled" => "Subscription cancelled".into(),
+        "tenant.created" => "Site created".into(),
+        "tenant.deleted" => "Site deleted".into(),
+        "tenant.suspended" => "Site suspended".into(),
+        "tenant.unsuspended" => "Site opened again".into(),
+        "tenant.deletion_scheduled" => "Site set to be deleted".into(),
+        "tenant.deletion_cancelled" => "Deletion called off".into(),
+        "tenant.admin_opened" => "Staff opened the site’s admin".into(),
+        a => {
+            let rest = ["tenant.", "account.", "subscription."].iter().find_map(|p| a.strip_prefix(p)).unwrap_or(a);
+            capital(&rest.replace(['.', '_'], " "))
+        }
+    }
+}
+
+pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
@@ -274,7 +303,7 @@ async fn activity_part(state: &AppState, t: &Tenant) -> Result<String> {
             _ => "Automatic".into(),
         };
         rows.push_str(&format!(r#"<tr><td class="muted">{}</td><td>{}</td><td class="muted">{}</td></tr>"#,
-            esc(&view::when(Some(&e.created_at))), esc(&capital(&e.action.trim_start_matches("tenant.").replace(['.', '_'], " "))), esc(&who)));
+            esc(&view::when(Some(&e.created_at))), esc(&deed(&e.action)), esc(&who)));
     }
     Ok(view::table(&["When", "What", "Who"], &if rows.is_empty() { view::empty_row(3, "Nothing yet.") } else { rows }))
 }

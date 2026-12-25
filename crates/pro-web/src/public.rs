@@ -464,8 +464,7 @@ async fn signup_inner(
                 account.email
             );
         }
-        if let Err(e) = mailer
-            .send(pro_mail::templates::verify_email(
+        if let Err(e) = state.send(pro_mail::templates::verify_email(
                 &live.platform_name(),
                 &account.email,
                 &account.name,
@@ -574,6 +573,7 @@ pub async fn signin(
             user_agent,
         )
         .await?;
+        pro_db::audit::record(&state.db, &format!("account:{}", account.id), "account.signed_in", None, Some(&account.id), serde_json::json!({})).await;
         let cookie = auth::set_cookie(
             sessions::account_cookie_name(state.secure_cookies()),
             &token,
@@ -660,8 +660,7 @@ pub async fn resend_verification(State(state): State<AppState>, headers: HeaderM
         if let Some(reason) = mailer.not_live_reason() {
             tracing::warn!("confirmation link for {}: {link} ({reason})", account.email);
         }
-        let outcome = mailer
-            .send(pro_mail::templates::verify_email(
+        let outcome = state.send(pro_mail::templates::verify_email(
                 &live.platform_name(),
                 &account.email,
                 &account.name,
@@ -766,8 +765,7 @@ pub async fn forgot(
             if let Some(reason) = mailer.not_live_reason() {
                 tracing::warn!("reset link for {}: {link} ({reason})", account.email);
             }
-            if let Err(e) = mailer
-                .send(pro_mail::templates::reset_password(
+            if let Err(e) = state.send(pro_mail::templates::reset_password(
                     &live.platform_name(),
                     &account.email,
                     &account.name,

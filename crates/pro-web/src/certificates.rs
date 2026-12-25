@@ -673,6 +673,23 @@ pub async fn owner_remove(State(state): State<AppState>, headers: HeaderMap, Pat
     }.await)
 }
 
+/// Addresses whose certificate runs out within days without a new one having
+/// come, or that should have one and were refused it.
+pub async fn in_trouble(state: &AppState) -> Result<Vec<String>> {
+    if !state.config.ssl.enabled {
+        return Ok(Vec::new());
+    }
+    let soon = Utc::now() + chrono::Duration::days(10);
+    let held = rows::all(&state.db).await?;
+    let mut names = wanted(state).await?;
+    names.retain(|host| match state.certs.serving(host) {
+        Some(info) => info.not_after < soon,
+        // A new address waits a moment for its first one; that is no trouble.
+        None => held.iter().any(|c| c.hostname == *host && c.status == "failed"),
+    });
+    Ok(names)
+}
+
 /// How many addresses have no working certificate. For the owner's overview.
 pub async fn without(state: &AppState) -> Result<Vec<String>> {
     if !state.config.ssl.enabled {

@@ -34,6 +34,7 @@ use crate::view::{self, attr, esc, BannerKind, Flash, NavItem, Page, PillKind, T
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum Tab {
     Overview,
+    Resources,
     Mine,
     Sites,
     Themes,
@@ -49,10 +50,11 @@ pub(crate) enum Tab {
 fn nav(active: Tab) -> Vec<NavItem> {
     vec![
         NavItem::new("Overview", "/owner/dashboard", "chart", "blue", active == Tab::Overview),
+        NavItem::new("Resources", "/owner/resources", "speed", "teal", active == Tab::Resources),
         NavItem::new("My sites", "/owner/mine", "rocket", "pink", active == Tab::Mine),
         NavItem::new("Customer sites", "/owner/sites", "sites", "green", active == Tab::Sites),
         NavItem::new("Subscribers", "/owner/customers", "people", "purple", active == Tab::Customers),
-        NavItem::new("Domains", "/owner/domains", "globe", "teal", active == Tab::Domains),
+        NavItem::new("Domains", "/owner/domains", "globe", "blue", active == Tab::Domains),
         NavItem::new("Themes", "/owner/themes", "palette", "amber", active == Tab::Themes),
         NavItem::new("Settings", "/owner/settings", "settings", "pink", active == Tab::Settings),
         NavItem::new("Staff", "/owner/staff", "shield", "amber", active == Tab::Staff),
@@ -338,6 +340,7 @@ notification is refused and paid sites stay closed.
             if bare.len() == 1 { " has" } else { "es have" }
         ));
     }
+    body.push_str(&crate::alerts::banners(state, member.can(StaffRole::Support)).await?);
     for warning in &warnings {
         body.push_str(&view::banner(BannerKind::Warn, warning));
     }
@@ -846,303 +849,9 @@ pub async fn attach_subscription(
         )
         .await;
         Ok(redirect_with(
-            &format!("/owner/customers/{}", subscription.account_id),
+            &format!("/owner/customers/{}/payments", subscription.account_id),
             Flash::ok("Subscription attached."),
         ))
-    }.await)
-}
-
-// ---------------------------------------------------------------------------
-// Customers
-// ---------------------------------------------------------------------------
-
-pub async fn customers(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    reply::or_page_or_signin(
-        "/owner/signin",
-        &chrome,
-        customers_inner(&state, chrome.theme, &headers, &query).await,
-    )
-}
-
-async fn customers_inner(
-    state: &AppState,
-    theme: Theme,
-    headers: &HeaderMap,
-    query: &HashMap<String, String>,
-) -> Result<Response> {
-    let member = auth::staff(state, headers).await?;
-    let search = query.get("q").map(String::as_str).filter(|s| !s.trim().is_empty());
-    let accounts = pro_db::accounts::list(&state.db, search, 200, 0).await?;
-
-    let mut rows = String::new();
-    for account in &accounts {
-        let sites = pro_db::tenants::count_for_account(&state.db, &account.id).await?;
-        rows.push_str(&format!(
-            r#"<tr><td><a class="lead" href="/owner/customers/{id}">{email}</a>
-<span class="sub">{name}</span></td>
-<td class="num">{sites}</td>
-<td>{verified}</td><td>{status}</td>
-<td class="muted">{joined}</td></tr>"#,
-            id = attr(&account.id),
-            email = esc(&account.email),
-            name = esc(&account.name),
-            sites = view::number(sites),
-            verified = if account.is_verified() {
-                view::status_pill("Verified", PillKind::Ok)
-            } else {
-                view::status_pill("Unverified", PillKind::Warn)
-            },
-            status = if account.is_active() {
-                view::status_pill("Active", PillKind::Ok)
-            } else {
-                view::status_pill("Blocked", PillKind::Bad)
-            },
-            joined = esc(&view::when(Some(&account.created_at))),
-        ));
-    }
-
-    let body = format!(
-        "{head}{search}{table}",
-        head = view::page_head(
-            "Subscribers",
-            &format!("{} shown", view::number(accounts.len() as i64)),
-            ""
-        ),
-        search = view::search_form(
-            "/owner/customers",
-            search.unwrap_or(""),
-            "Search by email or name"
-        ),
-        table = if accounts.is_empty() {
-            view::empty("No customers match", "Try a different search.", None)
-        } else {
-            view::table(
-                &["Customer", "num:Sites", "Email", "Status", "Joined"],
-                &rows,
-            )
-        },
-    );
-
-    Ok(shell(
-        state,
-        theme,
-        "Subscribers",
-        Tab::Customers,
-        &member,
-        Flash::from_query(query).as_ref(),
-        &body,
-    ))
-}
-
-pub async fn customer(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    reply::or_page_or_signin(
-        "/owner/signin",
-        &chrome,
-        customer_inner(&state, chrome.theme, &headers, &id, &query).await,
-    )
-}
-
-async fn customer_inner(
-    state: &AppState,
-    theme: Theme,
-    headers: &HeaderMap,
-    id: &str,
-    query: &HashMap<String, String>,
-) -> Result<Response> {
-    let member = auth::staff(state, headers).await?;
-    let account = pro_db::accounts::get(&state.db, id).await?;
-    let tenants = pro_db::tenants::list_for_account(&state.db, &account.id).await?;
-    let subscriptions = pro_db::subscriptions::list_for_account(&state.db, &account.id).await?;
-
-    let site_rows: String = if tenants.is_empty() {
-        view::empty_row(3, "This customer has no sites.")
-    } else {
-        tenants
-            .iter()
-            .map(|t| {
-                format!(
-                    r#"<tr><td><a class="lead" href="/owner/sites/{id}">{name}</a></td>
-<td>{status}</td><td>{plan}</td></tr>"#,
-                    id = attr(&t.id),
-                    name = esc(&t.name),
-                    status = view::tenant_pill(t.status),
-                    plan = esc(&t.plan_slug),
-                )
-            })
-            .collect()
-    };
-
-    let sub_rows: String = if subscriptions.is_empty() {
-        view::empty_row(6, "No subscriptions on this account.")
-    } else {
-        subscriptions
-            .iter()
-            .map(|s| {
-                // A subscription the webhooks could not pin to a site — arrived
-                // with no metadata, on an account with several. Only an operator
-                // can say which site it pays for; the site list is right there.
-                let attach = if s.tenant_id.is_none() && member.can(StaffRole::Admin) {
-                    let options = tenants
-                        .iter()
-                        .map(|t| {
-                            format!(
-                                r#"<option value="{id}">{name} ({plan})</option>"#,
-                                id = attr(&t.id),
-                                name = esc(&t.name),
-                                plan = esc(&t.plan_slug),
-                            )
-                        })
-                        .collect::<String>();
-                    if options.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            r#"<form method="post" action="/owner/subscriptions/{id}/attach" class="inline" style="gap:6px;align-items:center">
-{select}<button class="btn tonal small" type="submit">Attach</button></form>"#,
-                            id = attr(&s.id),
-                            select = view::selbox("tenant_id", &options, false, "Site"),
-                        )
-                    }
-                } else {
-                    String::new()
-                };
-                format!(
-                    r#"<tr><td>{plan}</td><td>{provider}</td>
-<td>{status}</td><td class="mono muted wrap">{pid}</td>
-<td class="muted">{renews}</td><td class="end">{attach}</td></tr>"#,
-                    plan = esc(&s.plan_slug),
-                    provider = esc(&s.provider),
-                    status = esc(&s.status),
-                    pid = esc(s.provider_subscription_id.as_deref().unwrap_or("—")),
-                    renews = esc(&view::when(s.current_period_end.as_deref())),
-                    attach = attach,
-                )
-            })
-            .collect()
-    };
-
-    let actions = if member.can(StaffRole::Admin) {
-        format!(
-            "{section}{rows}",
-            section = view::section("Actions"),
-            rows = view::rows(&view::row(
-                if account.is_active() { "lock" } else { "check" },
-                if account.is_active() { "red" } else { "green" },
-                if account.is_active() { "Block this customer" } else { "Unblock" },
-                if account.is_active() {
-                    "Signs them out and prevents sign-in. Their sites keep running."
-                } else {
-                    "Restores access to the dashboard."
-                },
-                &view::action_button(
-                    &format!("/owner/customers/{}/toggle", account.id),
-                    if account.is_active() { "Block" } else { "Unblock" },
-                    if account.is_active() { "danger small" } else { "small" },
-                    Some(if account.is_active() {
-                        "Block this customer?|They are signed out immediately and cannot sign \
-                         in again until unblocked."
-                    } else {
-                        "Unblock this customer?|They will be able to sign in again."
-                    }),
-                ),
-            )),
-        )
-    } else {
-        String::new()
-    };
-
-    let body = format!(
-        r#"{head}{section_sites}{sites}{section_subs}{subs}{actions}"#,
-        head = view::page_head(
-            &account.email,
-            &format!(
-                "{name} · joined {joined} · {verified} {status}",
-                name = esc(&account.name),
-                joined = esc(&view::when(Some(&account.created_at))),
-                verified = if account.is_verified() {
-                    view::status_pill("Verified", PillKind::Ok)
-                } else {
-                    view::status_pill("Unverified", PillKind::Warn)
-                },
-                status = if account.is_active() {
-                    String::new()
-                } else {
-                    view::status_pill("Blocked", PillKind::Bad)
-                },
-            ),
-            "",
-        ),
-        section_sites = view::section("Sites"),
-        sites = view::table(&["Site", "Status", "Plan"], &site_rows),
-        section_subs = view::section("Subscriptions"),
-        subs = view::table(
-            &["Plan", "Provider", "Status", "Provider ID", "Renews", "end:"],
-            &sub_rows
-        ),
-        actions = actions,
-    );
-
-    Ok(shell(
-        state,
-        theme,
-        &account.email,
-        Tab::Customers,
-        &member,
-        Flash::from_query(query).as_ref(),
-        &body,
-    ))
-}
-
-pub async fn toggle_customer(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    let back = format!("/owner/customers/{id}");
-    reply::or_redirect(&back, &chrome, async {
-        auth::require_same_origin(&headers, &state.config.host())?;
-        let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
-        let account = pro_db::accounts::get(&state.db, &id).await?;
-
-        let (new_status, message) = if account.is_active() {
-            ("blocked", "Customer blocked.")
-        } else {
-            ("active", "Customer unblocked.")
-        };
-        pro_db::accounts::set_status(&state.db, &account.id, new_status).await?;
-        if new_status == "blocked" {
-            // Blocking has to end their sessions, or they stay signed in
-            // until the cookie expires.
-            pro_db::sessions::destroy_all(
-                &state.db,
-                pro_db::sessions::Subject::Account,
-                &account.id,
-            )
-            .await?;
-        }
-
-        pro_db::audit::record(
-            &state.db,
-            &format!("staff:{}", member.id),
-            if new_status == "blocked" { "account.blocked" } else { "account.unblocked" },
-            None,
-            Some(&account.id),
-            serde_json::json!({}),
-        )
-        .await;
-        Ok(redirect_with(&back, Flash::ok(message)))
     }.await)
 }
 
@@ -1208,6 +917,7 @@ const SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection { slug: "email", title: "Email", group: "Mail", icon: "mail", tint: "blue", summary: "Transactional email · Amazon SES · Mailgun · Usage limits" },
     SettingsSection { slug: "demos", title: "Theme demos", group: "Demos", icon: "palette", tint: "amber", summary: "Address · Visitor sign-in · Strip with the price · Daily reset" },
     SettingsSection { slug: "backups", title: "Backups", group: "Backups", icon: "archive", tint: "green", summary: "Encrypted copies away from this server · Cloudflare R2 and other S3 storage" },
+    SettingsSection { slug: "alerts", title: "Alerts", group: "Alerts", icon: "warn", tint: "red", summary: "Email addresses · Limits for disk and memory" },
     SettingsSection { slug: "ssl", title: "SSL", group: "SSL", icon: "lock", tint: "teal", summary: "Wildcard certificate for site addresses" },
     SettingsSection { slug: "updates", title: "Updates", group: "Updates", icon: "rocket", tint: "blue", summary: "Vuuut repository · Branch · GitHub access token" },
 ];
@@ -1962,13 +1672,13 @@ fn webhook_events(provider: &str) -> &'static str {
     match provider {
         "stripe" => {
             "customer.subscription.created, .updated, .deleted; \
-             invoice.payment_succeeded, invoice.payment_failed"
+             invoice.payment_succeeded, invoice.payment_failed; charge.refunded"
         }
         "paddle" => {
             "subscription.created, .updated, .canceled; \
-             transaction.completed, transaction.payment_failed"
+             transaction.completed, transaction.payment_failed; adjustment.updated"
         }
-        "polar" => "subscription.created, subscription.updated",
+        "polar" => "subscription.created, subscription.updated; order.paid, order.refunded",
         "gumroad" => {
             "sale, refund, dispute, dispute_won, cancellation, subscription_updated, \
              subscription_ended, subscription_restarted"

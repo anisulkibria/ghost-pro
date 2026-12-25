@@ -25,24 +25,30 @@ use axum::Router;
 use pro_core::{ProError, Result};
 
 pub mod access;
+pub mod alerts;
 pub mod auth;
+pub mod charts;
 pub mod certificates;
 pub mod client_ip;
 pub mod console;
 pub mod updates;
+pub mod usage;
 pub mod dashboard;
 pub mod demos;
 pub mod dashboard_billing;
 pub mod dns_providers;
 pub mod domains;
 pub mod offsite;
+pub mod metering;
 pub mod own;
 pub mod owner_site;
 pub mod public;
 pub mod reply;
+pub mod resources;
 pub mod site;
 pub mod sleep;
 pub mod state;
+pub mod subscribers;
 pub mod throttle;
 pub mod view;
 pub mod webhooks;
@@ -97,6 +103,8 @@ fn platform_routes() -> Router<AppState> {
         .route("/dashboard/new", get(dashboard::new_site_form).post(dashboard::create_site))
         .route("/dashboard/sites/{id}", get(dashboard::site))
         .route("/dashboard/sites/{id}/domains", get(dashboard::site_domains).post(dashboard::add_domain))
+        .route("/dashboard/sites/{id}/resources", get(dashboard::site_resources))
+        .route("/dashboard/sites/{id}/measure", post(resources::customer_measure))
         .route("/dashboard/sites/{id}/backups", get(dashboard::site_backups))
         .route("/dashboard/sites/{id}/settings", get(dashboard::site_settings))
         .route("/dashboard/sites/{id}/open", get(access::customer_open))
@@ -145,6 +153,7 @@ fn platform_routes() -> Router<AppState> {
             get(dns_providers::page).post(dns_providers::save),
         )
         .route("/dashboard/dns-providers/{provider}/remove", post(dns_providers::remove))
+        .route("/dashboard/usage", get(usage::page))
         .route("/dashboard/billing", get(dashboard_billing::billing))
         .route("/dashboard/billing/change", post(dashboard_billing::change_plan))
         .route(
@@ -170,6 +179,10 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/signin", get(console::signin_form).post(console::signin))
         .route("/owner/signout", get(console::signout).post(console::signout))
         .route("/owner/sites", get(console::sites))
+        .route("/owner/resources", get(resources::page))
+        .route("/owner/alerts/{id}/hide", post(alerts::hide))
+        .route("/owner/sites/{id}/resources", get(owner_site::resources))
+        .route("/owner/sites/{id}/measure", post(resources::owner_measure))
         .route("/owner/mine", get(own::list))
         .route("/owner/mine/new", get(own::new_form).post(own::create))
         .route("/owner/bulk", post(own::bulk))
@@ -228,9 +241,23 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/certificates/install", post(certificates::owner_install_name))
         .route("/owner/certificates/upload", post(certificates::owner_upload_name))
         .route("/owner/certificates/remove", post(certificates::owner_remove_name))
-        .route("/owner/customers", get(console::customers))
-        .route("/owner/customers/{id}", get(console::customer))
-        .route("/owner/customers/{id}/toggle", post(console::toggle_customer))
+        .route("/owner/customers", get(subscribers::list))
+        .route("/owner/customers.csv", get(subscribers::csv))
+        .route("/owner/customers/lists", post(subscribers::save_list))
+        .route("/owner/customers/lists/{id}/remove", post(subscribers::remove_list))
+        .route("/owner/customers/{id}", get(subscribers::overview))
+        .route("/owner/customers/{id}/usage", get(subscribers::usage))
+        .route("/owner/customers/{id}/payments", get(subscribers::payments))
+        .route("/owner/customers/{id}/history", get(subscribers::history))
+        .route("/owner/customers/{id}/manage", get(subscribers::manage))
+        .route("/owner/customers/{id}/export", get(subscribers::export))
+        .route("/owner/customers/{id}/toggle", post(subscribers::toggle))
+        .route("/owner/customers/{id}/notes", post(subscribers::add_note))
+        .route("/owner/customers/{id}/notes/{note}/remove", post(subscribers::remove_note))
+        .route("/owner/customers/{id}/labels", post(subscribers::set_labels))
+        .route("/owner/customers/{id}/time", post(subscribers::give_time))
+        .route("/owner/customers/{id}/close", post(subscribers::close))
+        .route("/owner/customers/{id}/keep", post(subscribers::keep))
         .route("/owner/plans", get(console::plans_page).post(console::save_plans))
         .route("/owner/settings", get(console::settings).post(console::save_settings))
         .route("/owner/settings/backups/check", post(offsite::check))
@@ -429,10 +456,28 @@ async fn serve_tenant(
         return Ok(redirect);
     }
 
+    let answer = tenant_answer(state, target.tenant, host, client, request).await;
+    if answer.is_err() {
+        state.metering.site(&tenant_id, |s| {
+            s.requests += 1;
+            s.errors += 1;
+        });
+    }
+    answer
+}
+
+/// Hand a request to a site, waking it first, and count what it took.
+async fn tenant_answer(
+    state: &AppState,
+    tenant: pro_core::Tenant,
+    host: &str,
+    client: client_ip::ClientAddr,
+    request: Request,
+) -> Result<Response> {
     // Hibernation, made invisible: start the site and wait rather than
     // failing. The visitor sees a slow page, which is the whole bargain that
     // lets one machine hold far more sites than it can run at once.
-    if !state.supervisor.is_running(&target.tenant.id) {
+    if !state.supervisor.is_running(&tenant.id) {
         sleep::make_room(state).await?;
     }
     // Asked on every request, not only when the site is thought to be asleep:
@@ -440,22 +485,25 @@ async fn serve_tenant(
     // sweeper only looks once a minute, and until it did every visitor was
     // sent to a port nobody was listening on.
     let started = std::time::Instant::now();
-    if sleep::wake(state, &target.tenant).await? {
-        tracing::info!(
-            tenant = %target.tenant.slug,
-            "woke a sleeping site in {} ms",
-            started.elapsed().as_millis()
-        );
+    if sleep::wake(state, &tenant).await? {
+        let ms = started.elapsed().as_millis() as i64;
+        tracing::info!(tenant = %tenant.slug, "woke a sleeping site in {ms} ms");
+        state.metering.site(&tenant.id, |s| {
+            s.wakes += 1;
+            s.wake_ms += ms;
+        });
     }
 
     // Stamped for the hibernation sweeper. Deliberately not awaited on the
     // critical path — a write per request would serialise traffic on SQLite,
-    // and being a second stale costs nothing here.
-    let pool = state.db.clone();
-    let id = target.tenant.id.clone();
-    tokio::spawn(async move {
-        let _ = pro_db::tenants::touch(&pool, &id).await;
-    });
+    // and being a few seconds stale costs nothing here.
+    if state.metering.should_touch(&tenant.id) {
+        let pool = state.db.clone();
+        let id = tenant.id.clone();
+        tokio::spawn(async move {
+            let _ = pro_db::tenants::touch(&pool, &id).await;
+        });
+    }
 
     let behind_proxy = state.config.ssl.behind_proxy;
     let client_ip = pro_proxy::client_ip(request.headers(), client.0, behind_proxy);
@@ -465,12 +513,26 @@ async fn serve_tenant(
         behind_proxy,
     );
 
-    let hidden = target.tenant.noindex;
-    let mut response = state
-        .forwarder
-        .send(request, target.tenant.port, client_ip, host, scheme)
-        .await?;
-    if hidden {
+    let path = request.uri().path().to_string();
+    let asked = metering::Asked::of(request.method(), &path, request.headers());
+    let request = request.map(|body| state.metering.counted(&tenant.id, body, false));
+    let sent = std::time::Instant::now();
+    let response = state.forwarder.send(request, tenant.port, client_ip, host, scheme).await?;
+    // To the first byte. How long the rest takes says more about the
+    // visitor's connection than about the site.
+    let ms = sent.elapsed().as_millis() as i64;
+    let status = response.status();
+    let page = asked.is_page(status, response.headers());
+    state.metering.site(&tenant.id, |s| {
+        s.requests += 1;
+        s.pages += i64::from(page);
+        s.refused += i64::from(status.is_client_error());
+        s.errors += i64::from(status.is_server_error());
+        s.answer_ms += ms;
+        s.slowest_ms = s.slowest_ms.max(ms);
+    });
+    let mut response = response.map(|body| state.metering.counted(&tenant.id, body, true));
+    if tenant.noindex {
         // Every kind of answer, images included: a page can keep itself out
         // of a search engine with a tag, a picture cannot.
         response
@@ -730,9 +792,7 @@ pub async fn verify_domain_now(
         if let Ok(tenant) = pro_db::tenants::get(&state.db, &domain.tenant_id).await {
             if let Ok(account) = pro_db::accounts::get(&state.db, &tenant.account_id).await {
                 let live = state.live();
-                let _ = state
-                    .mailer()
-                    .send(pro_mail::templates::domain_live(
+                let _ = state.send(pro_mail::templates::domain_live(
                         &live.platform_name(),
                         &account.email,
                         &account.name,

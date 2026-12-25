@@ -89,6 +89,22 @@ pub async fn list(
     Ok(rows.iter().map(map).collect())
 }
 
+/// Everything that happened to an account or to a site it has now.
+pub async fn for_account(pool: &Db, account_id: &str, limit: i64) -> Result<Vec<AuditEvent>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLS} FROM audit_events WHERE account_id = ? \
+         OR tenant_id IN (SELECT id FROM tenants WHERE account_id = ?) \
+         ORDER BY created_at DESC, id DESC LIMIT ?"
+    ))
+    .bind(account_id)
+    .bind(account_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .db_err()?;
+    Ok(rows.iter().map(map).collect())
+}
+
 /// Delete entries older than `days`.
 ///
 /// Called on a long timer. The default retention is generous because this

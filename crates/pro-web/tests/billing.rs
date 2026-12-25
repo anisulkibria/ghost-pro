@@ -83,6 +83,7 @@ async fn build_platform(billing: serde_json::Value) -> Platform {
         forwarder: pro_proxy::Forwarder::new(),
         throttle: Arc::new(pro_web::throttle::Throttle::default()),
         certs: Arc::new(pro_certs::CertStore::default()),
+        metering: Default::default(),
     };
     Platform { state, dir }
 }
@@ -870,6 +871,39 @@ async fn order_events_are_acknowledged_without_acting() {
             .is_empty(),
         "an order alone entitles nothing"
     );
+}
+
+/// What was paid and given back is written down once, for our customers only.
+#[tokio::test]
+async fn payments_and_refunds_are_written_down() {
+    let p = platform().await;
+    let (account, tenant) = p.seed().await;
+    p.post(&subscription_event("subscription.created", "wh_s", "sub_pay", STARTER_PRODUCT, serde_json::json!({}),
+        serde_json::json!({ "account_id": account.id, "tenant_id": tenant.id }))).await;
+    let order = |id: &str, kind: &str, data: serde_json::Value| {
+        let mut d = serde_json::json!({ "id": "ord_9", "subscription_id": "sub_pay", "total_amount": 1080, "tax_amount": 180, "currency": "usd",
+            "created_at": "2026-12-20T09:00:00Z", "invoice_number": "V-1" });
+        d.as_object_mut().unwrap().extend(data.as_object().unwrap().clone());
+        Webhook { id: id.into(), payload: serde_json::json!({ "type": kind, "data": d }) }
+    };
+    for (id, kind, data) in [
+        ("wh_1", "order.paid", serde_json::json!({})),
+        // The same order under a new delivery, and a refund of part of it.
+        ("wh_2", "order.paid", serde_json::json!({})),
+        ("wh_3", "order.refunded", serde_json::json!({ "refunded_amount": 400, "refunded_tax_amount": 80 })),
+        // A theme sold from the same Polar account to somebody else.
+        ("wh_4", "order.paid", serde_json::json!({ "id": "ord_theme", "subscription_id": null, "customer": { "external_id": "nobody" } })),
+        // The start of a trial.
+        ("wh_5", "order.paid", serde_json::json!({ "id": "ord_0", "total_amount": 0, "tax_amount": 0 })),
+    ] {
+        assert_eq!(p.post(&order(id, kind, data)).await.0, StatusCode::OK, "{id}");
+    }
+    let kept = pro_db::payments::for_account(&p.state.db, &account.id).await.unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(pro_db::payments::net(&kept)["USD"], 600);
+    assert!(kept.iter().all(|k| k.tenant_id.as_deref() == Some(tenant.id.as_str())));
+    let all = pro_db::payments::totals(&p.state.db).await.unwrap();
+    assert_eq!(all.len(), 1, "the theme is not hosting income");
 }
 
 /// An event this platform cannot attribute is accepted and recorded, not

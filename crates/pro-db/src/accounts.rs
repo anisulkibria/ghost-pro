@@ -287,7 +287,7 @@ pub async fn list(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Account>> {
-    let mut sql = format!("SELECT {COLS} FROM accounts WHERE kind = 'customer'");
+    let mut sql = format!("SELECT {COLS} FROM accounts WHERE kind = 'customer' AND status <> 'deleted'");
     if search.is_some() {
         sql.push_str(" AND (email LIKE ? OR name LIKE ?)");
     }
@@ -302,7 +302,7 @@ pub async fn list(
 }
 
 pub async fn count(pool: &Db) -> Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM accounts WHERE kind = 'customer'").fetch_one(pool).await.db_err()
+    sqlx::query_scalar("SELECT COUNT(*) FROM accounts WHERE kind = 'customer' AND status <> 'deleted'").fetch_one(pool).await.db_err()
 }
 
 #[cfg(test)]

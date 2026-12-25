@@ -174,7 +174,7 @@ pub async fn to_customer(state: &AppState, tenant: &Tenant, email: &str, name: &
         state.url(&format!("/dashboard/sites/{}", tenant.id))
     };
     // Somebody just asked for this, so it goes out from a local install too.
-    let sent = state.mailer().send(pro_mail::templates::site_handed_over(
+    let sent = state.send(pro_mail::templates::site_handed_over(
         &live.platform_name(), &account.email, &account.name, &tenant.name, &link, new,
     )).await;
     Ok(match (sent.is_ok() && state.mailer().is_live(), new) {

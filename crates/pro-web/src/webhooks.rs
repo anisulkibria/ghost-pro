@@ -221,6 +221,42 @@ async fn apply(
     provider: &dyn Provider,
     parsed: &serde_json::Value,
 ) -> Result<String> {
+    let summary = react(state, provider, parsed).await?;
+    // Afterwards: the event may be the one that introduced the subscription.
+    let kept = keep_money(state, provider, parsed).await?;
+    Ok(if kept { format!("{summary}, payment recorded") } else { summary })
+}
+
+/// Write down a payment or a refund, when it is one of our customers'.
+async fn keep_money(state: &AppState, provider: &dyn Provider, parsed: &serde_json::Value) -> Result<bool> {
+    let Some(money) = provider.money(parsed) else { return Ok(false) };
+    if money.payment.amount == 0 {
+        // The start of a trial comes as an invoice for nothing.
+        return Ok(false);
+    }
+    let known = match &money.payment.provider_subscription_id {
+        Some(id) => pro_db::subscriptions::find_by_provider_id(&state.db, provider.name(), id).await?,
+        None => None,
+    };
+    let account = match (&known, &money.account_id, &money.provider_customer_id) {
+        (Some(s), _, _) => Some(s.account_id.clone()),
+        (None, Some(id), _) if pro_db::accounts::get(&state.db, id).await.is_ok() => Some(id.clone()),
+        (None, _, Some(customer)) => pro_db::accounts::find_by_customer(&state.db, provider.name(), customer).await?.map(|a| a.id),
+        _ => None,
+    };
+    // The same provider account can sell other things, such as themes.
+    let Some(account) = account else { return Ok(false) };
+    let tenant = known.and_then(|s| s.tenant_id).or(money.tenant_id);
+    pro_db::payments::record(&state.db, provider.name(), &account, tenant.as_deref(), &money.payment).await?;
+    Ok(true)
+}
+
+/// Do what the event asks for.
+async fn react(
+    state: &AppState,
+    provider: &dyn Provider,
+    parsed: &serde_json::Value,
+) -> Result<String> {
     let live = state.live();
     let event = provider.interpret(parsed, &live.plans())?;
 
@@ -255,9 +291,7 @@ async fn apply(
             // Told once, now, with the date their site would go offline. The
             // suspension itself happens when the grace period expires.
             if let Ok(account) = pro_db::accounts::get(&state.db, &subscription.account_id).await {
-                let _ = state
-                    .mailer()
-                    .send(pro_mail::templates::payment_failed(
+                let _ = state.send(pro_mail::templates::payment_failed(
                         &live.platform_name(),
                         &account.email,
                         &account.name,
@@ -536,9 +570,7 @@ async fn apply_subscription(
                         if let Ok(account) =
                             pro_db::accounts::get(&state.db, &account_id).await
                         {
-                            let _ = state
-                                .mailer()
-                                .send(pro_mail::templates::site_ready(
+                            let _ = state.send(pro_mail::templates::site_ready(
                                     &live.platform_name(),
                                     &account.email,
                                     &account.name,
@@ -571,9 +603,7 @@ async fn apply_subscription(
                 summary = format!("suspended {}", tenant.slug);
 
                 if let Ok(account) = pro_db::accounts::get(&state.db, &account_id).await {
-                    let _ = state
-                        .mailer()
-                        .send(pro_mail::templates::site_suspended(
+                    let _ = state.send(pro_mail::templates::site_suspended(
                             &live.platform_name(),
                             &account.email,
                             &account.name,

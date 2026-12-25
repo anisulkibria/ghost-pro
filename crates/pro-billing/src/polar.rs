@@ -6,7 +6,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
+use pro_db::payments::New;
+
 use crate::{
+    cents, moment, words, Money,
     signature, BillingEvent, Checkout, CheckoutRequest, Provider, SubscriptionState, WebhookHeaders,
 };
 
@@ -205,6 +208,42 @@ impl Provider for Polar {
                 .map(str::to_owned),
             provider_version,
         }))
+    }
+
+    fn money(&self, body: &Value) -> Option<Money> {
+        let refund = match body["type"].as_str()? {
+            "order.paid" => false,
+            "order.refunded" => true,
+            _ => return None,
+        };
+        let data = &body["data"];
+        let (amount, tax) = if refund {
+            let tax = cents(&data["refunded_tax_amount"]);
+            (cents(&data["refunded_amount"]) + tax, tax)
+        } else {
+            // `amount` is what older messages called the total before tax.
+            let tax = cents(&data["tax_amount"]);
+            let total = data.get("total_amount").map(cents).unwrap_or_else(|| cents(&data["amount"]) + tax);
+            (total, tax)
+        };
+        Some(Money {
+            payment: New {
+                provider_payment_id: words(&data["id"])?,
+                provider_subscription_id: words(&data["subscription_id"]),
+                refund,
+                paid: true,
+                amount,
+                tax,
+                discount: if refund { 0 } else { cents(&data["discount_amount"]) },
+                currency: words(&data["currency"]).unwrap_or_else(|| "usd".into()),
+                invoice_number: words(&data["invoice_number"]),
+                invoice_url: None,
+                paid_at: moment(if refund { &data["modified_at"] } else { &data["created_at"] }),
+            },
+            account_id: words(&data["customer"]["external_id"]),
+            tenant_id: words(&data["metadata"]["tenant_id"]),
+            provider_customer_id: words(&data["customer_id"]),
+        })
     }
 
     async fn management_url(&self, subscription: &Subscription) -> Result<Option<String>> {

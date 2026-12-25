@@ -240,6 +240,28 @@ pub async fn list_for_account(pool: &Db, account_id: &str) -> Result<Vec<Subscri
     Ok(rows.iter().map(map).collect())
 }
 
+/// Every subscription there is, newest first.
+pub async fn all(pool: &Db) -> Result<Vec<Subscription>> {
+    let rows = sqlx::query(&format!("SELECT {COLS} FROM subscriptions ORDER BY created_at DESC")).fetch_all(pool).await.db_err()?;
+    Ok(rows.iter().map(map).collect())
+}
+
+/// Let a trial that this platform granted run until `until`, whether or not
+/// it had ended.
+pub async fn extend_trial(pool: &Db, id: &str, until: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE subscriptions SET status = 'trialing', trial_ends_at = ?, past_due_since = NULL, updated_at = ? \
+         WHERE id = ? AND provider = 'manual'",
+    )
+    .bind(until)
+    .bind(now_iso())
+    .bind(id)
+    .execute(pool)
+    .await
+    .db_err()?;
+    Ok(())
+}
+
 /// Attach a subscription to the tenant it paid for.
 ///
 /// Checkout happens before the site exists when payment is required up front,

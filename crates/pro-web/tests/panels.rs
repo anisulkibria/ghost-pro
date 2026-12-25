@@ -80,6 +80,7 @@ async fn platform() -> (pro_web::AppState, tempdir::Dir) {
         forwarder: pro_proxy::Forwarder::new(),
         throttle: Arc::new(pro_web::throttle::Throttle::default()),
         certs: Arc::new(pro_certs::CertStore::default()),
+        metering: Default::default(),
     };
     (state, dir)
 }
@@ -2153,4 +2154,259 @@ async fn a_deleted_own_site_gives_its_names_back() {
     assert!(pro_db::tenants::find_by_slug(&state.db, "studio").await.unwrap().is_none());
     assert!(pro_db::domains::find_by_host(&state.db, "studio.localhost").await.unwrap().is_none());
     seed_own(&state, "studio", pro_core::Purpose::Website).await;
+}
+
+// ---------------------------------------------------------------------------
+// Resources, usage and the subscriber's page
+// ---------------------------------------------------------------------------
+
+/// Two days of a site at work, up to now, and of the server under it.
+async fn seed_use(state: &pro_web::AppState, tenant: &pro_core::Tenant) {
+    use pro_db::metrics::{Server, Site};
+    for hours in [47, 30, 5, 1] {
+        let at = chrono::Utc::now() - chrono::Duration::hours(hours);
+        let site = Site {
+            requests: 1200, pages: 340, bytes_out: 7 << 20, bytes_in: 1 << 20, errors: 3, refused: 9, answer_ms: 24_000, slowest_ms: 1900,
+            up_secs: 600, cpu_ms: 42_000, memory_secs: 600 * (64 << 20), memory_peak: 80 << 20, wakes: 1, wake_ms: 300, ..Default::default()
+        };
+        let server = Server {
+            readings: 4, cpu_sum: 4 * 1234, cpu_peak: 5000, memory_sum: 4 * (3 << 30), memory_peak: 3 << 30, memory_total: 8 << 30,
+            disk_used: 40 << 30, disk_total: 100 << 30, net_in: 1 << 20, net_out: 9 << 20, running_sum: 8, running_peak: 3, ..Default::default()
+        };
+        pro_db::metrics::record(&state.db, at, &[(tenant.id.clone(), site)], Some(&server)).await.unwrap();
+    }
+    pro_db::usage::record(&state.db, &tenant.id, 120, 14, 5 << 20, 4_600).await.unwrap();
+    pro_db::tenants::set_storage_bytes(&state.db, &tenant.id, 5 << 20).await.unwrap();
+    let parts = pro_db::storage::Parts {
+        images: 4 << 20,
+        database: 1 << 20,
+        largest: vec![pro_db::storage::File { path: "images/2026/<b>.jpg".into(), bytes: 3 << 20 }],
+        ..Default::default()
+    };
+    pro_db::storage::save(&state.db, &tenant.id, &parts).await.unwrap();
+}
+
+#[tokio::test]
+async fn resources_show_who_used_the_server() {
+    let (state, _dir) = platform().await;
+    let owner = as_operator(&state, StaffRole::Owner).await;
+    let (account, customer) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "ada").await;
+
+    // A server that has only just started has nothing to say, and says so.
+    let (status, body) = get(&state, "/owner/resources", Some(&owner)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Known within a minute"), "no figures yet");
+    let (_, body) = get(&state, &format!("/owner/sites/{}/resources", tenant.id), Some(&owner)).await;
+    assert!(body.contains("Nothing measured in this time") && body.contains("Not measured yet"));
+
+    seed_use(&state, &tenant).await;
+    for range in ["24h", "yesterday", "7d", "30d", "90d", "nonsense"] {
+        for by in ["cpu", "memory", "requests", "traffic", "errors", "storage"] {
+            let path = format!("/owner/resources?range={range}&by={by}");
+            let (status, body) = get(&state, &path, Some(&owner)).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_m3_shell(&body, &path);
+            assert!(!body.contains("NaN") && !body.contains("inf%"), "{path}: a figure divided by nothing");
+        }
+    }
+    let (_, body) = get(&state, "/owner/resources?range=24h", Some(&owner)).await;
+    assert!(body.contains("Ada&#39;s Journal") || body.contains("Ada's Journal"));
+    assert!(body.contains("100% of all sites") && body.contains("84 s"), "two readings of 42 s in the last day");
+    assert!(body.contains("40 GB") && body.contains("100 GB in all"));
+
+    // The same tab in both dashboards, each with its own way to measure.
+    for (base, cookie) in [("/owner/sites", &owner), ("/dashboard/sites", &customer)] {
+        let path = format!("{base}/{}/resources?range=7d", tenant.id);
+        let (status, body) = get(&state, &path, Some(cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains("4,800") && body.contains("1,360"), "{path}: requests and page views over the week");
+        assert!(body.contains("images/2026/&lt;b&gt;.jpg"), "{path}: file names are a customer's and are escaped");
+        assert!(body.contains(&format!("{base}/{}/measure", tenant.id)));
+        let (status, _, _) = send(&state, "POST", &format!("{base}/{}/measure", tenant.id), Some(cookie), Some("")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+    // Somebody else's site is not there at all.
+    let hash = pro_db::accounts::hash_password("a-long-enough-password").unwrap();
+    let other = pro_db::accounts::create(&state.db, "other@example.com", "Other", &hash).await.unwrap();
+    let theirs = seed_site(&state, &other.id, "theirs").await;
+    let (status, _) = get(&state, &format!("/dashboard/sites/{}/resources", theirs.id), Some(&customer)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = get(&state, "/dashboard/usage?range=7d", Some(&customer)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_m3_shell(&body, "/dashboard/usage");
+    assert!(body.contains("Emails this month is 92% used."), "close to a limit is said out loud");
+    assert!(!body.contains("theirs"));
+}
+
+/// Everything known about somebody is on their page, and the lists find them.
+#[tokio::test]
+async fn a_subscriber_can_be_found_and_known() {
+    let (state, _dir) = platform().await;
+    let owner = as_operator(&state, StaffRole::Owner).await;
+    let (account, _) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "ada").await;
+    seed_use(&state, &tenant).await;
+    let sub = pro_db::subscriptions::upsert(&state.db, pro_db::subscriptions::Upsert {
+        account_id: &account.id, tenant_id: Some(&tenant.id), plan_slug: Some("starter"), provider: "manual",
+        status: Some("trialing"), trial_ends_at: Some(&pro_core::days_from_now(3)), ..Default::default()
+    }).await.unwrap();
+    let pay = pro_db::payments::New {
+        provider_payment_id: "in_1".into(), paid: true, amount: 2_050, tax: 150, currency: "usd".into(), paid_at: pro_core::now_iso(),
+        invoice_url: Some("https://pay.example/i".into()), ..Default::default()
+    };
+    pro_db::payments::record(&state.db, "stripe", &account.id, Some(&tenant.id), &pay).await.unwrap();
+    let evil = pro_db::payments::New { provider_payment_id: "in_2".into(), invoice_url: Some("javascript:alert(1)".into()), ..pay.clone() };
+    pro_db::payments::record(&state.db, "stripe", &account.id, None, &evil).await.unwrap();
+
+    let base = format!("/owner/customers/{}", account.id);
+    let post = |path: String, form: String| { let (state, owner) = (state.clone(), owner.clone()); async move {
+        let (status, headers, _) = send(&state, "POST", &path, Some(&owner), Some(&form)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+        headers[header::LOCATION].to_str().unwrap().to_string()
+    }};
+    post(format!("{base}/labels"), "labels=agency,+press".into()).await;
+    post(format!("{base}/notes"), "body=Prefers+email+%3Cb%3E".into()).await;
+
+    for (tab, needles) in [
+        ("", vec!["$41", "Prefers email &lt;b&gt;", "agency, press", "92%", "trial ends"]),
+        ("/usage", vec!["Against the plan", "Emails this month is 92% used."]),
+        ("/payments", vec!["$20.50", "$1.50 tax", "https://pay.example/i", "dashboard.stripe.com/invoices/"]),
+        ("/history", vec!["Signed in", "Paid", "Note", "Grace Hopper"]),
+        ("/manage", vec!["More time", "Delete the account"]),
+    ] {
+        let (status, body) = get(&state, &format!("{base}{tab}"), Some(&owner)).await;
+        assert_eq!(status, StatusCode::OK, "{tab}");
+        assert_m3_shell(&body, tab);
+        for n in needles {
+            assert!(body.contains(n), "{base}{tab} does not show {n}");
+        }
+        assert!(!body.contains("javascript:"), "{tab}");
+    }
+
+    // The lists.
+    for (query, found) in [
+        ("", true), ("show=trial-ending", true), ("show=near-limit", true), ("show=late", false), ("show=paying", false),
+        ("show=quiet", false), ("show=unfinished", false), ("q=press", true), ("q=ada+lovelace", true), ("q=nobody", false), ("sort=paid", true),
+    ] {
+        let (status, body) = get(&state, &format!("/owner/customers?{query}"), Some(&owner)).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(body.contains(r#"class="lead" href="/owner/customers/"#), found, "{query}");
+    }
+    let to = post("/owner/customers/lists".into(), "name=Trials&query=show%3Dtrial-ending%26evil%3D1".into()).await;
+    assert!(to.starts_with("/owner/customers?show=trial-ending") && !to.contains("evil"), "{to}");
+    assert!(get(&state, "/owner/customers", Some(&owner)).await.1.contains(">Trials</a>"));
+    let (status, headers, csv) = send(&state, "GET", "/owner/customers.csv?show=trial-ending", Some(&owner), None).await;
+    assert_eq!((status, headers[header::CONTENT_DISPOSITION].to_str().unwrap()), (StatusCode::OK, r#"attachment; filename="subscribers.csv""#));
+    assert!(csv.contains("\"owner@example.com\",\"Ada Lovelace\",\"agency, press\""), "{csv}");
+
+    // More time goes on top of what is left.
+    post(format!("{base}/time"), format!("site={}&what=trial&days=10", tenant.id)).await;
+    let ends = pro_db::subscriptions::get(&state.db, &sub.id).await.unwrap().trial_ends_at.unwrap();
+    assert!(ends > pro_core::days_from_now(12) && ends <= pro_core::days_from_now(13), "{ends}");
+    post(format!("{base}/time"), format!("site={}&what=forever&days=1", tenant.id)).await;
+    let t = pro_db::tenants::get(&state.db, &tenant.id).await.unwrap();
+    assert_eq!((t.billing_mode, t.complimentary_until), (pro_core::BillingMode::Complimentary, None));
+
+    let (_, _, export) = send(&state, "GET", &format!("{base}/export"), Some(&owner), None).await;
+    let export: serde_json::Value = serde_json::from_str(&export).unwrap();
+    assert_eq!((&export["payments"][0]["currency"], &export["sites"][0]["status"]), (&"USD".into(), &"active".into()));
+    assert!(!export.to_string().contains("password"), "no hash leaves with it");
+}
+
+/// Deleting somebody takes their name out and leaves the books alone.
+#[tokio::test]
+async fn an_account_is_deleted_after_its_sites_and_can_be_kept_until_then() {
+    let (state, _dir) = platform().await;
+    let owner = as_operator(&state, StaffRole::Owner).await;
+    let (account, customer) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "ada").await;
+    let base = format!("/owner/customers/{}", account.id);
+    let go = |what: &'static str, form: &'static str| { let (state, owner, base) = (state.clone(), owner.clone(), base.clone()); async move {
+        send(&state, "POST", &format!("{base}/{what}"), Some(&owner), Some(form)).await
+    }};
+    let status = || async { pro_db::accounts::get(&state.db, &account.id).await.unwrap().status };
+
+    go("close", "email=someone@else.com").await;
+    assert_eq!(status().await, "active", "only with their own address typed");
+    let sub = pro_db::subscriptions::upsert(&state.db, pro_db::subscriptions::Upsert {
+        account_id: &account.id, tenant_id: Some(&tenant.id), plan_slug: Some("starter"), provider: "polar",
+        provider_subscription_id: Some("sub_1"), status: Some("active"), ..Default::default()
+    }).await.unwrap();
+    go("close", "email=OWNER@example.com").await;
+    assert_eq!(status().await, "active", "not while money is still taken");
+    go("time", &*Box::leak(format!("site={}&what=forever&days=1", tenant.id).into_boxed_str())).await;
+    assert_eq!(pro_db::tenants::get(&state.db, &tenant.id).await.unwrap().billing_mode, pro_core::BillingMode::Subscription, "nor is it made free");
+    pro_db::subscriptions::upsert(&state.db, pro_db::subscriptions::Upsert {
+        account_id: &account.id, provider: "polar", provider_subscription_id: sub.provider_subscription_id.as_deref(), status: Some("canceled"), ..Default::default()
+    }).await.unwrap();
+
+    go("close", "email=OWNER@example.com").await;
+    assert_eq!(status().await, "closing");
+    assert_eq!(get(&state, "/dashboard", Some(&customer)).await.0, StatusCode::SEE_OTHER, "signed out");
+    pro_web::subscribers::forget_closed(&state).await.unwrap();
+    assert_eq!(status().await, "closing", "the site is still there for 30 days");
+    go("keep", "").await;
+    assert_eq!(status().await, "active");
+    assert_eq!(pro_db::tenants::get(&state.db, &tenant.id).await.unwrap().status, pro_core::TenantStatus::Active);
+
+    go("close", "email=owner@example.com").await;
+    pro_db::tenants::mark_deleted(&state.db, &tenant.id).await.unwrap();
+    pro_web::subscribers::forget_closed(&state).await.unwrap();
+    assert_eq!(status().await, "deleted");
+    assert_eq!(get(&state, &base, Some(&owner)).await.0, StatusCode::NOT_FOUND);
+    assert!(!get(&state, "/owner/customers", Some(&owner)).await.1.contains("owner@example.com"));
+
+    // The owner's own account is not a subscriber, whatever the address says.
+    let house = pro_db::accounts::house(&state.db).await.unwrap();
+    assert_eq!(get(&state, &format!("/owner/customers/{}", house.id), Some(&owner)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn support_may_look_and_note_but_not_change_money_or_delete() {
+    let (state, _dir) = platform().await;
+    let support = as_operator(&state, StaffRole::Support).await;
+    let (account, _) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "ada").await;
+    let base = format!("/owner/customers/{}", account.id);
+    let (_, body) = get(&state, &format!("{base}/manage"), Some(&support)).await;
+    assert!(body.contains("Only administrators") && !body.contains("Delete the account"));
+    for (what, form) in [("toggle", String::new()), ("close", "email=owner@example.com".into()), ("time", format!("site={}&what=forever&days=1", tenant.id))] {
+        send(&state, "POST", &format!("{base}/{what}"), Some(&support), Some(&form)).await;
+    }
+    assert_ne!(get(&state, &format!("{base}/export"), Some(&support)).await.0, StatusCode::OK);
+    assert_eq!(pro_db::accounts::get(&state.db, &account.id).await.unwrap().status, "active");
+    assert_eq!(pro_db::tenants::get(&state.db, &tenant.id).await.unwrap().billing_mode, pro_core::BillingMode::Subscription);
+    send(&state, "POST", &format!("{base}/notes"), Some(&support), Some("body=Hello")).await;
+    assert_eq!(pro_db::subscribers::notes(&state.db, &account.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn trouble_is_noticed_shown_and_forgotten() {
+    use pro_db::metrics::{record, Server, Site};
+    let (state, _dir) = platform().await;
+    let owner = as_operator(&state, StaffRole::Owner).await;
+    let (account, _) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "ada").await;
+    pro_web::alerts::check(&state).await.unwrap();
+    assert!(pro_db::alerts::open(&state.db).await.unwrap().is_empty(), "a new platform is not in trouble");
+
+    let site = Site { requests: 200, errors: 50, crashes: 3, ..Default::default() };
+    let full = Server { readings: 4, disk_used: 90, disk_total: 100, ..Default::default() };
+    record(&state.db, chrono::Utc::now(), &[(tenant.id.clone(), site)], Some(&full)).await.unwrap();
+    pro_web::alerts::check(&state).await.unwrap();
+    let mut kinds: Vec<String> = pro_db::alerts::open(&state.db).await.unwrap().into_iter().map(|a| a.kind).collect();
+    kinds.sort();
+    // The errors are all this site has ever had, so there is no “usual” to
+    // be above; the crashes speak for themselves.
+    assert_eq!(kinds, ["crashing", "disk"]);
+    let (_, body) = get(&state, "/owner/dashboard", Some(&owner)).await;
+    assert!(body.contains("The disk is 90% full") && body.contains("stopped by itself 3 times"));
+
+    let disk = pro_db::alerts::open(&state.db).await.unwrap().into_iter().find(|a| a.kind == "disk").unwrap();
+    send(&state, "POST", &format!("/owner/alerts/{}/hide", disk.id), Some(&owner), Some("")).await;
+    let (_, body) = get(&state, "/owner/dashboard", Some(&owner)).await;
+    assert!(!body.contains("The disk is 90% full"));
+    assert!(get(&state, "/owner/resources", Some(&owner)).await.1.contains("The disk is 90% full"), "still in the list");
 }

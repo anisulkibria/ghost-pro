@@ -296,6 +296,18 @@ pub async fn set_billing_mode(pool: &Db, id: &str, mode: BillingMode) -> Result<
     Ok(())
 }
 
+/// Nobody pays for it, until a date or for good.
+pub async fn set_complimentary(pool: &Db, id: &str, until: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE tenants SET billing_mode = 'complimentary', complimentary_until = ?, updated_at = ? WHERE id = ?")
+        .bind(until)
+        .bind(now_iso())
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
 /// Sites whose free time has run out.
 pub async fn complimentary_ended(pool: &Db) -> Result<Vec<Tenant>> {
     let rows = sqlx::query(&format!(

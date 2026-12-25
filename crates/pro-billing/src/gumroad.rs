@@ -36,7 +36,10 @@
 use pro_core::{ids, Plan, ProError, Result, Subscription};
 use serde_json::{Map, Value};
 
+use pro_db::payments::New;
+
 use crate::{
+    cents, moment, Money,
     BillingEvent, Checkout, CheckoutRequest, Provider, SubscriptionState, WebhookHeaders,
 };
 
@@ -299,7 +302,12 @@ impl Provider for Gumroad {
     /// they happened.
     fn event_id(&self, body: &Value, _headers: &WebhookHeaders) -> String {
         if let Some(sale) = text(&body["sale_id"]).or_else(|| text(&body["order_number"])) {
-            return sale;
+            // A refund and a dispute carry the sale's own id. Under that id
+            // alone they were taken for the sale arriving again, and dropped.
+            return match resource_of(body) {
+                kind @ ("refund" | "dispute" | "dispute_won") => format!("{kind}:{sale}"),
+                _ => sale,
+            };
         }
         let resource = resource_of(body);
         let subscription = text(&body["subscription_id"]).unwrap_or_default();
@@ -494,6 +502,32 @@ impl Provider for Gumroad {
     /// A subscriber manages their membership from the link Gumroad emails with
     /// the receipt, which is signed with a token this platform never sees and
     /// cannot mint. `None` rather than a guessed URL that would 404.
+    fn money(&self, body: &Value) -> Option<Money> {
+        let refund = match resource_of(body) {
+            "sale" => false,
+            "refund" => true,
+            _ => return None,
+        };
+        let subscription = text(&body["subscription_id"])?;
+        Some(Money {
+            payment: New {
+                provider_payment_id: text(&body["sale_id"])?,
+                provider_subscription_id: Some(subscription),
+                refund,
+                paid: true,
+                amount: cents(&body["price"]),
+                tax: cents(&body["gumroad_tax_cents"]),
+                currency: text(&body["currency"]).unwrap_or_else(|| "usd".into()),
+                invoice_number: text(&body["order_number"]),
+                paid_at: if refund { pro_core::now_iso() } else { moment(&body["sale_timestamp"]) },
+                ..Default::default()
+            },
+            account_id: param(body, "account_id"),
+            tenant_id: param(body, "tenant_id"),
+            provider_customer_id: text(&body["purchaser_id"]).or_else(|| text(&body["email"])),
+        })
+    }
+
     async fn management_url(&self, _subscription: &Subscription) -> Result<Option<String>> {
         Ok(None)
     }

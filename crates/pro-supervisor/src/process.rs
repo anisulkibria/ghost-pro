@@ -65,13 +65,15 @@ pub struct Supervisor {
     /// time somebody signs up.
     vuuut_binary: PathBuf,
     slots: std::sync::Mutex<HashMap<String, Arc<Slot>>>,
+    /// Sites that stopped by themselves, once for each time.
+    crashes: std::sync::Mutex<Vec<String>>,
 }
 
 impl Supervisor {
     pub fn new(config: Arc<Config>) -> Result<Self> {
         let vuuut_binary = resolve_binary(&config)?;
         tracing::info!("tenant processes will run {}", vuuut_binary.display());
-        Ok(Self { config, vuuut_binary, slots: std::sync::Mutex::new(HashMap::new()) })
+        Ok(Self { config, vuuut_binary, slots: std::sync::Mutex::new(HashMap::new()), crashes: Default::default() })
     }
 
     fn slot(&self, tenant_id: &str) -> Arc<Slot> {
@@ -80,6 +82,15 @@ impl Supervisor {
             Err(p) => p.into_inner(),
         };
         slots.entry(tenant_id.to_string()).or_insert_with(|| Arc::new(Slot::new())).clone()
+    }
+
+    fn crashed(&self, tenant_id: &str) {
+        self.crashes.lock().unwrap_or_else(|p| p.into_inner()).push(tenant_id.to_string());
+    }
+
+    /// Who crashed since this was last asked. A site is named once per crash.
+    pub fn take_crashes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.crashes.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Everything currently up.
@@ -122,6 +133,7 @@ impl Supervisor {
                         tenant = %tenant.slug,
                         "tenant process exited on its own ({status}); restarting"
                     );
+                    self.crashed(&tenant.id);
                     *guard = None;
                     slot.set(None);
                 }
@@ -157,6 +169,7 @@ impl Supervisor {
             }
         };
         if let Err(e) = started {
+            self.crashed(&tenant.id);
             if let Some(mut child) = guard.take() {
                 let _ = child.kill().await;
             }
@@ -377,6 +390,7 @@ impl Supervisor {
             if let Some(child) = guard.as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
                     tracing::warn!(tenant = %id, "tenant process exited unexpectedly ({status})");
+                    self.crashed(&id);
                     *guard = None;
                     slot.set(None);
                     gone.push(id);

@@ -24,6 +24,8 @@ pub struct Status {
     pub next_work_at: Option<DateTime<Utc>>,
     pub theme: String,
     pub counts: Value,
+    /// The apps it uses, in words: “Store”, “Booking”.
+    pub apps: Vec<String>,
     pub storage: Value,
     pub email_usage: Value,
 }
@@ -133,6 +135,10 @@ pub async fn measure(state: &AppState, tenant: &Tenant) -> Result<i64> {
 /// Keep what a status said about usage, for the screens.
 pub async fn remember(state: &AppState, tenant: &Tenant, status: &Status) -> Result<()> {
     let storage = measure(state, tenant).await?;
+    let report = serde_json::json!({
+        "version": status.version, "theme": status.theme, "counts": status.counts, "apps": status.apps,
+    });
+    pro_db::storage::save_report(&state.db, &tenant.id, &report).await?;
     if status.email_usage["sent"].is_i64() {
         pro_db::email_usage::record(&state.db, &tenant.id, &status.email_usage).await?;
     }

@@ -330,6 +330,12 @@ async fn billing_inner(
         ));
     }
 
+    let paid = pro_db::payments::for_account(&state.db, &account.id).await?;
+    if !paid.is_empty() {
+        body.push_str(&view::section("Payments"));
+        body.push_str(&crate::subscribers::payment_table(&paid, &tenants, false));
+    }
+
     Ok(shell(
         state,
         theme,
@@ -829,8 +835,7 @@ pub async fn change_email(
                  instead: {link} ({reason})"
             );
         }
-        let delivery = mailer
-            .send(pro_mail::templates::verify_email(
+        let delivery = state.send(pro_mail::templates::verify_email(
                 &live.platform_name(),
                 &email,
                 &account.name,

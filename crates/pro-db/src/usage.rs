@@ -90,6 +90,32 @@ pub async fn history(pool: &Db, tenant_id: &str, days: i64) -> Result<Vec<Sample
         .collect())
 }
 
+/// Every site's latest reading, by site.
+pub async fn latest_all(pool: &Db) -> Result<std::collections::HashMap<String, Sample>> {
+    let rows = sqlx::query(
+        "SELECT u.tenant_id, u.sampled_at, u.members, u.posts, u.storage_bytes, u.emails_sent FROM usage_samples u \
+         WHERE u.sampled_at = (SELECT MAX(sampled_at) FROM usage_samples WHERE tenant_id = u.tenant_id)",
+    )
+    .fetch_all(pool)
+    .await
+    .db_err()?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            (
+                r.get("tenant_id"),
+                Sample {
+                    sampled_at: r.get("sampled_at"),
+                    members: r.get("members"),
+                    posts: r.get("posts"),
+                    storage_bytes: r.get("storage_bytes"),
+                    emails_sent: r.get("emails_sent"),
+                },
+            )
+        })
+        .collect())
+}
+
 /// Platform-wide totals from each tenant's latest reading.
 ///
 /// A correlated subquery per tenant rather than a window function, because
@@ -97,9 +123,9 @@ pub async fn history(pool: &Db, tenant_id: &str, days: i64) -> Result<Vec<Sample
 /// query runs once per dashboard load, not per request.
 pub async fn platform_totals(pool: &Db) -> Result<(i64, i64, i64)> {
     let row = sqlx::query(
-        "SELECT COALESCE(SUM(u.members), 0) AS members, \
-                COALESCE(SUM(u.posts), 0) AS posts, \
-                COALESCE(SUM(u.storage_bytes), 0) AS storage \
+        "SELECT CAST(COALESCE(SUM(u.members), 0) AS SIGNED) AS members, \
+                CAST(COALESCE(SUM(u.posts), 0) AS SIGNED) AS posts, \
+                CAST(COALESCE(SUM(u.storage_bytes), 0) AS SIGNED) AS storage \
          FROM usage_samples u \
          WHERE u.sampled_at = ( \
              SELECT MAX(sampled_at) FROM usage_samples WHERE tenant_id = u.tenant_id)",

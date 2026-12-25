@@ -12,7 +12,10 @@
 use pro_core::{Plan, ProError, Result, Subscription};
 use serde_json::{json, Value};
 
+use pro_db::payments::New;
+
 use crate::{
+    cents, moment, words, Money,
     signature, BillingEvent, Checkout, CheckoutRequest, Provider, SubscriptionState,
     WebhookHeaders,
 };
@@ -207,6 +210,51 @@ impl Provider for Paddle {
             }
 
             _ => Ok(BillingEvent::Ignored { event_type }),
+        }
+    }
+
+    fn money(&self, body: &Value) -> Option<Money> {
+        let data = &body["data"];
+        let whose = |payment| Money {
+            payment,
+            account_id: words(&data["custom_data"]["account_id"]),
+            tenant_id: words(&data["custom_data"]["tenant_id"]),
+            provider_customer_id: words(&data["customer_id"]),
+        };
+        match body["event_type"].as_str()? {
+            kind @ ("transaction.completed" | "transaction.paid" | "transaction.payment_failed") => {
+                let totals = &data["details"]["totals"];
+                Some(whose(New {
+                    provider_payment_id: words(&data["id"])?,
+                    provider_subscription_id: Some(words(&data["subscription_id"])?),
+                    refund: false,
+                    paid: kind != "transaction.payment_failed",
+                    amount: cents(totals.get("grand_total").unwrap_or(&totals["total"])),
+                    tax: cents(&totals["tax"]),
+                    discount: cents(&totals["discount"]),
+                    currency: words(&data["currency_code"]).unwrap_or_else(|| "usd".into()),
+                    invoice_number: words(&data["invoice_number"]),
+                    invoice_url: None,
+                    paid_at: moment(data.get("billed_at").filter(|v| v.is_string()).unwrap_or(&body["occurred_at"])),
+                }))
+            }
+            // Asked for first and approved later; only then is it money back.
+            "adjustment.created" | "adjustment.updated"
+                if data["action"].as_str() == Some("refund") && data["status"].as_str() == Some("approved") =>
+            {
+                Some(whose(New {
+                    provider_payment_id: words(&data["id"])?,
+                    provider_subscription_id: words(&data["subscription_id"]),
+                    refund: true,
+                    paid: true,
+                    amount: cents(&data["totals"]["total"]),
+                    tax: cents(&data["totals"]["tax"]),
+                    currency: words(&data["currency_code"]).unwrap_or_else(|| "usd".into()),
+                    paid_at: moment(&body["occurred_at"]),
+                    ..Default::default()
+                }))
+            }
+            _ => None,
         }
     }
 

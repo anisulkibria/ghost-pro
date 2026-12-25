@@ -89,6 +89,36 @@ pub struct SubscriptionState {
     pub provider_version: Option<String>,
 }
 
+/// Money that moved, as a provider reported it.
+///
+/// Apart from [`BillingEvent`], which says what to do about a subscription:
+/// the same message can be both, and some are only this.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Money {
+    pub payment: pro_db::payments::New,
+    /// How to find whose it is, best first after the subscription.
+    pub account_id: Option<String>,
+    pub tenant_id: Option<String>,
+    pub provider_customer_id: Option<String>,
+}
+
+/// An amount in the smallest unit, however the provider writes it.
+fn cents(value: &serde_json::Value) -> i64 {
+    value.as_i64().or_else(|| value.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0)
+}
+
+fn words(value: &serde_json::Value) -> Option<String> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn moment(value: &serde_json::Value) -> String {
+    value
+        .as_str()
+        .and_then(pro_core::parse_iso)
+        .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(pro_core::now_iso)
+}
+
 /// Where a customer is sent to pay.
 #[derive(Debug, Clone)]
 pub struct Checkout {
@@ -150,6 +180,9 @@ pub trait Provider: Send + Sync {
     /// What this event means for the platform.
     fn interpret(&self, body: &serde_json::Value, catalogue: &[pro_core::Plan])
         -> Result<BillingEvent>;
+
+    /// The payment or refund this event reports, if it is about one.
+    fn money(&self, body: &serde_json::Value) -> Option<Money>;
 
     /// A link where the customer can change card or cancel.
     ///
@@ -327,6 +360,42 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
+
+    /// One payment and one refund per provider, in the provider's own words.
+    #[test]
+    fn every_provider_says_what_was_paid_and_given_back() {
+        let polar = polar::Polar::new("t".into(), "s".into(), false);
+        let stripe = stripe::Stripe::new("k".into(), None);
+        let paddle = paddle::Paddle::new("k".into(), None, false);
+        let gumroad = gumroad::Gumroad::new("t".into(), None, None);
+        let cases: Vec<(&dyn Provider, serde_json::Value, bool, i64, i64, Option<&str>)> = vec![
+            (&polar, json!({"type": "order.paid", "data": {"id": "o1", "total_amount": 2280, "tax_amount": 380, "discount_amount": 100,
+                "currency": "eur", "subscription_id": "sub_1", "created_at": "2026-12-01T10:00:00.123Z", "customer": {"external_id": "acc"}}}), false, 2280, 380, Some("sub_1")),
+            (&polar, json!({"type": "order.refunded", "data": {"id": "o1", "total_amount": 2280, "refunded_amount": 1900, "refunded_tax_amount": 380,
+                "currency": "eur", "subscription_id": "sub_1"}}), true, 2280, 380, Some("sub_1")),
+            (&stripe, json!({"type": "invoice.paid", "created": 1_767_225_600i64, "data": {"object": {"id": "in_1", "amount_paid": 1900, "tax": 300,
+                "currency": "usd", "subscription": "sub_1", "number": "A-1"}}}), false, 1900, 300, Some("sub_1")),
+            (&stripe, json!({"type": "invoice.paid", "data": {"object": {"id": "in_1", "amount_paid": 1900, "total_taxes": [{"amount": 100}, {"amount": 50}],
+                "currency": "usd", "parent": {"subscription_details": {"subscription": "sub_2"}}}}}), false, 1900, 150, Some("sub_2")),
+            (&stripe, json!({"type": "charge.refunded", "data": {"object": {"id": "ch_1", "amount_refunded": 700, "currency": "usd", "customer": "cus_1"}}}), true, 700, 0, None),
+            (&paddle, json!({"event_type": "transaction.completed", "data": {"id": "txn_1", "subscription_id": "sub_1", "currency_code": "GBP",
+                "details": {"totals": {"grand_total": "1200", "tax": "200", "discount": "0"}}}}), false, 1200, 200, Some("sub_1")),
+            (&paddle, json!({"event_type": "adjustment.updated", "data": {"id": "adj_1", "action": "refund", "status": "approved", "subscription_id": "sub_1",
+                "currency_code": "GBP", "totals": {"total": "600", "tax": "100"}}}), true, 600, 100, Some("sub_1")),
+            (&gumroad, json!({"sale_id": "s1", "subscription_id": "g1", "price": "900", "currency": "usd"}), false, 900, 0, Some("g1")),
+            (&gumroad, json!({"resource_name": "refund", "sale_id": "s1", "subscription_id": "g1", "price": "900", "currency": "usd"}), true, 900, 0, Some("g1")),
+        ];
+        for (provider, body, refund, amount, tax, subscription) in cases {
+            let m = provider.money(&body).unwrap_or_else(|| panic!("{} said nothing about {body}", provider.name()));
+            assert_eq!((m.payment.refund, m.payment.paid, m.payment.amount, m.payment.tax), (refund, true, amount, tax), "{body}");
+            assert_eq!(m.payment.provider_subscription_id.as_deref(), subscription, "{body}");
+        }
+        assert!(paddle.money(&json!({"event_type": "adjustment.created", "data": {"id": "a", "action": "refund", "status": "pending_approval"}})).is_none());
+        assert!(!stripe.money(&json!({"type": "invoice.payment_failed", "data": {"object": {"id": "in_1", "amount_due": 5, "subscription": "s"}}})).unwrap().payment.paid);
+        // The refund of a sale is news, although it carries the sale's id.
+        let id = |b| gumroad.event_id(&b, &WebhookHeaders::default());
+        assert_ne!(id(json!({"sale_id": "s1"})), id(json!({"resource_name": "refund", "sale_id": "s1"})));
+    }
 
     fn settings(overrides: serde_json::Value) -> Effective {
         let mut cfg: pro_core::Config = serde_json::from_value(json!({

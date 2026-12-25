@@ -96,6 +96,7 @@ fn icon(name: &str) -> &'static str {
         "billing" => r#"<path d="M20 4H4c-1.11 0-2 .89-2 2v12c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V6c0-1.11-.89-2-2-2zm0 14H4v-6h16v6zm0-10H4V6h16v2z"/>"#,
         "person" => r#"<path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/>"#,
         "chart" => r#"<path d="M5 9.2h3V19H5V9.2zm5.6-4.2h2.8v14h-2.8V5zm5.6 8H19v6h-2.8v-6z"/>"#,
+        "speed" => r#"<path d="m20.38 8.57-1.23 1.85a8 8 0 0 1-.22 7.58H5.07A8 8 0 0 1 15.58 6.85l1.85-1.23A10 10 0 0 0 3.35 19a2 2 0 0 0 1.72 1h13.85a2 2 0 0 0 1.74-1 10 10 0 0 0-.27-10.44zm-9.79 6.84a2 2 0 0 0 2.83 0l5.66-8.49-8.49 5.66a2 2 0 0 0 0 2.83z"/>"#,
         "people" => r#"<path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/>"#,
         "settings" => r#"<path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/>"#,
         "shield" => r#"<path d="M12 1 3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/>"#,
@@ -247,6 +248,8 @@ const DARK: &str = r#"
   --ambient-rose: #4a263a;
   --ambient-lilac: #352946;
   --ambient-blue: #22354b;
+  --viz-1: #338ced; --viz-2: #e76624; --viz-3: #00a888; --viz-4: #d28e05; --viz-5: #e24d8b; --viz-6: #0aac23;
+  --grid: rgba(255,235,247,.1);
 "#;
 
 /// Everything but the dark tokens.
@@ -301,6 +304,8 @@ const BASE: &str = r#"
   --ambient-rose: #f8d1e3;
   --ambient-lilac: #e8dbf6;
   --ambient-blue: #dbeafa;
+  --viz-1: #257de0; --viz-2: #f47230; --viz-3: #00b894; --viz-4: #f2a600; --viz-5: #ee7fac; --viz-6: #008a17;
+  --grid: rgba(60,30,45,.1);
 }
 *, *::before, *::after { box-sizing: border-box; }
 html { scrollbar-color: var(--outline-variant) transparent; }
@@ -927,6 +932,7 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
   .rail .brand .tag { font-size: 8px; letter-spacing: .18em; margin-top: 2px; }
   .rail .nav-scroll { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 4px; margin: 7px 0 0; padding: 2px; overflow: visible; }
+  .rail .nav-scroll:has(> .nav-item:nth-of-type(5):last-of-type) { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .rail .nav-item { flex-direction: column; justify-content: center; gap: 3px; min-height: 46px;
     margin: 0; padding: 4px 1px; border-radius: 13px; font-size: clamp(10.5px, 3vw, 12.5px); }
   .rail .nav-item .ic { width: 22px; height: 22px; border-radius: 7px; }
@@ -1064,7 +1070,8 @@ pub fn style() -> &'static str {
     static STYLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     STYLE.get_or_init(|| {
         format!(
-            "{BASE}\nhtml.dark, .rail {{{DARK}}}\n@media (prefers-color-scheme: dark) {{ html.system {{{DARK}}} }}\n"
+            "{BASE}{charts}\nhtml.dark, .rail {{{DARK}}}\n@media (prefers-color-scheme: dark) {{ html.system {{{DARK}}} }}\n",
+            charts = crate::charts::STYLE,
         )
     })
 }

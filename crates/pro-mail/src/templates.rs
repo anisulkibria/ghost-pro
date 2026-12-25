@@ -244,6 +244,26 @@ pub fn storage_filling(
     }
 }
 
+/// Something is wrong on the platform. To the owner, not to a customer.
+pub fn alerts(platform: &str, to: &str, lines: &[String], link: &str) -> Message {
+    let title = match lines {
+        [one] => one.split_once(". ").map_or(one.trim_end_matches('.'), |(first, _)| first).to_string(),
+        many => format!("{} things need attention", many.len()),
+    };
+    Message {
+        to: to.into(),
+        to_name: None,
+        subject: format!("{platform}: {title}"),
+        text: format!("{}\n\n{link}", lines.join("\n\n")),
+        html: Some(wrap(
+            platform,
+            &esc(&title),
+            &lines.iter().map(|l| format!("<p>{}</p>", esc(l))).collect::<String>(),
+            Some(("Open Resources", link)),
+        )),
+    }
+}
+
 /// A certificate a customer added is about to run out.
 pub fn certificate_expiring(
     platform: &str,

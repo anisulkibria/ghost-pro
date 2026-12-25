@@ -576,3 +576,72 @@ mysql_test!(native_click_changes_are_transactional_and_revisioned, |pool| {
     let revision:i64=sqlx::query_scalar("SELECT revision FROM click_sync WHERE tenant_id=?").bind(&t.id).fetch_one(&pool).await.unwrap();
     assert_eq!(first+2,revision);
 });
+
+// Everything migration 0013 added, through the functions that use it: sums
+// come back as DECIMAL from MySQL, and rows are added up with its own upsert.
+mysql_test!(measurements_payments_and_notes_work, |pool| {
+    use pro_db::{alerts, metrics, payments, storage, subscribers, usage};
+    let a = pro_db::accounts::create(&pool, "o@example.com", "O", "h").await.unwrap();
+    let t = pro_db::tenants::create(&pool, &a.id, "alice", "Alice", "starter", "2026-01-01T00:00:00Z", 21000, 21010).await.unwrap();
+
+    let at = chrono::Utc::now() - chrono::Duration::minutes(2);
+    let one = metrics::Site { requests: 4, bytes_out: 5_000_000_000, slowest_ms: 40, ..Default::default() };
+    let server = metrics::Server { readings: 1, cpu_sum: 250, disk_used: 7, ..Default::default() };
+    for _ in 0..2 {
+        metrics::record(&pool, at, &[(t.id.clone(), one.clone())], Some(&server)).await.unwrap();
+    }
+    for grain in [metrics::Grain::Minute, metrics::Grain::Hour, metrics::Grain::Day] {
+        let span = metrics::Span::last(grain, chrono::Duration::days(1));
+        assert_eq!(metrics::by_site(&pool, &span).await.unwrap()[&t.id].bytes_out, 10_000_000_000);
+        assert_eq!(metrics::all_sites(&pool, &span).await.unwrap()[0].1.slowest_ms, 40);
+        assert_eq!(metrics::site(&pool, &t.id, &span).await.unwrap()[0].1.requests, 8);
+        assert_eq!(metrics::server(&pool, &span).await.unwrap()[0].1.cpu(), 2.5);
+    }
+    metrics::purge(&pool).await.unwrap();
+
+    let parts = storage::Parts { images: 5, largest: vec![storage::File { path: "images/ü.jpg".into(), bytes: 5 }], ..Default::default() };
+    for _ in 0..2 {
+        storage::save(&pool, &t.id, &parts).await.unwrap();
+        storage::save_report(&pool, &t.id, &serde_json::json!({"version": "1"})).await.unwrap();
+    }
+    assert_eq!(storage::get(&pool, &t.id).await.unwrap().unwrap().largest, parts.largest);
+    assert_eq!(storage::report(&pool, &t.id).await.unwrap().unwrap().0["version"], "1");
+    assert_eq!(storage::reports(&pool).await.unwrap().len(), 1);
+
+    let mut pay = payments::New { provider_payment_id: "in_1".into(), amount: 1900, currency: "usd".into(), paid_at: pro_core::now_iso(), paid: true, ..Default::default() };
+    payments::record(&pool, "stripe", &a.id, Some(&t.id), &pay).await.unwrap();
+    payments::record(&pool, "stripe", &a.id, Some(&t.id), &pay).await.unwrap();
+    pay.refund = true;
+    pay.amount = 400;
+    payments::record(&pool, "stripe", &a.id, Some(&t.id), &pay).await.unwrap();
+    assert_eq!(payments::for_account(&pool, &a.id).await.unwrap().len(), 2);
+    assert_eq!(payments::totals(&pool).await.unwrap()[&a.id]["USD"], 1500);
+
+    subscribers::add_note(&pool, &a.id, "s1", "Called about the import").await.unwrap();
+    assert_eq!(subscribers::notes(&pool, &a.id).await.unwrap().len(), 1);
+    subscribers::set_labels(&pool, &a.id, "vip, , VIP, agency").await.unwrap();
+    assert_eq!(subscribers::labels(&pool).await.unwrap()[&a.id], "vip, agency");
+    subscribers::sent(&pool, "O@example.com", "Welcome", "").await;
+    assert_eq!(subscribers::emails(&pool, &a.id, 10).await.unwrap().len(), 1);
+    subscribers::save_filter(&pool, "Late", "show=late").await.unwrap();
+    assert_eq!(subscribers::filters(&pool).await.unwrap()[0].2, "show=late");
+
+    alerts::settle(&pool, &[alerts::Trouble { kind: "disk", tenant_id: String::new(), message: "Full".into() }]).await.unwrap();
+    assert_eq!(alerts::open(&pool).await.unwrap().len(), 1);
+    alerts::settle(&pool, &[]).await.unwrap();
+    assert_eq!(alerts::recent(&pool, 5).await.unwrap().len(), 1);
+    alerts::purge(&pool, 1).await.unwrap();
+
+    usage::record(&pool, &t.id, 3, 2, 100, 1).await.unwrap();
+    assert_eq!(usage::platform_totals(&pool).await.unwrap(), (3, 2, 100));
+    assert_eq!(usage::latest_all(&pool).await.unwrap()[&t.id].members, 3);
+
+    pro_db::accounts::set_status(&pool, &a.id, "closing").await.unwrap();
+    assert!(subscribers::ready_to_forget(&pool).await.unwrap().is_empty(), "its site is still there");
+    pro_db::tenants::mark_deleted(&pool, &t.id).await.unwrap();
+    pro_db::tenants::release_names(&pool, &t.id).await.unwrap();
+    assert_eq!(subscribers::ready_to_forget(&pool).await.unwrap(), vec![a.id.clone()]);
+    subscribers::forget(&pool, &a.id).await.unwrap();
+    assert!(pro_db::accounts::find_by_email(&pool, "o@example.com").await.unwrap().is_none());
+    assert_eq!(payments::for_account(&pool, &a.id).await.unwrap().len(), 2, "the books stay");
+});

@@ -9,7 +9,10 @@
 use pro_core::{Plan, ProError, Result, Subscription};
 use serde_json::Value;
 
+use pro_db::payments::New;
+
 use crate::{
+    cents, words, Money,
     signature, BillingEvent, Checkout, CheckoutRequest, Provider, SubscriptionState,
     WebhookHeaders,
 };
@@ -66,6 +69,12 @@ impl Stripe {
 fn from_unix(value: Option<&Value>) -> Option<String> {
     let secs = value?.as_i64()?;
     chrono::DateTime::from_timestamp(secs, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// Which subscription an invoice is for. Stripe moved this in 2025, and an
+/// endpoint keeps the version it was made with, so both are read.
+fn invoice_subscription(object: &Value) -> Option<&str> {
+    object["subscription"].as_str().or_else(|| object.pointer("/parent/subscription_details/subscription")?.as_str())
 }
 
 #[async_trait::async_trait]
@@ -189,8 +198,9 @@ impl Provider for Stripe {
                     provider_customer_id: object["customer"].as_str().map(str::to_string),
                     status: status.to_string(),
                     plan_slug,
-                    current_period_start: from_unix(object.get("current_period_start")),
-                    current_period_end: from_unix(object.get("current_period_end")),
+                    // On the item since the same change.
+                    current_period_start: from_unix(object.get("current_period_start").or_else(|| object.pointer("/items/data/0/current_period_start"))),
+                    current_period_end: from_unix(object.get("current_period_end").or_else(|| object.pointer("/items/data/0/current_period_end"))),
                     trial_ends_at: from_unix(object.get("trial_end")),
                     cancel_at_period_end: object["cancel_at_period_end"].as_bool(),
                     canceled_at: from_unix(object.get("canceled_at")),
@@ -201,19 +211,68 @@ impl Provider for Stripe {
             }
 
             "invoice.payment_failed" => {
-                let Some(id) = object["subscription"].as_str() else {
+                let Some(id) = invoice_subscription(object) else {
                     return Ok(BillingEvent::Ignored { event_type });
                 };
                 Ok(BillingEvent::PaymentFailed { provider_subscription_id: id.to_string() })
             }
             "invoice.payment_succeeded" | "invoice.paid" => {
-                let Some(id) = object["subscription"].as_str() else {
+                let Some(id) = invoice_subscription(object) else {
                     return Ok(BillingEvent::Ignored { event_type });
                 };
                 Ok(BillingEvent::PaymentSucceeded { provider_subscription_id: id.to_string() })
             }
 
             _ => Ok(BillingEvent::Ignored { event_type }),
+        }
+    }
+
+    fn money(&self, body: &Value) -> Option<Money> {
+        let object = &body["data"]["object"];
+        let when = from_unix(body.get("created")).unwrap_or_else(pro_core::now_iso);
+        let sum = |list: &Value| list.as_array().map_or(0, |a| a.iter().map(|x| cents(&x["amount"])).sum::<i64>());
+        let customer = words(&object["customer"]);
+        let currency = words(&object["currency"]).unwrap_or_else(|| "usd".into());
+        match body["type"].as_str()? {
+            kind @ ("invoice.paid" | "invoice.payment_succeeded" | "invoice.payment_failed") => {
+                let paid = kind != "invoice.payment_failed";
+                let meta = [&object["subscription_details"]["metadata"], &object["parent"]["subscription_details"]["metadata"]];
+                let from = |k: &str| meta.iter().find_map(|m| words(&m[k]));
+                Some(Money {
+                    payment: New {
+                        provider_payment_id: words(&object["id"])?,
+                        provider_subscription_id: Some(invoice_subscription(object)?.to_string()),
+                        refund: false,
+                        paid,
+                        amount: cents(&object[if paid { "amount_paid" } else { "amount_due" }]),
+                        tax: object.get("tax").filter(|t| !t.is_null()).map(cents).unwrap_or_else(|| sum(&object["total_taxes"])),
+                        discount: sum(&object["total_discount_amounts"]),
+                        currency,
+                        invoice_number: words(&object["number"]),
+                        invoice_url: words(&object["hosted_invoice_url"]),
+                        paid_at: when,
+                    },
+                    account_id: from("account_id"),
+                    tenant_id: from("tenant_id"),
+                    provider_customer_id: customer,
+                })
+            }
+            // Says how much has been given back so far, not how much this time.
+            "charge.refunded" => Some(Money {
+                payment: New {
+                    provider_payment_id: words(&object["id"])?,
+                    refund: true,
+                    paid: true,
+                    amount: cents(&object["amount_refunded"]),
+                    currency,
+                    invoice_url: words(&object["receipt_url"]),
+                    paid_at: when,
+                    ..Default::default()
+                },
+                provider_customer_id: customer,
+                ..Default::default()
+            }),
+            _ => None,
         }
     }
 

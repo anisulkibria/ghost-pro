@@ -434,6 +434,7 @@ mod tests {
             forwarder: pro_proxy::Forwarder::new(),
             throttle: std::sync::Arc::new(crate::throttle::Throttle::default()),
             certs: Default::default(),
+            metering: Default::default(),
         };
 
         let err = owned_tenant(&state, &mine, &their_site.id).await.unwrap_err();

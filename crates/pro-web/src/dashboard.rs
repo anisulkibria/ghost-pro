@@ -26,6 +26,7 @@ use crate::view::{self, attr, esc, BannerKind, Flash, NavItem, Page, PillKind, T
 pub(crate) enum Tab {
     Sites,
     Domains,
+    Usage,
     Billing,
     Account,
 }
@@ -35,6 +36,7 @@ pub(crate) fn nav(active: Tab) -> Vec<NavItem> {
     vec![
         NavItem::new("Sites", "/dashboard", "sites", "blue", active == Tab::Sites),
         NavItem::new("Domains", "/dashboard/domains", "globe", "amber", active == Tab::Domains),
+        NavItem::new("Usage", "/dashboard/usage", "chart", "teal", active == Tab::Usage),
         NavItem::new("Billing", "/dashboard/billing", "billing", "green", active == Tab::Billing),
         NavItem::new("Account", "/dashboard/account", "person", "purple", active == Tab::Account),
     ]
@@ -495,9 +497,7 @@ async fn create_site_inner(
     }
 
     let site_url = state.config.tenant_url(&tenant.slug);
-    let mailer = state.mailer();
-    let _ = mailer
-        .send(pro_mail::templates::site_ready(
+    let _ = state.send(pro_mail::templates::site_ready(
             &live.platform_name(),
             &account.email,
             &account.name,
@@ -690,13 +690,14 @@ macro_rules! part {
     };
 }
 part!(site, Part::Overview);
+part!(site_resources, Part::Resources);
 part!(site_domains, Part::Domains);
 part!(site_backups, Part::Backups);
 part!(site_settings, Part::Settings);
 
 /// The tabs a subscriber has: the owner's, in the same order, without the ones
 /// that are the owner's business.
-const PARTS: [Part; 4] = [Part::Overview, Part::Domains, Part::Backups, Part::Settings];
+const PARTS: [Part; 5] = [Part::Overview, Part::Resources, Part::Domains, Part::Backups, Part::Settings];
 
 async fn site_inner(
     state: &AppState,
@@ -843,6 +844,9 @@ creating a site.</p>"#
     });
 
     // ---- domains ----------------------------------------------------------
+    }
+    if part == Part::Resources {
+        body.push_str(&crate::resources::site_part(state, &tenant, query, &format!("/dashboard/sites/{}", tenant.id), true).await?);
     }
     if part == Part::Domains {
         body.push_str(&domains_section(state, &tenant, &domains, &plan).await?);
