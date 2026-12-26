@@ -313,12 +313,19 @@ async fn rows(db: &mut Db, base: &str, table: &str, query: &HashMap<String, Stri
     let get = |k: &str| query.get(k).map(|v| v.trim()).unwrap_or("");
     // Only names the table really has go into a query, and what is hidden
     // cannot be guessed at by searching.
-    let known = |name: &str| columns.iter().map(|(c, _)| c).find(|c| *c == name && !is_private(c)).cloned();
+    let settings = columns.iter().any(|(c, _)| c == "key");
+    let open = |c: &str| !is_private(c) && !(settings && c == "value");
+    let known = |name: &str| columns.iter().map(|(c, _)| c).find(|c| *c == name && open(c)).cloned();
     let (column, has) = (known(get("in")), get("has"));
     let sort = known(get("sort"));
     let down = get("down") == "1";
     let condition = match (&column, has) {
-        (Some(c), h) if !h.is_empty() => format!(" WHERE {}", db.contains(c, h)),
+        (Some(c), h) if !h.is_empty() => format!(
+            " WHERE {}{}",
+            db.contains(c, h),
+            // Nor in a document that is hidden for what is in it.
+            PRIVATE.iter().map(|p| format!(" AND NOT ({})", db.contains(c, &format!("{p}\":")))).collect::<String>()
+        ),
         _ => String::new(),
     };
     let from = format!("FROM {}{condition}", db.name(table));
@@ -377,7 +384,7 @@ async fn rows(db: &mut Db, base: &str, table: &str, query: &HashMap<String, Stri
         .collect();
     let options: String = columns
         .iter()
-        .filter(|(c, _)| !is_private(c))
+        .filter(|(c, _)| open(c))
         .map(|(c, _)| format!(r#"<option value="{0}"{1}>{0}</option>"#, attr(c), view::flag("selected", column.as_deref() == Some(c.as_str()))))
         .collect();
     let pages = (total + PER_PAGE - 1) / PER_PAGE;
@@ -452,15 +459,23 @@ mod tests {
         make.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, body BLOB, views REAL)").await.unwrap();
         make.execute("INSERT INTO posts VALUES (1, 'O''Brien', x'ff00', 1.5), (2, NULL, NULL, 2)").await.unwrap();
         make.execute("CREATE TABLE \"odd\"\"name\" (a)").await.unwrap();
+        make.execute("CREATE TABLE settings (key TEXT, value TEXT)").await.unwrap();
+        make.execute("INSERT INTO settings VALUES ('stripe_secret_key', 'sk_live_abc'), ('title', 'Hello')").await.unwrap();
+        make.execute("CREATE TABLE notes (id INTEGER, body TEXT)").await.unwrap();
+        make.execute("INSERT INTO notes VALUES (1, '{\"password\":\"hunter2\"}')").await.unwrap();
         make.close().await.unwrap();
         let mut db = Db::Sqlite(SqliteConnectOptions::new().filename(&file).read_only(true).connect().await.unwrap());
-        assert_eq!(db.tables().await.unwrap(), ["odd\"name", "posts"]);
+        assert_eq!(db.tables().await.unwrap(), ["notes", "odd\"name", "posts", "settings"]);
         let tables = db.tables().await.unwrap();
         assert_eq!(db.counts(&tables).await.unwrap()["posts"], 2);
         let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
         let html = rows(&mut db, "/d", "posts", &q(&[("in", "title"), ("has", "o'brien")])).await.unwrap();
         assert!(html.contains("O&#39;Brien") && html.contains("(2 bytes)") && html.contains("1.5") && html.contains(", 1 row"));
         assert!(rows(&mut db, "/d", "posts", &q(&[("in", "id) OR 1=1 --"), ("has", "x")])).await.unwrap().contains("2 rows"), "an unknown column is left out");
+        let hidden = rows(&mut db, "/d", "settings", &q(&[("in", "value"), ("has", "sk_live_a")])).await.unwrap();
+        assert!(hidden.contains("2 rows") && !hidden.contains("sk_live_abc"), "what is hidden cannot be searched for");
+        let hidden = rows(&mut db, "/d", "notes", &q(&[("in", "body"), ("has", "hunter2")])).await.unwrap();
+        assert!(hidden.contains("0 rows") || hidden.contains("No rows"), "{hidden}");
         assert!(rows(&mut db, "/d", "posts; DROP TABLE posts", &q(&[])).await.is_err());
         assert!(rows(&mut db, "/d", "odd\"name", &q(&[])).await.unwrap().contains("No rows."));
         assert!(rows(&mut db, "/d", "posts", &q(&[("at", "1")])).await.unwrap().contains("NULL"));

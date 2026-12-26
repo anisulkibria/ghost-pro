@@ -616,15 +616,17 @@ Built 2026-12-26. How to use it is in INSTALL.md, in the three sections from
 
 ## Phase 7: Opening the doors
 
-- [ ] 7.1 New home, pricing and feature pages in the vuuut.com style, stating
+- [x] 7.1 New home, pricing and feature pages in the vuuut.com style, stating
   only what is true. Prices and limits come from the plan editor.
-- [ ] 7.2 A first run that takes a new customer from sign-up to a finished
+- [x] 7.2 A first run that takes a new customer from sign-up to a finished
   site: choose a purpose, a theme, sample content and an address.
-- [ ] 7.3 Documentation for the panel on vuuut.com/docs.
-- [ ] 7.4 Load test with a few hundred sleeping and fifty busy sites. Publish
-  real numbers for how many sites one server holds.
-- [ ] 7.5 Security review of the edge, the agent, database access and
-  one-click sign-in.
+- [x] 7.3 Documentation for the panel on vuuut.com/docs. Eleven pages, written and
+  checked in the theme repository of vuuut.com; not published there yet.
+- [x] 7.4 Load test with a few hundred sleeping and fifty busy sites. Publish
+  real numbers for how many sites one server holds. Numbers in INSTALL.md,
+  measured on a laptop; to be repeated on the server.
+- [x] 7.5 Security review of the edge, the agent, database access and
+  one-click sign-in. Findings below.
 - [ ] 7.6 Move to the final address, then open sign-ups.
 
 ## Later
@@ -716,3 +718,27 @@ followed unless the user says otherwise.
   really sent, passkeys were tried with Chrome's virtual device and not with a
   phone, and nothing of it is live. On the live server, staff are asked to set
   up two steps when they first sign in after the update. Next: phase 7.
+- 2026-12-26: phase 7 built, without 7.6. Also asked for on the way: seven
+  entries in the owner's rail with the rest as cards under **Modules**,
+  settings in groups, the bars of the CMS over modules, settings and a site's
+  page, dashboards for owners and customers laid out like the CMS's, a page of
+  its own for a customer's sites, and "customers" in place of "subscribers".
+  In the CMS, a theme's demo now sets the starter post and About page aside.
+  - **Load test.** It found two faults, both mended. In the CMS, SQLite counted
+    its memory behind one lock, so eight visitors at once were served slower
+    than one (15 pages a second, now 70). In the platform, every request opened
+    a connection to see whether the site listens, and one that was slow to
+    answer was taken for broken and started again, which failed up to 28% of
+    the requests under load. New hosted sites now keep pages in memory.
+  - **Security review.** Mended: behind a proxy a visitor could choose the
+    address they are seen at, and so get past blocked addresses and the count
+    of attempts; slow connections were never closed; the panel did not ask
+    browsers to stay on HTTPS; the database view showed secrets kept inside
+    documents and some keys, and let them be guessed at by searching; the
+    header with the platform's secret was passed on from outside. Looked at and
+    left: the sign-in links (one use, one minute, noted), the origin checks,
+    webhooks to private addresses, and the agent's socket, which only the
+    platform's own user can open. The edge and the panel are trusted by the
+    agent alike, so a hole in the edge would reach the sites; giving the edge a
+    smaller set of questions is a step for later.
+  Nothing is live. Next: 7.6 and 0.10, the live update, both on the owner's word.

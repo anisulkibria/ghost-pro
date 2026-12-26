@@ -452,6 +452,16 @@ for instance, rejects any From address other than the account that
 authenticated. If a send fails, the reason is in the platform log — the
 platform never reports an email as sent when it was not.
 
+**Behind another proxy.** When something in front ends HTTPS, set
+`ssl.behindProxy` to `true` in `pro.json`, and only then: visitors could give a
+false address otherwise. A proxy on this machine or its private network is
+recognised. Name the ranges of one elsewhere, such as Cloudflare's, in
+`ssl.proxies`, or every visitor seems to come from it:
+
+```json
+"ssl": { "behindProxy": true, "proxies": ["173.245.48.0/20"] }
+```
+
 ### On a real server: three services
 
 `run.sh` and `vuuut-pro serve` run everything as one program, which is right on
@@ -609,6 +619,31 @@ Before that it is asked whether it is busy and when it next has work, such as a
 scheduled post or a reminder, and it is started again a minute before. Every
 site also runs at least once a day. This needs a Vuuut that answers
 `/.vuuut/platform/status`; a site on an older version is simply not stopped.
+
+### How many sites fit
+
+Measured on 2026-12-26 with 300 copies of a magazine with 74 posts, 50 of them
+visited all the time and 250 asleep. The machine was an Apple M3 laptop with
+8 GB of memory that was also running other programs and the test itself, so a
+server of its own should do better. It has not been measured on one yet.
+
+| | |
+|---|---|
+| Memory of a site that is awake | about 50 MB |
+| Memory of a site that is asleep | none |
+| Memory of the platform itself | about 60 MB |
+| 50 sites, 2,000 requests a second for 40 seconds | none failed; half in 0.9 ms, 95% in 5 ms, 99% in 25 ms |
+| The home page of one site, kept in memory | 3,300 a second |
+| The same page made anew each time | 70 a second |
+| Waking a site, one at a time | 0.4 s, at most 0.7 s |
+| Waking 5 at once | 0.8 s, at most 1.0 s |
+| Waking 20 at once | 3 s, at most 5 s |
+
+So memory decides, and it is the sites awake at the same time that count: about
+15 for each GB that is left for them, however many are asleep. Processor time
+is only short when many sites wake at once, or when pages cannot be kept in
+memory. New sites keep their pages from the start. Sites from before
+2026-12-26 do it once **Settings → Caching** is switched on in their admin.
 
 ## Backups
 

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
@@ -55,11 +55,13 @@ struct Slot {
     /// How many are working on the site's files right now, see [`Hold`].
     held: AtomicUsize,
     free: Notify,
+    /// A request to it failed, so whether it listens has to be looked at.
+    doubted: AtomicBool,
 }
 
 impl Slot {
     fn new() -> Self {
-        Self { lock: Mutex::new(None), meta: std::sync::Mutex::new(None), held: AtomicUsize::new(0), free: Notify::new() }
+        Self { lock: Mutex::new(None), meta: std::sync::Mutex::new(None), held: AtomicUsize::new(0), free: Notify::new(), doubted: AtomicBool::new(false) }
     }
 
     fn snapshot(&self) -> Option<Running> {
@@ -333,6 +335,20 @@ impl Supervisor {
                 return Err(ProError::Unavailable("This site is being worked on. Please try again in a few minutes.".into()));
             }
         }
+        // Every request comes past here, so this has to cost next to nothing:
+        // whether the process is still there is one question to the system.
+        // Whether it answers shows when it is asked, see `doubt`. Somebody
+        // else holding the lock is looking already, or starting it.
+        if slot.snapshot().is_some() && !slot.doubted.load(Ordering::Relaxed) {
+            match slot.lock.try_lock() {
+                Ok(mut guard) => {
+                    if self.look(&tenant.id, &slot, &mut guard).await {
+                        return Ok(StartOutcome::AlreadyUp);
+                    }
+                }
+                Err(_) => return Ok(StartOutcome::AlreadyUp),
+            }
+        }
         self.ensure_running(tenant).await
     }
 
@@ -346,8 +362,10 @@ impl Supervisor {
 
     /// A request to this site did not get through: look again before the next.
     pub fn doubt(&self, tenant_id: &str) {
+        let slot = self.slot(tenant_id);
+        slot.doubted.store(true, Ordering::Relaxed);
         if self.agent.is_some() {
-            self.slot(tenant_id).set(None);
+            slot.set(None);
         }
     }
 
@@ -394,9 +412,11 @@ impl Supervisor {
         // rather than just spawning.
         if self.look(&tenant.id, &slot, &mut guard).await {
             // A process that is on its way out is still there for a moment,
-            // and answers nobody any more.
-            let mut answers = is_open(tenant.port).await;
-            for _ in 0..20 {
+            // and answers nobody any more. One that is only busy is left
+            // alone, however long it takes: starting it again would throw
+            // out everybody it is serving.
+            let mut answers = !slot.doubted.load(Ordering::Relaxed) || is_open(tenant.port).await;
+            for _ in 0..50 {
                 if answers || !self.look(&tenant.id, &slot, &mut guard).await {
                     break;
                 }
@@ -404,6 +424,7 @@ impl Supervisor {
                 answers = is_open(tenant.port).await;
             }
             if answers {
+                slot.doubted.store(false, Ordering::Relaxed);
                 return Ok(StartOutcome::AlreadyUp);
             }
             match guard.take() {
@@ -487,6 +508,7 @@ impl Supervisor {
             return Err(e);
         }
 
+        slot.doubted.store(false, Ordering::Relaxed);
         slot.set(Some(here(pid)));
         self.changed();
         tracing::info!(tenant = %tenant.slug, port = tenant.port, pid, "tenant started");
@@ -1026,8 +1048,11 @@ fn resolve_binary(config: &Config) -> Result<PathBuf> {
     )))
 }
 
+/// Whether anybody listens there. Only a plain no counts as one: any other
+/// trouble, such as a server that has run out of connections, says nothing
+/// about the site.
 async fn is_open(port: u16) -> bool {
-    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+    !matches!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await, Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 /// Wait until something is listening on `port`.
@@ -1356,6 +1381,31 @@ mod tests {
         // ago somebody last visited.
         up(&old, &pro_core::now_iso());
         assert_eq!(sup.idle_candidates(&all, 900, 180), ["older"]);
+    }
+
+    /// A site that is slow to take a connection is busy, not broken. It is
+    /// only looked at when a request to it has failed, and one that listens
+    /// then is left alone too.
+    #[tokio::test]
+    async fn a_busy_site_is_not_started_again() {
+        let sup = Supervisor::new(config()).unwrap();
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = tenant("busy", door.local_addr().unwrap().port() as i64 as _);
+        let child = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let pid = child.id().unwrap();
+        let slot = sup.slot(&t.id);
+        *slot.lock.lock().await = Some(Proc::Child(child));
+        slot.set(Some(Running { tenant_id: t.id.clone(), port: t.port, pid, started_at: pro_core::now_iso() }));
+
+        assert_eq!(sup.visit(&t).await.unwrap(), StartOutcome::AlreadyUp);
+        sup.doubt(&t.id);
+        assert_eq!(sup.visit(&t).await.unwrap(), StartOutcome::AlreadyUp);
+        assert!(!slot.doubted.load(Ordering::Relaxed), "it listens, so the doubt is gone");
+        // Without anybody at the door nothing is noticed until it is doubted.
+        drop(door);
+        assert_eq!(sup.visit(&t).await.unwrap(), StartOutcome::AlreadyUp);
+        assert_eq!(slot.snapshot().unwrap().pid, pid);
+        assert!(sup.take_crashes().is_empty());
     }
 
     /// A zero timeout means "never hibernate", which an operator sets when

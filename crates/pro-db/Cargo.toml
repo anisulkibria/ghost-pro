@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 pro-core = { workspace = true }
 sqlx = { workspace = true }
+# Only to set it up; the same copy sqlx brings.
+libsqlite3-sys = "0.30"
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

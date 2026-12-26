@@ -2238,6 +2238,7 @@ version = "1.0.0"
 dependencies = [
  "bcrypt",
  "chrono",
+ "libsqlite3-sys",
  "pro-core",
  "serde",
  "serde_json",

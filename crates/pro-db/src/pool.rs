@@ -61,6 +61,24 @@ fn remember(engine: Engine) {
     );
 }
 
+/// Make the database drivers ready, once, before anything is opened.
+///
+/// SQLite counts the memory it uses behind one lock for the whole program,
+/// and sqlx copies every value it reads into SQLite's memory: with several
+/// visitors at once, pages spent most of their time waiting for that lock,
+/// and eight were served slower than one. Nothing here reads the count.
+pub fn install_drivers() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: a setting, made before SQLite is first used, as it asks
+        // for. Once it is in use it refuses, and nothing changes.
+        unsafe {
+            libsqlite3_sys::sqlite3_config(libsqlite3_sys::SQLITE_CONFIG_MEMSTATUS, 0 as std::ffi::c_int);
+        }
+        install_default_drivers();
+    });
+}
+
 /// Open (creating if absent) and migrate the control-plane database.
 ///
 /// `pool_size` comes from
@@ -102,7 +120,7 @@ async fn connect(target: &Target, pool_size: u32) -> Result<Db> {
     // `Any` panics on first use if no driver has been registered, and the
     // registration is idempotent. Done here rather than in `main` so that no
     // caller — including a test, or a future binary — can forget it.
-    install_default_drivers();
+    install_drivers();
     remember(target.engine());
 
     match target.engine() {
@@ -229,7 +247,7 @@ async fn ensure_database(target: &Target) -> Result<()> {
 /// get its *own* empty database, so a test that wrote on one connection and
 /// read on another would see nothing.
 pub async fn open_in_memory() -> Result<Db> {
-    install_default_drivers();
+    install_drivers();
     remember(Engine::Sqlite);
 
     let pool = AnyPoolOptions::new()

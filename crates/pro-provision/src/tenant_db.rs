@@ -16,7 +16,6 @@
 //! Nothing here runs on a local SQLite deployment; see
 //! [`pro_core::TenantStore`].
 use pro_core::{ProError, Result, TenantStore};
-use sqlx::any::install_default_drivers;
 use sqlx::{AnyConnection, Connection, Executor};
 
 /// Everything a tenant's Vuuut needs in order to reach its own database.
@@ -42,7 +41,7 @@ async fn connect(store: &TenantStore) -> Result<AnyConnection> {
             "tenant databases are on SQLite; there is no server to connect to".into(),
         ));
     };
-    install_default_drivers();
+    pro_db::pool::install_drivers();
 
     // MySQL needs a database to connect *to*, and the configured URL
     // deliberately names none — `mysql` is the one schema guaranteed to exist
