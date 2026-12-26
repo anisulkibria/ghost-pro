@@ -201,6 +201,7 @@ mysql_test!(every_table_decodes_the_values_it_stores, |pool| {
         &account,
         Some("127.0.0.1"),
         Some("Mozilla/5.0 (test)"),
+        false,
     )
     .await
     .unwrap();
@@ -791,4 +792,85 @@ mysql_test!(what_is_sold_is_kept, |pool| {
     numbers.sort();
     assert_eq!(numbers, [1, 2]);
     assert!(payments::for_account(&pool, &a.id).await.unwrap()[0].billed_to.as_deref().unwrap().contains("Ltd"));
+});
+
+mysql_test!(people_and_what_they_are_told, |pool| {
+    use pro_core::TeamRole;
+    use pro_db::{accounts, api, extras, help, notices, second_steps as steps, sessions, staff, subscribers, team, tenants, tokens};
+    let a = accounts::create(&pool, "ada@example.com", "Ada", "h").await.unwrap();
+    let b = accounts::create(&pool, "ben@example.com", "Ben", "h").await.unwrap();
+    let t = tenants::create(&pool, &a.id, "one", "One", "starter", &pro_core::now_iso(), 21000, 21010).await.unwrap();
+    accounts::set_tips(&pool, &a.id, false).await.unwrap();
+    assert!(!accounts::get(&pool, &a.id).await.unwrap().tips && a.tips);
+
+    // ---- two steps ----
+    let who = sessions::Subject::Account;
+    steps::begin(&pool, who, &a.id, "sealed").await.unwrap();
+    steps::confirm(&pool, who, &a.id, &["x".into(), "y".into()]).await.unwrap();
+    assert!(steps::spend_step(&pool, who, &a.id, 5).await.unwrap() && !steps::spend_step(&pool, who, &a.id, 5).await.unwrap());
+    assert_eq!(steps::spend_recovery(&pool, who, &a.id, "x").await.unwrap(), Some(1));
+    // Told apart by upper and lower case.
+    steps::add_passkey(&pool, who, &a.id, "AbC", "key", -7, 1, "Laptop").await.unwrap();
+    steps::add_passkey(&pool, who, &a.id, "aBc", "key", -7, 1, "Phone").await.unwrap();
+    assert_eq!(steps::add_passkey(&pool, who, &b.id, "AbC", "key", -7, 1, "x").await.unwrap_err().status(), 409);
+    let k = steps::find_passkey(&pool, who, "AbC").await.unwrap().unwrap();
+    assert_eq!(k.name, "Laptop");
+    steps::used_passkey(&pool, &k.id, 9).await.unwrap();
+    assert_eq!((steps::passkeys(&pool, who, &a.id).await.unwrap().len(), steps::who_has(&pool, who).await.unwrap().len()), (2, 1));
+    let s = sessions::create(&pool, who, &a.id, None, None, true).await.unwrap();
+    assert!(sessions::resolve_strong(&pool, who, &s).await.unwrap().1);
+    let token = tokens::issue(&pool, tokens::SECOND_STEP, "account", &a.id, serde_json::json!({})).await.unwrap();
+    assert_eq!(tokens::peek(&pool, tokens::SECOND_STEP, &token).await.unwrap().subject_id, a.id);
+
+    // ---- staff, team ----
+    let g = staff::create(&pool, "g@example.com", "Grace", "a-long-password", pro_core::StaffRole::Admin).await.unwrap();
+    staff::set_areas(&pool, &g.id, &[(pro_core::Area::Money, pro_core::Level::None)].into()).await.unwrap();
+    assert!(!staff::get(&pool, &g.id).await.unwrap().sees(pro_core::Area::Money));
+    let m = team::invite(&pool, &a.id, Some(&t.id), "Ben@example.com", TeamRole::Viewer, "").await.unwrap();
+    team::accept(&pool, &m.id, &b.id).await.unwrap();
+    team::set_role(&pool, &m.id, TeamRole::Developer).await.unwrap();
+    assert_eq!(team::of_member(&pool, &b.id).await.unwrap()[0].role, TeamRole::Developer);
+
+    // ---- help ----
+    let r = help::open(&pool, help::New { account_id: &a.id, tenant_id: Some(&t.id), by: &a.id, name: "Ada", subject: "Slow ü", body: "It is", facts: &serde_json::json!({"a": 1}) }).await.unwrap();
+    help::staff_says(&pool, &r.id, &g.id, "Grace", "Better?", false).await.unwrap();
+    help::customer_says(&pool, &r.id, &a.id, "Ada", "Yes").await.unwrap();
+    help::assign(&pool, &r.id, None).await.unwrap();
+    assert_eq!((help::list(&pool, "open", "1001", 9).await.unwrap().len(), help::messages(&pool, &r.id).await.unwrap().len()), (1, 3));
+    assert_eq!((help::counts(&pool).await.unwrap()["open"], help::unread(&pool, &a.id).await.unwrap()), (1, 0));
+    help::close_quiet(&pool, 1).await.unwrap();
+
+    // ---- notices, status ----
+    let id = notices::add(&pool, &notices::Notice { title: "Hi".into(), kind: "info".into(), audience: "show=x".into(), email: "asked".into(), starts_at: pro_core::now_iso(), ..Default::default() }).await.unwrap();
+    notices::set_people(&pool, &id, &[&a.id]).await.unwrap();
+    assert_eq!((notices::showing(&pool, &a.id).await.unwrap().len(), notices::showing(&pool, &b.id).await.unwrap().len(), notices::to_email(&pool).await.unwrap().len()), (1, 0, 1));
+    notices::put_away(&pool, &id, &a.id).await.unwrap();
+    notices::put_away(&pool, &id, &a.id).await.unwrap();
+    notices::emailed(&pool, &id, 1, true).await.unwrap();
+    assert!(notices::showing(&pool, &a.id).await.unwrap().is_empty());
+    assert!(notices::first_time(&pool, &a.id, "w").await.unwrap() && !notices::first_time(&pool, &a.id, "w").await.unwrap());
+    let i = notices::begin_incident(&pool, &notices::Incident { title: "Slow".into(), kind: "problem".into(), state: "looking".into(), parts: vec!["sites".into()], starts_at: pro_core::now_iso(), ..Default::default() }, "x").await.unwrap();
+    notices::say(&pool, &i, "solved", "y").await.unwrap();
+    assert_eq!(notices::incidents(&pool, 9).await.unwrap()[0].updates.len(), 2);
+
+    // ---- the API ----
+    let key = api::make_key(&pool, Some(&a.id), None, &format!("account:{}", b.id), "k", &["read"], Some(9)).await.unwrap();
+    assert!(api::find_key(&pool, &key).await.unwrap().is_some());
+    api::make_key(&pool, None, None, "staff:x", "all", &["read"], None).await.unwrap();
+    assert_eq!((api::keys(&pool, Some(&a.id)).await.unwrap().len(), api::keys(&pool, None).await.unwrap().len()), (1, 1));
+    api::remove_keys_of(&pool, Some(&a.id), &format!("account:{}", b.id)).await.unwrap();
+    assert!(api::find_key(&pool, &key).await.unwrap().is_none());
+    api::add_hook(&pool, "h", Some(&a.id), "https://example.com/", "s", "*").await.unwrap();
+    api::raise(&pool, "site.down", &t.id, &serde_json::Value::Null).await;
+    let msg = api::hook_messages(&pool, "h", 9).await.unwrap().remove(0);
+    api::hook_result(&pool, &msg, false, "500", true).await.unwrap();
+    assert_eq!((api::get_hook(&pool, "h").await.unwrap().failures, api::hook_message(&pool, &msg.id).await.unwrap().state.as_str()), (1, "failed"));
+    assert!(pro_db::jobs::claim(&pool, pro_db::jobs::Lane::Dns).await.unwrap().is_some_and(|j| j.kind == "send_hook"));
+    api::purge(&pool).await.unwrap();
+
+    // ---- changing hands, leaving ----
+    extras::change_hands(&pool, &t.id, &b.id).await.unwrap();
+    pro_db::subscriptions::let_go(&pool, &t.id).await.unwrap();
+    subscribers::forget(&pool, &a.id).await.unwrap();
+    assert!(help::of_account(&pool, &a.id).await.unwrap().is_empty() && api::hooks(&pool, Some(&a.id)).await.unwrap().is_empty());
 });

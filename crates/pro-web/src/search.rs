@@ -55,7 +55,12 @@ const OWNER: &[(Screen, StaffRole)] = &[
     (("/owner/staff", "Staff", "team roles operators logins", "shield", "amber"), StaffRole::Support),
     (("/owner/activity", "Activity", "history audit log jobs failed webhooks events", "history", "slate"), StaffRole::Support),
     (("/owner/updates", "Updates", "version build release rollout upgrade vuuut platform", "upload", "blue"), StaffRole::Owner),
-    (("/owner/account", "Account", "your password profile", "person", "purple"), StaffRole::Support),
+    (("/owner/support", "Support", "help requests tickets questions customers answer", "help", "teal"), StaffRole::Support),
+    (("/owner/notices", "Notices", "announcement tell customers banner email news message", "bell", "amber"), StaffRole::Support),
+    (("/owner/status", "Status page", "incident outage maintenance down public", "bell", "amber"), StaffRole::Support),
+    (("/owner/notices/emails", "Automatic emails", "welcome trial renewal receipt first steps backup late", "mail", "blue"), StaffRole::Support),
+    (("/owner/api", "API", "keys tokens webhooks command line terminal curl", "code", "slate"), StaffRole::Owner),
+    (("/owner/account", "Account", "your password profile two-step passkey authenticator", "person", "purple"), StaffRole::Support),
 ];
 
 const CUSTOMER: &[Screen] = &[
@@ -66,7 +71,14 @@ const CUSTOMER: &[Screen] = &[
     ("/dashboard/dns-providers", "DNS hosts", "cloudflare hostinger token connect records", "dns", "amber"),
     ("/dashboard/usage", "Usage", "storage members emails traffic limits", "chart", "teal"),
     ("/dashboard/billing", "Billing", "plan payment invoice subscription card cancel upgrade", "billing", "green"),
-    ("/dashboard/account", "Account", "password email name profile sessions sign out", "person", "purple"),
+    ("/dashboard/team", "Team", "people invite roles developer viewer members", "people", "pink"),
+    ("/dashboard/support", "Support", "help contact question request answers", "help", "teal"),
+    ("/dashboard/support/new", "Write to us", "contact support question problem", "mail", "teal"),
+    ("/dashboard/api", "API", "keys tokens webhooks command line terminal curl", "code", "slate"),
+    ("/dashboard/accounts", "Switch account", "other accounts team working in", "swap", "slate"),
+    ("/dashboard/account/two-step", "Two-step sign-in", "authenticator app code passkey security", "shield", "green"),
+    ("/dashboard/account/export", "Download your data", "export gdpr", "download", "blue"),
+    ("/dashboard/account", "Account", "password email name profile sessions sign out passkey delete two-step", "person", "purple"),
 ];
 
 /// What else the parts of a site's page are called.
@@ -174,6 +186,7 @@ pub async fn owner(State(state): State<AppState>, headers: HeaderMap, Query(quer
             OWNER
                 .iter()
                 .filter(|(_, role)| member.can(*role))
+                .filter(|((path, _, _, _, _), _)| pro_core::Area::of(path).is_none_or(|a| member.sees(a)))
                 .filter(|((_, title, also, _, _), _)| !filter || all_in(&words, &format!("{title} {also}")))
                 .map(|((path, title, _, icon, tint), _)| Hit { path: path.to_string(), title: title.to_string(), detail: String::new(), icon, tint })
                 .collect()
@@ -199,6 +212,16 @@ pub async fn owner(State(state): State<AppState>, headers: HeaderMap, Query(quer
                         domains.push(d);
                     }
                 }
+            }
+            // Nothing out of a part that is closed for them.
+            if !member.sees(pro_core::Area::Sites) {
+                sites.clear();
+            }
+            if !member.sees(pro_core::Area::People) {
+                people.clear();
+            }
+            if !member.sees(pro_core::Area::Domains) {
+                domains.clear();
             }
             let one_word = view::urlencode(words.iter().max_by_key(|w| w.len()).map(String::as_str).unwrap_or(""));
             let parts = crate::owner_site::parts(&member);
@@ -232,11 +255,11 @@ pub async fn owner(State(state): State<AppState>, headers: HeaderMap, Query(quer
                 .collect();
             found.push_str(&group(&words, "Domains", domains, Some(format!("/owner/domains?q={one_word}"))));
             found.push_str(&group(&words, "Screens", screens(true), None));
-            found.push_str(&group(&words, "Settings", console::settings_hits(&words), Some(format!("/owner/settings?q={}", view::urlencode(&asked)))));
+            found.push_str(&group(&words, "Settings", if member.sees(pro_core::Area::Settings) { console::settings_hits(&words) } else { Vec::new() }, Some(format!("/owner/settings?q={}", view::urlencode(&asked)))));
             let themes = crate::own::themes(&state)
                 .await
                 .into_iter()
-                .filter(|t| all_in(&words, &format!("{} {} {} theme", t.name, t.slug, t.kind)))
+                .filter(|t| member.sees(pro_core::Area::Sites) && all_in(&words, &format!("{} {} {} theme", t.name, t.slug, t.kind)))
                 .map(|t| Hit { path: format!("/owner/mine/new?theme={}", view::urlencode(&t.slug)), title: t.name.clone(), detail: format!("{} theme, for a new site", t.kind), icon: "palette", tint: "amber" })
                 .collect();
             found.push_str(&group(&words, "Themes", themes, Some("/owner/themes".into())));
@@ -264,19 +287,25 @@ fn group_all(title: &str, hits: Vec<Hit>) -> String {
 pub async fn customer(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Response {
     let chrome = state.chrome(&headers);
     reply::or_page_or_signin("/dashboard/signin", &chrome, async {
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Look).await?;
         let asked = query.get("q").map(|q| q.trim()).unwrap_or("").chars().take(120).collect::<String>();
         let words = words(&asked);
         let screens = |filter: bool| -> Vec<Hit> {
             CUSTOMER
                 .iter()
+                .filter(|(path, _, _, _, _)| account.may(match *path {
+                    "/dashboard/new" | "/dashboard/new?start=bring" | "/dashboard/team" | "/dashboard/api" => pro_core::Need::Own,
+                    "/dashboard/billing" => pro_core::Need::Money,
+                    "/dashboard/dns-providers" => pro_core::Need::Work,
+                    _ => pro_core::Need::Look,
+                }))
                 .filter(|(_, title, also, _, _)| !filter || all_in(&words, &format!("{title} {also}")))
                 .map(|(path, title, _, icon, tint)| Hit { path: path.to_string(), title: title.to_string(), detail: String::new(), icon, tint })
                 .collect()
         };
         let mut found = String::new();
         if !words.is_empty() {
-            let sites = pro_db::tenants::list_for_account(&state.db, &account.id).await?;
+            let sites = account.sites(&state).await?;
             let mut hits = site_hits(&words, &sites, "/dashboard/sites", &crate::dashboard::PARTS);
             // With one site there is no need to name it.
             if let ([only], true) = (&sites[..], hits.is_empty()) {
@@ -290,7 +319,7 @@ pub async fn customer(State(state): State<AppState>, headers: HeaderMap, Query(q
             let domains = pro_db::domains::list_for_account(&state.db, &account.id)
                 .await?
                 .into_iter()
-                .filter(|d| all_in(&words, &d.domain.domain))
+                .filter(|d| account.sees(&d.domain.tenant_id) && all_in(&words, &d.domain.domain))
                 .map(|d| Hit { path: format!("/dashboard/domains/{}", d.domain.id), title: d.domain.domain.clone(), detail: d.tenant_name.clone(), icon: "globe", tint: "amber" })
                 .collect();
             found.push_str(&group(&words, "Domains", domains, Some("/dashboard/domains".into())));

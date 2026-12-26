@@ -17,6 +17,14 @@ pub const VERIFY_EMAIL: &str = "verify_email";
 pub const RESET_PASSWORD: &str = "reset_password";
 pub const STAFF_INVITE: &str = "staff_invite";
 pub const DOMAIN_CONNECT: &str = "domain_connect";
+/// The password was right and the second step is still to come.
+pub const SECOND_STEP: &str = "second_step";
+/// The question a passkey answers.
+pub const PASSKEY: &str = "passkey";
+pub const TEAM_INVITE: &str = "team_invite";
+pub const SITE_TRANSFER: &str = "site_transfer";
+/// Undo the deletion of an account.
+pub const KEEP_ACCOUNT: &str = "keep_account";
 
 /// How long each kind lasts.
 ///
@@ -27,10 +35,11 @@ pub const DOMAIN_CONNECT: &str = "domain_connect";
 /// friction with no security gain.
 pub fn ttl_hours(kind: &str) -> i64 {
     match kind {
-        DOMAIN_CONNECT => 1,
+        DOMAIN_CONNECT | SECOND_STEP | PASSKEY => 1,
         RESET_PASSWORD => 2,
         VERIFY_EMAIL => 72,
-        STAFF_INVITE => 168,
+        STAFF_INVITE | TEAM_INVITE | SITE_TRANSFER => 168,
+        KEEP_ACCOUNT => 30 * 24,
         _ => 24,
     }
 }
@@ -103,6 +112,38 @@ pub struct Claim {
     pub meta: Value,
 }
 
+/// What a token would authorise, without spending it.
+pub async fn peek(pool: &Db, kind: &str, token: &str) -> Result<Claim> {
+    let row = sqlx::query(
+        "SELECT subject_type, subject_id, meta FROM tokens \
+         WHERE token_hash = ? AND kind = ? AND used_at IS NULL AND expires_at > ?",
+    )
+    .bind(ids::sha256_hex(token))
+    .bind(kind)
+    .bind(now_iso())
+    .fetch_optional(pool)
+    .await
+    .db_err()?
+    .ok_or_else(|| ProError::BadRequest(expired_message(kind)))?;
+    Ok(Claim {
+        subject_type: row.get("subject_type"),
+        subject_id: row.get("subject_id"),
+        meta: serde_json::from_str(&row.get::<String, _>("meta")).unwrap_or(Value::Null),
+    })
+}
+
+/// Take back what was not used yet.
+pub async fn withdraw(pool: &Db, kind: &str, subject_type: &str, subject_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM tokens WHERE kind = ? AND subject_type = ? AND subject_id = ?")
+        .bind(kind)
+        .bind(subject_type)
+        .bind(subject_id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
 /// Spend a token, once.
 ///
 /// The `used_at IS NULL` in the WHERE clause is the whole mechanism: two
@@ -160,7 +201,8 @@ fn expired_message(kind: &str) -> String {
         VERIFY_EMAIL => "This confirmation link has expired or already been used. \
                          Please request a new one."
             .into(),
-        STAFF_INVITE => "This invitation has expired or already been accepted.".into(),
+        SECOND_STEP | PASSKEY => "That took too long. Please sign in again.".into(),
+        STAFF_INVITE | TEAM_INVITE | SITE_TRANSFER => "This invitation has expired or already been accepted.".into(),
         DOMAIN_CONNECT => "This DNS approval link has expired or already been used. Start setup again from your domain’s page.".into(),
         _ => "This link is no longer valid.".into(),
     }

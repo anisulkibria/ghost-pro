@@ -183,6 +183,16 @@ pub async fn forget(pool: &Db, account_id: &str) -> Result<()> {
         "DELETE FROM account_notes WHERE account_id = ?",
         "DELETE FROM sent_emails WHERE account_id = ?",
         "DELETE FROM theme_rights WHERE account_id = ?",
+        "DELETE FROM second_steps WHERE subject_type = 'account' AND subject_id = ?",
+        "DELETE FROM passkeys WHERE subject_type = 'account' AND subject_id = ?",
+        "DELETE FROM team WHERE account_id = ?",
+        "DELETE FROM team WHERE member_id = ?",
+        "DELETE FROM api_keys WHERE account_id = ?",
+        "DELETE FROM hooks WHERE account_id = ?",
+        // Its messages go along.
+        "DELETE FROM help_requests WHERE account_id = ?",
+        "DELETE FROM notice_reads WHERE account_id = ?",
+        "DELETE FROM notice_people WHERE account_id = ?",
         // The books stay, without a name.
         "UPDATE payments SET billed_to = NULL WHERE account_id = ?",
         // What happened stays; the details can hold names and addresses.

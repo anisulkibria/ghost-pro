@@ -451,6 +451,18 @@ pub async fn close_manual(pool: &Db, tenant_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A site is no longer what these subscriptions are for. They stay with the
+/// account that paid them.
+pub async fn let_go(pool: &Db, tenant_id: &str) -> Result<()> {
+    sqlx::query("UPDATE subscriptions SET tenant_id = NULL, updated_at = ? WHERE tenant_id = ? AND provider <> 'manual'")
+        .bind(now_iso())
+        .bind(tenant_id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
 /// End one trial, by its own id. `true` only for the call that ended it.
 ///
 /// By id because a platform-granted trial has no provider subscription id,

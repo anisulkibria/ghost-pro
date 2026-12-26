@@ -19,6 +19,8 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 const HOST: &str = "localhost:8080";
+/// The one script there is, on the pages that ask the browser for a passkey.
+const PASSKEYS: &str = r#"<script src="/assets/passkey.js" defer></script>"#;
 
 #[tokio::test]
 async fn old_console_urls_redirect_to_owner_without_losing_queries_or_post_methods() {
@@ -267,7 +269,7 @@ fn assert_m3_shell(body: &str, where_: &str) {
     assert!(body.contains(r#"class="page-head"#), "{where_}: no app bar");
     // The whole design system is script-free on purpose: these pages are
     // served under `default-src 'none'`, which would block one anyway.
-    assert!(!body.to_lowercase().contains("<script"), "{where_}: a script crept in");
+    assert!(!body.replace(PASSKEYS, "").to_lowercase().contains("<script"), "{where_}: a script crept in");
     // And the appearance switcher is there to switch with.
     assert!(body.contains(r#"action="/appearance""#), "{where_}: no appearance menu");
 }
@@ -918,7 +920,7 @@ async fn every_public_page_renders() {
         let (status, body) = get(&state, path, None).await;
         assert_eq!(status, StatusCode::OK, "{path} did not render");
         assert!(body.contains("--primary: #984059"), "{path}: no tonal palette");
-        assert!(!body.to_lowercase().contains("<script"), "{path}: a script crept in");
+        assert!(!body.replace(PASSKEYS, "").to_lowercase().contains("<script"), "{path}: a script crept in");
     }
 
     // The sales page shows the catalogue.

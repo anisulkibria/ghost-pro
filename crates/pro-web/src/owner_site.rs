@@ -285,6 +285,22 @@ pub fn deed(action: &str) -> String {
         "tenant.staging_pushed" => "Staging copy put live".into(),
         "tenant.staging_deleted" => "Staging copy deleted".into(),
         "tenant.security_changed" => "Security rules changed".into(),
+        "tenant.offered" => "Site offered to somebody else".into(),
+        "tenant.changed_hands" => "Site given to somebody else".into(),
+        "team.invited" => "Somebody invited to the team".into(),
+        "team.joined" => "Somebody joined the team".into(),
+        "team.left" => "Somebody left the team".into(),
+        "team.removed" => "Somebody removed from the team".into(),
+        "team.role_changed" => "Role in the team changed".into(),
+        "account.two_step_on" => "Two-step sign-in set up".into(),
+        "account.two_step_off" => "Two-step sign-in turned off".into(),
+        "account.two_step_reset" => "Two-step sign-in reset by staff".into(),
+        "help.asked" => "Asked for help".into(),
+        "help.answered" => "Support answered".into(),
+        "api.key_made" => "API key made".into(),
+        "api.key_removed" => "API key removed".into(),
+        "api.hook_added" => "Webhook added".into(),
+        "api.hook_removed" => "Webhook removed".into(),
         "tenant.exported" => "File made to take the site away".into(),
         a => {
             let rest = ["tenant.", "account.", "subscription."].iter().find_map(|p| a.strip_prefix(p)).unwrap_or(a);
@@ -339,7 +355,8 @@ async fn activity_part(state: &AppState, t: &Tenant) -> Result<String> {
                 }
                 names[id].clone()
             }
-            Some(("account", _)) => "The customer".into(),
+            Some(("account", id)) => if id == t.account_id { "The customer" } else { "Somebody in their team" }.into(),
+            Some(("key", _)) => "The API".into(),
             Some(("webhook", p)) => format!("Payment message from {p}"),
             _ => "Automatic".into(),
         };

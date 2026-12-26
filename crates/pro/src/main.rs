@@ -23,6 +23,7 @@
 //! Each tenant is an unmodified `vuuut` binary with its own directory,
 //! database and config. Nothing here links against the CMS.
 mod cli;
+mod remote;
 mod serve;
 
 use pro_core::{Config, ProError, Result};
@@ -74,6 +75,8 @@ async fn run(command: cli::Command) -> Result<()> {
         cli::Command::RestoreSites => cli::restore_sites().await,
         cli::Command::CreateStaff(args) => cli::create_staff(args).await,
         cli::Command::CopyDb(args) => cli::copy_db(args).await,
+        cli::Command::Sites(args) => remote::run(args).await,
+        cli::Command::ResetTwoStep(args) => cli::reset_two_step(args).await,
         cli::Command::Serve(role) => serve_platform(role).await,
     }
 }

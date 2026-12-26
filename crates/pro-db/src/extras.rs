@@ -160,6 +160,21 @@ pub async fn for_account(pool: &Db, id: &str) -> Result<Vec<SiteExtra>> {
     read(pool, "account_id = ?", id).await
 }
 
+/// A site goes to another account. What was given to it goes along, with the
+/// themes chosen for it; what the old owner paid for ends.
+pub async fn change_hands(pool: &Db, tenant_id: &str, account_id: &str) -> Result<()> {
+    sqlx::query("UPDATE site_extras SET status = 'canceled', past_due_since = NULL, updated_at = ? WHERE tenant_id = ? AND provider <> 'manual'")
+        .bind(now_iso())
+        .bind(tenant_id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    for sql in ["UPDATE site_extras SET account_id = ? WHERE tenant_id = ? AND provider = 'manual'", "UPDATE theme_rights SET account_id = ? WHERE tenant_id = ?"] {
+        sqlx::query(sql).bind(account_id).bind(tenant_id).execute(pool).await.db_err()?;
+    }
+    Ok(())
+}
+
 pub async fn all(pool: &Db) -> Result<Vec<SiteExtra>> {
     read(pool, "status <> ?", "").await
 }

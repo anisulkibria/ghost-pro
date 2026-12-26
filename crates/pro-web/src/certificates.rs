@@ -611,11 +611,11 @@ async fn record(state: &AppState, d: &Domain, actor: &str, action: &str, mut met
 
 async fn own_domain(state: &AppState, headers: &HeaderMap, id: &str) -> Result<(Domain, String)> {
     auth::require_same_origin(headers, &state.config.host())?;
-    let account = auth::account(state, headers).await?;
+    let account = auth::account(state, headers, pro_core::Need::Work).await?;
     let domain = pro_db::domains::get(&state.db, id).await?;
     // The same answer for somebody else's domain as for none.
     auth::owned_tenant(state, &account, &domain.tenant_id).await?;
-    Ok((domain, format!("account:{}", account.id)))
+    Ok((domain, account.actor()))
 }
 
 pub async fn customer_install(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {

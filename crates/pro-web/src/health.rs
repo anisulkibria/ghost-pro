@@ -120,7 +120,14 @@ pub async fn round(state: &AppState) -> Result<()> {
             continue;
         }
         let ok = got.is_some_and(|(status, _)| status < 500);
+        let before = state.tools.down.times(&t.id);
         state.tools.down.count(&t.id, ok);
+        // Twice, so that one slow answer is not news.
+        if !ok && before == 1 {
+            pro_db::api::raise(&state.db, "site.down", &t.id, &serde_json::Value::Null).await;
+        } else if ok && before >= 2 {
+            pro_db::api::raise(&state.db, "site.up", &t.id, &serde_json::Value::Null).await;
+        }
         pro_db::toolbox::count_check(&state.db, &t.id, ok).await?;
         if !t.is_staging() && looked.get(&t.id).is_none_or(|at| *at < old) {
             if let Err(e) = look(state, t, got).await {

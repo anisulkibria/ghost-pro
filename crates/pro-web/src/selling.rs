@@ -286,7 +286,7 @@ pub async fn buy_extra(State(state): State<AppState>, headers: HeaderMap, body: 
     let back = format!("/dashboard/billing?site={}", view::urlencode(&form.get("tenant_id")));
     reply::or_redirect(&back, &state.chrome(&headers), async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Money).await?;
         let tenant = auth::owned_tenant(&state, &account, &form.get("tenant_id")).await?;
         let live = state.live();
         let extra = live.extra(&form.get("extra")).filter(|e| !e.hidden && e.kind != Kind::Site && helps(live.plan_for(&tenant).as_ref(), e))
@@ -296,7 +296,7 @@ pub async fn buy_extra(State(state): State<AppState>, headers: HeaderMap, body: 
         }
         if live.billing_provider() == "none" {
             give(&state, &tenant, &extra.name, extra.kind, extra.adds(), &extra.slug).await?;
-            pro_db::audit::record(&state.db, &format!("account:{}", account.id), "extra.added", Some(&tenant.id), Some(&account.id), json!({"extra": extra.name})).await;
+            pro_db::audit::record(&state.db, &account.actor(), "extra.added", Some(&tenant.id), Some(&account.id), json!({"extra": extra.name})).await;
             return Ok(redirect_with(&back, Flash::ok(format!("{} is added.", extra.name))));
         }
         let paying = pro_db::subscriptions::for_tenant(&state.db, &tenant.id).await?.is_some_and(|s| s.is_entitled() && s.provider != "manual");
@@ -310,7 +310,7 @@ pub async fn buy_extra(State(state): State<AppState>, headers: HeaderMap, body: 
         }
         let done = format!("{back}&ok={}", view::urlencode("Thank you. The extra is added as soon as the payment is confirmed."));
         let started = checkout(&state, provider.as_ref(), Start { account: &account, tenant: &tenant, plan: &as_plan, coupon: "", trial_days: 0, done: &done, back: &back }).await?;
-        pro_db::audit::record(&state.db, &format!("account:{}", account.id), "checkout.started", Some(&tenant.id), Some(&account.id), json!({"plan": extra.name, "provider": provider.name()})).await;
+        pro_db::audit::record(&state.db, &account.actor(), "checkout.started", Some(&tenant.id), Some(&account.id), json!({"plan": extra.name, "provider": provider.name()})).await;
         Ok(reply::leave(&started.url))
     }.await)
 }
@@ -320,7 +320,7 @@ pub async fn cancel_extra(State(state): State<AppState>, headers: HeaderMap, Pat
     let mut back = "/dashboard/billing".to_string();
     let result = async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Money).await?;
         let mut row = pro_db::extras::get(&state.db, &id).await?;
         if row.account_id != account.id || row.is_given() || !row.is_on() {
             return Err(ProError::NotFound("No such extra.".into()));
@@ -337,7 +337,7 @@ pub async fn cancel_extra(State(state): State<AppState>, headers: HeaderMap, Pat
         }
         let row = pro_db::extras::save(&state.db, &row).await?;
         settle(&state, &row.tenant_id).await?;
-        pro_db::audit::record(&state.db, &format!("account:{}", account.id), "extra.cancelled", Some(&row.tenant_id), Some(&account.id), json!({"extra": row.name})).await;
+        pro_db::audit::record(&state.db, &account.actor(), "extra.cancelled", Some(&row.tenant_id), Some(&account.id), json!({"extra": row.name})).await;
         Ok(redirect_with(&back, Flash::ok(if at_the_end { format!("{} ends {}.", row.name, view::when(row.current_period_end.as_deref())) } else { format!("{} has ended.", row.name) })))
     }
     .await;

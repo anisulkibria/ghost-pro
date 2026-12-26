@@ -587,21 +587,32 @@ no site notices, and a broken build cannot reach more than one site.
 
 ## Phase 6: Accounts, support and API
 
-- [ ] 6.1 Two-step sign-in and passkeys. Required for staff.
-- [ ] 6.2 Teams: invite people to an account or to one site, with roles
+Built 2026-12-26. How to use it is in INSTALL.md, in the three sections from
+"Signing in, teams and staff" on.
+
+- [x] 6.1 Two-step sign-in and passkeys. Required for staff.
+  Authenticator app, ten recovery codes, passkeys (`pro_core::two_step`,
+  `pro_web::two_step`). The panels have one script now, `/assets/passkey.js`,
+  because a browser gives out a passkey to nothing else. An install on a local
+  address never requires it.
+- [x] 6.2 Teams: invite people to an account or to one site, with roles
   (owner, billing, developer, viewer). Transfer a site to someone else.
-- [ ] 6.3 Finer staff permissions than the three roles, and a reason asked for
-  when staff open a customer's site.
-- [ ] 6.4 Help requests from inside the panel, with the site's version, plan
+  Every customer handler names what it takes: `auth::account(…, Need::Work)`.
+- [x] 6.3 Finer staff permissions than the three roles, and a reason asked for
+  when staff open a customer's site. Seven areas, each open, look only or
+  closed, checked by address in `auth::area_gate`.
+- [x] 6.4 Help requests from inside the panel, with the site's version, plan
   and recent errors attached. Answers from the vuuut.com helpdesk shown
   first.
-- [ ] 6.5 Notices to all customers or a filtered group, and a public status
+- [x] 6.5 Notices to all customers or a filtered group, and a public status
   page.
-- [ ] 6.6 **API and command line:** create, back up, restart and update sites;
-  tokens with limited rights; webhooks for site events.
-- [ ] 6.7 Emails for the full life of a customer: welcome, first steps, trial
+- [x] 6.6 **API and command line:** create, back up, restart and update sites;
+  tokens with limited rights; webhooks for site events. One site can be brought
+  to the newest version on its own now, also with a button.
+- [x] 6.7 Emails for the full life of a customer: welcome, first steps, trial
   ending in advance, receipt, renewal notice, limit warnings, backup failed.
-- [ ] 6.8 Account deletion and data export by the customer.
+  Receipts only go out where the provider does not send its own (Stripe).
+- [x] 6.8 Account deletion and data export by the customer.
 
 ## Phase 7: Opening the doors
 
@@ -697,3 +708,11 @@ followed unless the user says otherwise.
   an extra, a theme from the shop, receipt, revenue, an app taken out of a plan,
   a slowed site. No real payment was made. It needs the CMS of the same day
   (`limitApps`). Not live. Next: phase 6.
+- 2026-12-26: phase 6 built and tested on SQLite and MySQL, and gone through in
+  Chrome with the real CMS: passkey and app sign-in, an invitation, a viewer's
+  account, a request with real answers from vuuut.com, staff opening a site with
+  a reason, a site given away, a notice, the status page, an account closed; and
+  the API, a webhook and `vuuut-pro site …` against a real site. No email was
+  really sent, passkeys were tried with Chrome's virtual device and not with a
+  phone, and nothing of it is live. On the live server, staff are asked to set
+  up two steps when they first sign in after the update. Next: phase 7.

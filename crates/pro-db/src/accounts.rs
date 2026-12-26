@@ -47,11 +47,12 @@ fn map(row: &AnyRow) -> Account {
         created_at: row.get("created_at"),
         last_login_at: row.get("last_login_at"),
         billing_details: row.get("billing_details"),
+        tips: row.get::<i64, _>("tips") != 0,
     }
 }
 
 const COLS: &str = "id, email, name, password_hash, status, email_verified_at, \
-                    billing_provider, billing_customer_id, created_at, last_login_at, billing_details";
+                    billing_provider, billing_customer_id, created_at, last_login_at, billing_details, tips";
 
 pub async fn create(
     pool: &Db,
@@ -148,6 +149,11 @@ pub async fn authenticate(pool: &Db, email: &str, password: &str) -> Result<Acco
 
     match found {
         Some(account) if ok => {
+            if account.status == "closing" {
+                return Err(ProError::Forbidden(
+                    "This account is being deleted. To keep it, use the link in the email we sent you, or write to us.".into(),
+                ));
+            }
             if !account.is_active() {
                 return Err(ProError::Forbidden(
                     "This account has been suspended. Please contact support.".into(),
@@ -265,6 +271,12 @@ pub async fn rename(pool: &Db, id: &str, name: &str) -> Result<()> {
         .execute(pool)
         .await
         .db_err()?;
+    Ok(())
+}
+
+/// Whether they want advice by email.
+pub async fn set_tips(pool: &Db, id: &str, on: bool) -> Result<()> {
+    sqlx::query("UPDATE accounts SET tips = ? WHERE id = ?").bind(i64::from(on)).bind(id).execute(pool).await.db_err()?;
     Ok(())
 }
 

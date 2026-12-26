@@ -31,6 +31,7 @@
 //! layers the operator's console changes on top, so switching payment
 //! provider does not mean a restart. Only [`models::StaffRole::Owner`] may
 //! change the settings that decide how money is taken.
+pub mod access;
 pub mod checkout;
 pub mod config;
 pub mod database;
@@ -42,7 +43,9 @@ pub mod owner;
 pub mod plans;
 pub mod secret_box;
 pub mod settings;
+pub mod two_step;
 
+pub use access::{Area, Level, Need, TeamRole};
 pub use config::Config;
 pub use database::{Engine, Target as DbTarget, TenantStore};
 pub use error::{DbErrorExt, ProError, Result};

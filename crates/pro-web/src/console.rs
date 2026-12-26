@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use pro_core::config::BILLING_PROVIDERS;
 use pro_core::settings::{Kind, SettingDef};
 use pro_core::{ProError, Result, Staff, StaffRole, TenantStatus};
-use pro_db::sessions::{self, Subject};
+use pro_db::sessions;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -48,27 +48,42 @@ pub(crate) enum Tab {
     Backups,
     /// Revenue, plans, extras, coupons.
     Money,
+    Support,
+    Notices,
+    Api,
     /// None of them: it is not a place.
     Search,
 }
 
-fn nav(active: Tab) -> Vec<NavItem> {
-    vec![
-        NavItem::new("Overview", "/owner/dashboard", "chart", "blue", active == Tab::Overview),
-        NavItem::new("Resources", "/owner/resources", "speed", "teal", active == Tab::Resources),
-        NavItem::new("My sites", "/owner/mine", "rocket", "pink", active == Tab::Mine),
-        NavItem::new("Customer sites", "/owner/sites", "sites", "green", active == Tab::Sites),
-        NavItem::new("Subscribers", "/owner/customers", "people", "purple", active == Tab::Customers),
-        NavItem::new("Revenue", "/owner/revenue", "billing", "green", active == Tab::Money),
-        NavItem::new("Domains", "/owner/domains", "globe", "blue", active == Tab::Domains),
-        NavItem::new("Backups", "/owner/backups", "archive", "green", active == Tab::Backups),
-        NavItem::new("Themes", "/owner/themes", "palette", "amber", active == Tab::Themes),
-        NavItem::new("Settings", "/owner/settings", "settings", "pink", active == Tab::Settings),
-        NavItem::new("Staff", "/owner/staff", "shield", "amber", active == Tab::Staff),
-        NavItem::new("Activity", "/owner/activity", "history", "slate", active == Tab::Activity),
-        NavItem::new("Updates", "/owner/updates", "upload", "blue", active == Tab::Updates),
-        NavItem::new("Account", "/owner/account", "person", "purple", active == Tab::Account),
+/// The rail, without what is closed for this person.
+fn nav(active: Tab, member: &Staff) -> Vec<NavItem> {
+    use pro_core::Area;
+    let item = |area: Option<Area>, label, path: &str, icon, tint, tab: Tab| {
+        area.is_none_or(|a| member.sees(a)).then(|| NavItem::new(label, path, icon, tint, active == tab))
+    };
+    [
+        item(None, "Overview", "/owner/dashboard", "chart", "blue", Tab::Overview),
+        item(None, "Resources", "/owner/resources", "speed", "teal", Tab::Resources),
+        item(Some(Area::Sites), "My sites", "/owner/mine", "rocket", "pink", Tab::Mine),
+        item(Some(Area::Sites), "Customer sites", "/owner/sites", "sites", "green", Tab::Sites),
+        item(Some(Area::People), "Subscribers", "/owner/customers", "people", "purple", Tab::Customers),
+        item(Some(Area::Help), "Support", "/owner/support", "help", "teal", Tab::Support),
+        item(Some(Area::Help), "Notices", "/owner/notices", "bell", "amber", Tab::Notices),
+        item(Some(Area::Money), "Revenue", "/owner/revenue", "billing", "green", Tab::Money),
+        item(Some(Area::Domains), "Domains", "/owner/domains", "globe", "blue", Tab::Domains),
+        item(Some(Area::Backups), "Backups", "/owner/backups", "archive", "green", Tab::Backups),
+        item(Some(Area::Sites), "Themes", "/owner/themes", "palette", "amber", Tab::Themes),
+        item(Some(Area::Settings), "Settings", "/owner/settings", "settings", "pink", Tab::Settings),
+        item(None, "Staff", "/owner/staff", "shield", "amber", Tab::Staff),
+        item(None, "Activity", "/owner/activity", "history", "slate", Tab::Activity),
+        // Its keys reach every site, so they are an owner's to make.
+        item(Some(Area::Settings), "API", "/owner/api", "code", "slate", Tab::Api).filter(|_| member.can(StaffRole::Owner)),
+        item(Some(Area::Settings), "Updates", "/owner/updates", "upload", "blue", Tab::Updates),
+        item(None, "Account", "/owner/account", "person", "purple", Tab::Account),
     ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The console shell.
@@ -82,13 +97,25 @@ pub(crate) fn shell(
     body: &str,
 ) -> Response {
     let platform = state.platform_name();
-    let nav = nav(tab);
+    let nav = nav(tab, member);
     let who = Who {
         name: member.name.clone(),
         detail: member.role.label().to_string(),
         href: Some("/owner/account".into()),
         signout: "/owner/signout".into(),
     };
+    let area = match tab {
+        Tab::Mine | Tab::Sites | Tab::Themes => Some(pro_core::Area::Sites),
+        Tab::Customers => Some(pro_core::Area::People),
+        Tab::Money => Some(pro_core::Area::Money),
+        Tab::Domains => Some(pro_core::Area::Domains),
+        Tab::Backups => Some(pro_core::Area::Backups),
+        Tab::Support | Tab::Notices => Some(pro_core::Area::Help),
+        Tab::Settings | Tab::Updates | Tab::Api => Some(pro_core::Area::Settings),
+        _ => None,
+    };
+    let frozen = area.filter(|a| member.level(*a) < pro_core::Level::Change).map(|_| view::freeze(body));
+    let body = frozen.as_deref().unwrap_or(body);
     reply::html(view::page(Page {
         title,
         platform: &platform,
@@ -115,13 +142,13 @@ pub async fn signin_form(
     let card = view::form(
         "/owner/signin",
         &format!(
-            r#"{email}{password}<button class="btn" type="submit">{lock} Sign in</button>"#,
+            r#"{email}{password}<button class="btn block" type="submit">{lock} Sign in</button>"#,
             email = view::field("email", "Email", "email", "", None, true),
             password = view::field("password", "Password", "password", "", None, true),
             lock = view::svg("lock"),
         ),
-    );
-    reply::html(view::auth_page(
+    ) + &crate::two_step::sign_in_button(crate::here::Side::Owner, false);
+    reply::with_passkeys(view::auth_page(
         "Operator sign in",
         &format!("{} Console", state.platform_name()),
         auth::theme(&headers),
@@ -164,29 +191,7 @@ pub async fn signin(
                 return Err(e);
             }
         };
-        let ip = client.ip_string();
-        let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
-        let token =
-            sessions::create(&state.db, Subject::Staff, &member.id, ip.as_deref(), user_agent)
-                .await?;
-
-        pro_db::audit::record(
-            &state.db,
-            &format!("staff:{}", member.id),
-            "staff.signed_in",
-            None,
-            None,
-            serde_json::json!({"ip": ip}),
-        )
-        .await;
-
-        let cookie = auth::set_cookie(
-            sessions::staff_cookie_name(state.secure_cookies()),
-            &token,
-            state.secure_cookies(),
-            sessions::STAFF_TTL_DAYS,
-        );
-        Ok(redirect_with_cookie("/owner/dashboard", &cookie))
+        crate::two_step::after_password(&state, &headers, client, crate::here::Side::Owner, &member.id).await
     }.await)
 }
 
@@ -245,6 +250,7 @@ async fn overview_inner(
 
     // The one number an operator checks first.
     let monthly = crate::revenue::monthly(state).await?;
+    let money = member.sees(pro_core::Area::Money);
 
     let jobs = pro_db::jobs::count_by_status(&state.db).await?;
     let failed_jobs =
@@ -327,6 +333,12 @@ notification is refused and paid sites stay closed.
             reason = esc(&reason),
         ));
     }
+    if member.sees(pro_core::Area::Help) {
+        let open = pro_db::help::counts(&state.db).await?.get("open").copied().unwrap_or(0);
+        if open > 0 {
+            warnings.push(format!(r#"{open} request{} from customers wait{} for an answer. <a href="/owner/support">Answer</a>"#, if open == 1 { "" } else { "s" }, if open == 1 { "s" } else { "" }));
+        }
+    }
     if let Some(trouble) = crate::offsite::trouble(state).await? {
         warnings.push(format!(r#"{} <a href="/owner/backups">Connect storage</a>"#, esc(&trouble)));
     }
@@ -351,11 +363,13 @@ notification is refused and paid sites stay closed.
         Some(&format!("of {} sites", view::number(count("active") + count("suspended") + mine as i64))),
     ));
     body.push_str(&view::metric("Subscribers", &view::number(accounts), None));
-    body.push_str(&view::metric(
-        "Every month",
-        &if monthly.is_empty() { "$0".to_string() } else { crate::subscribers::amounts(&monthly) },
-        Some("from paid subscriptions"),
-    ));
+    if money {
+        body.push_str(&view::metric(
+            "Every month",
+            &if monthly.is_empty() { "$0".to_string() } else { crate::subscribers::amounts(&monthly) },
+            Some("from paid subscriptions"),
+        ));
+    }
     body.push_str("</div>");
 
     body.push_str(&view::section("Across all sites"));
@@ -374,6 +388,7 @@ notification is refused and paid sites stay closed.
     ));
     body.push_str("</div>");
 
+    if money {
     body.push_str(&view::section("Billing"));
     body.push_str(&view::rows(&view::row(
         "billing",
@@ -394,6 +409,7 @@ notification is refused and paid sites stay closed.
         ),
         r#"<a class="btn outlined small" href="/owner/settings">Settings</a>"#,
     )));
+    }
 
     Ok(shell(
         state,
@@ -805,6 +821,7 @@ const SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection { slug: "themes", title: "Theme shop", group: "Theme shop", icon: "palette", tint: "purple", summary: "Where bought themes are looked up" },
     SettingsSection { slug: "email", title: "Email", group: "Mail", icon: "mail", tint: "blue", summary: "Transactional email, Amazon SES, Mailgun, usage limits" },
     SettingsSection { slug: "demos", title: "Theme demos", group: "Demos", icon: "palette", tint: "amber", summary: "Address, visitor sign-in, strip with the price, daily reset" },
+    SettingsSection { slug: "support", title: "Support", group: "Support", icon: "help", tint: "teal", summary: "Where answers are looked up, who is told about new requests" },
     SettingsSection { slug: "backups", title: "Backups", group: "Backups", icon: "archive", tint: "green", summary: "Encrypted copies away from this server, Cloudflare R2 and other S3 storage" },
     SettingsSection { slug: "alerts", title: "Alerts", group: "Alerts", icon: "warn", tint: "red", summary: "Email addresses, limits for disk and memory" },
     SettingsSection { slug: "ssl", title: "SSL", group: "SSL", icon: "lock", tint: "teal", summary: "Wildcard certificate for site addresses" },
@@ -1395,6 +1412,7 @@ async fn staff_inner(
     let member = auth::staff(state, headers).await?;
     let all = pro_db::staff::list(&state.db).await?;
     let is_owner = member.can(StaffRole::Owner);
+    let safe = pro_db::second_steps::who_has(&state.db, pro_db::sessions::Subject::Staff).await?;
 
     let rows: String = all
         .iter()
@@ -1427,8 +1445,14 @@ async fn staff_inner(
 
             format!(
                 r#"<tr><td><span class="lead">{name}</span><span class="sub">{email}</span></td>
-<td>{role}</td><td>{status}</td><td class="muted">{seen}</td>
+<td>{role}{closed}</td><td>{status}</td><td>{steps}</td><td class="muted">{seen}</td>
 <td class="end">{toggle}</td></tr>"#,
+                closed = {
+                    let less: Vec<String> = pro_core::Area::ALL.iter().filter(|a| s.level(**a) != pro_core::Level::Change)
+                        .map(|a| format!("{}: {}", a.label(), s.level(*a).label().to_lowercase())).collect();
+                    if less.is_empty() { String::new() } else { format!(r#"<span class="sub">{}</span>"#, esc(&less.join(". "))) }
+                },
+                steps = if safe.contains(&s.id) { view::status_pill("Two steps", PillKind::Ok) } else { view::status_pill("Password only", PillKind::Warn) },
                 name = esc(&s.name),
                 email = esc(&s.email),
                 role = role_cell,
@@ -1439,7 +1463,14 @@ async fn staff_inner(
                 },
                 seen = esc(&view::when(s.last_login_at.as_deref())),
                 toggle = if is_owner && s.id != member.id {
-                    view::action_button(
+                    let mut more = String::new();
+                    if s.role != StaffRole::Owner {
+                        more.push_str(&format!(r#"<a class="btn text small" href="/owner/staff/{}">What they see</a>"#, attr(&s.id)));
+                    }
+                    if safe.contains(&s.id) {
+                        more.push_str(&view::action_button(&format!("/owner/staff/{}/two-step", s.id), "Reset two steps", "text small", Some("Reset their two-step sign-in?|For somebody who lost their phone. Make sure it is them: call them, do not answer an email.")));
+                    }
+                    more + &view::action_button(
                         &format!("/owner/staff/{}/toggle", s.id),
                         if s.is_active() { "Disable" } else { "Enable" },
                         if s.is_active() { "text danger small" } else { "text small" },
@@ -1498,7 +1529,7 @@ async fn staff_inner(
             ""
         ),
         table = view::table(
-            &["Name", "Role", "Status", "Last sign-in", "end:"],
+            &["Name", "Role", "Status", "", "Last sign-in", "end:"],
             &rows
         ),
         invite = invite,
@@ -1595,6 +1626,57 @@ pub async fn set_staff_role(
     }.await)
 }
 
+/// `GET /owner/staff/{id}`: the parts of the console open to somebody.
+pub async fn staff_areas(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_page_or_signin("/owner/signin", &chrome, async {
+        let member = auth::staff_with(&state, &headers, StaffRole::Owner).await?;
+        let s = pro_db::staff::get(&state.db, &id).await?;
+        if s.role == StaffRole::Owner {
+            return Err(ProError::BadRequest("An owner sees everything.".into()));
+        }
+        let areas: String = pro_core::Area::ALL.iter().map(|a| {
+            let options: String = pro_core::Level::ALL.iter().map(|l| format!(r#"<option value="{}"{}>{}</option>"#, l.as_str(), view::flag("selected", s.level(*a) == *l), l.label())).collect();
+            view::select(a.key(), a.label(), &options, None, false)
+        }).collect();
+        let body = format!(
+            r#"{}<form method="post" action="/owner/staff/{}"><div class="card padded"><p class="hint" style="margin-bottom:16px">“As their role” is what every {} may do. Closed parts are not in their menu, and their addresses do not open.</p><div class="grid2">{areas}</div><button class="btn" type="submit">Save</button></div></form>"#,
+            view::page_head(&s.name, &format!("What {} can open in the console.", esc(&s.email)), r#"<a class="btn text" href="/owner/staff">Back</a>"#),
+            attr(&s.id), esc(&s.role.label().to_lowercase()),
+        );
+        Ok(shell(&state, chrome.theme, &s.name, Tab::Staff, &member, Flash::from_query(&query).as_ref(), &body))
+    }.await)
+}
+
+/// `POST /owner/staff/{id}`.
+pub async fn save_staff_areas(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Form(form): Form<HashMap<String, String>>) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect(&format!("/owner/staff/{id}"), &chrome, async {
+        auth::require_same_origin(&headers, &state.config.host())?;
+        let member = auth::staff_with(&state, &headers, StaffRole::Owner).await?;
+        let s = pro_db::staff::get(&state.db, &id).await?;
+        let areas = pro_core::Area::ALL.into_iter().filter_map(|a| Some((a, pro_core::Level::parse(form.get(a.key())?)?))).filter(|(_, l)| *l != pro_core::Level::Change).collect();
+        pro_db::staff::set_areas(&state.db, &s.id, &areas).await?;
+        pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "staff.areas_changed", None, None, serde_json::json!({"staff": s.id, "areas": areas.iter().map(|(a, l)| (a.key(), l.as_str())).collect::<HashMap<_, _>>()})).await;
+        Ok(redirect_with("/owner/staff", Flash::ok(format!("Saved for {}.", s.name))))
+    }.await)
+}
+
+/// `POST /owner/staff/{id}/two-step`.
+pub async fn reset_staff_steps(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect("/owner/staff", &chrome, async {
+        auth::require_same_origin(&headers, &state.config.host())?;
+        let member = auth::staff_with(&state, &headers, StaffRole::Owner).await?;
+        if id == member.id {
+            return Err(ProError::BadRequest("Change your own under Account.".into()));
+        }
+        let s = pro_db::staff::get(&state.db, &id).await?;
+        crate::two_step::reset(&state, crate::here::Side::Owner, &s.id, &format!("staff:{}", member.id)).await?;
+        Ok(redirect_with("/owner/staff", Flash::ok(format!("{} signs in with a password alone now, and sets two steps up again.", s.name))))
+    }.await)
+}
+
 pub async fn toggle_staff(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1660,7 +1742,8 @@ async fn account_inner(
     };
     let body = format!(
         r#"{head}{section_you}<div class="card rows">{name}{email}{role}</div>
-{section_password}<div class="card padded">{password}</div>"#,
+{two_step}{section_password}<div class="card padded">{password}</div>"#,
+        two_step = crate::two_step::section(state, crate::here::Side::Owner, &member.id).await?,
         head = view::page_head("Your account", "Your own console login.", ""),
         section_you = view::section("Your details"),
         name = fact("people", "purple", "Name", &member.name),
@@ -1694,7 +1777,7 @@ async fn account_inner(
         ),
     );
 
-    Ok(shell(
+    Ok(reply::may_use_passkeys(shell(
         state,
         theme,
         "Your account",
@@ -1702,7 +1785,7 @@ async fn account_inner(
         &member,
         Flash::from_query(query).as_ref(),
         &body,
-    ))
+    )))
 }
 
 /// Lenient in the extractor, strict in the handler: a missing field is a

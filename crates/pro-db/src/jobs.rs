@@ -148,7 +148,8 @@ pub async fn cancel(pool: &Db, kind: &str) -> Result<u64> {
 /// hold up somebody else's backup.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Lane {
-    /// Checking domains: many, quick, and now and then very slow.
+    /// Checking domains and telling other servers: many, quick, and now and
+    /// then very slow.
     Dns,
     /// Everything else.
     Work,
@@ -170,9 +171,9 @@ pub async fn claim(pool: &Db, lane: Lane) -> Result<Option<Job>> {
 
     let now = now_iso();
     let which = match lane {
-        Lane::Dns => "kind = 'verify_domain'",
+        Lane::Dns => "kind IN ('verify_domain', 'send_hook')",
         Lane::Work => {
-            "kind <> 'verify_domain' AND (tenant_id IS NULL OR tenant_id NOT IN (\
+            "kind NOT IN ('verify_domain', 'send_hook') AND (tenant_id IS NULL OR tenant_id NOT IN (\
                 SELECT r.tenant_id FROM jobs r WHERE r.status = 'running' \
                   AND r.kind <> 'verify_domain' AND r.tenant_id IS NOT NULL))"
         }

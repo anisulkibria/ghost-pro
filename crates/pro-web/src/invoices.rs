@@ -111,11 +111,11 @@ async fn find(state: &AppState, headers: &HeaderMap, side: Side, id: &str) -> Re
             pro_db::accounts::get(&state.db, &p.account_id).await?
         }
         Side::Customer => {
-            let account = auth::account(state, headers).await?;
+            let account = auth::account(state, headers, pro_core::Need::Money).await?;
             if account.id != p.account_id {
                 return Err(ProError::NotFound("No such payment.".into()));
             }
-            account
+            account.account
         }
     };
     Ok((account, p))
@@ -173,7 +173,7 @@ pub async fn save_details(State(state): State<AppState>, headers: HeaderMap, bod
     let back = "/dashboard/billing";
     reply::or_redirect(back, &state.chrome(&headers), async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Money).await?;
         let form = Fields::parse(&body);
         let line = |k: &str, most: usize| form.get(k).chars().filter(|c| !c.is_control()).take(most).collect::<String>();
         let to = BilledTo {
@@ -184,7 +184,7 @@ pub async fn save_details(State(state): State<AppState>, headers: HeaderMap, bod
             tax_id: line("tax_id", 60),
         };
         pro_db::accounts::set_billed_to(&state.db, &account.id, &to).await?;
-        pro_db::audit::record(&state.db, &format!("account:{}", account.id), "account.billing_details", None, Some(&account.id), json!({})).await;
+        pro_db::audit::record(&state.db, &account.actor(), "account.billing_details", None, Some(&account.id), json!({})).await;
         Ok(redirect_with(back, Flash::ok("Saved.")))
     }.await)
 }

@@ -183,9 +183,8 @@ async fn tell(state: &AppState, t: &Tenant, title: &str, body: &str, kind: Kind)
     let account = pro_db::accounts::get(&state.db, &t.account_id).await?;
     let more = offer(&state.live(), t, kind);
     let paragraphs = [body, more.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>();
-    state
-        .notify(pro_mail::templates::about_a_site(&state.platform_name(), &account.email, &account.name, title, &paragraphs, "See your plan", &state.url(&format!("/dashboard/billing?site={}", t.id))))
-        .await;
+    let message = pro_mail::templates::about_a_site(&state.platform_name(), &account.email, &account.name, title, &paragraphs, "See your plan", &state.url(&format!("/dashboard/billing?site={}", t.id)));
+    crate::lifecycle::send(state, "limits", message).await;
     Ok(())
 }
 

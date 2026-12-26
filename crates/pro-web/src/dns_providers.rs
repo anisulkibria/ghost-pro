@@ -83,7 +83,7 @@ pub(crate) async fn stored(
 /// Check credentials with the provider and keep them on the account.
 pub(crate) async fn connect(
     state: &AppState,
-    account: &Account,
+    account: &crate::auth::Acting,
     provider: Provider,
     form: &HashMap<String, String>,
 ) -> Result<Vec<String>> {
@@ -104,7 +104,7 @@ pub(crate) async fn connect(
     .await?;
     pro_db::audit::record(
         &state.db,
-        &format!("account:{}", account.id),
+        &account.actor(),
         "dns_provider.connected",
         None,
         Some(&account.id),
@@ -148,7 +148,7 @@ impl AutoSetup {
 /// Publish `domain`'s records with the account's stored credentials for its
 /// DNS host, if there are any. Used right after a domain is added, and by
 /// the one-click button on the domain page.
-pub(crate) async fn auto_setup(state: &AppState, account: &Account, domain: &Domain) -> AutoSetup {
+pub(crate) async fn auto_setup(state: &AppState, account: &crate::auth::Acting, domain: &Domain) -> AutoSetup {
     if domain.kind != DomainKind::Custom || domain.status == DomainStatus::Active {
         return AutoSetup::NotConnected;
     }
@@ -244,7 +244,8 @@ pub async fn page(
         "/dashboard/signin",
         &chrome,
         async {
-            let account = auth::account(&state, &headers).await?;
+            let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
+        account.whole()?;
             let body = page_body(&state, &account).await?;
             Ok(crate::dashboard::shell(
                 &state,
@@ -424,7 +425,8 @@ pub async fn save(
     let chrome = state.chrome(&headers);
     reply::or_redirect(PAGE, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
+        account.whole()?;
         let provider = form
             .get("provider")
             .and_then(|slug| Provider::from_slug(slug))
@@ -449,14 +451,15 @@ pub async fn remove(
     let chrome = state.chrome(&headers);
     reply::or_redirect(PAGE, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
+        account.whole()?;
         let provider = Provider::from_slug(&slug).ok_or_else(|| ProError::NotFound("No such provider.".into()))?;
         if !pro_db::dns_providers::remove(&state.db, &account.id, provider.slug()).await? {
             return Err(ProError::NotFound(format!("{} is not connected.", provider.name())));
         }
         pro_db::audit::record(
             &state.db,
-            &format!("account:{}", account.id),
+            &account.actor(),
             "dns_provider.disconnected",
             None,
             Some(&account.id),

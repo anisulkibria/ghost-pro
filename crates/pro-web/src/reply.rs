@@ -103,6 +103,27 @@ fn harden_landing(headers: &mut HeaderMap) {
     headers.insert("referrer-policy", HeaderValue::from_static("strict-origin-when-cross-origin"));
 }
 
+/// A page that may ask the browser for a passkey: our one script, and nothing
+/// else on top of the usual.
+pub fn with_passkeys(body: String) -> Response {
+    may_use_passkeys(html(body))
+}
+
+pub fn may_use_passkeys(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'none'; \
+             script-src 'self'; connect-src 'self'; \
+             style-src 'unsafe-inline' https://fonts.googleapis.com; \
+             font-src https://fonts.gstatic.com; \
+             img-src 'self' data:; \
+             form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    response
+}
+
 /// The page Paddle's own script opens its payment window over. Only this one
 /// may run it.
 pub fn paddle(body: String) -> Response {

@@ -697,9 +697,10 @@ async fn customer_list_inner(
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> Result<Response> {
-    let account = auth::account(state, headers).await?;
-    let listings = pro_db::domains::list_for_account(&state.db, &account.id).await?;
-    let tenants = pro_db::tenants::list_for_account(&state.db, &account.id).await?;
+    let account = auth::account(state, headers, pro_core::Need::Look).await?;
+    let mut listings = pro_db::domains::list_for_account(&state.db, &account.id).await?;
+    listings.retain(|l| account.sees(&l.domain.tenant_id));
+    let tenants = account.sites(state).await?;
     let live = state.live();
     let panel = Panel::Customer;
 
@@ -822,7 +823,7 @@ pub async fn customer_connect(
     reply::or_redirect("/dashboard/domains", &chrome, async {
         let added =
             crate::dashboard::add_domain_inner(&state, &headers, &form.site, &form.domain).await?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let outcome = crate::dns_providers::auto_setup(&state, &account, &added).await;
         Ok(redirect_with(&format!("/dashboard/domains/{}", added.id), outcome.flash(&added.domain)))
     }.await)
@@ -839,7 +840,7 @@ pub async fn customer_detail(
         "/dashboard/signin",
         &chrome,
         async {
-            let account = auth::account(&state, &headers).await?;
+            let account = auth::account(&state, &headers, pro_core::Need::Look).await?;
             let listing = customer_domain(&state, &account, &id).await?;
             render_customer_domain(
                 &state,
@@ -857,20 +858,21 @@ pub async fn customer_detail(
 
 async fn customer_domain(
     state: &AppState,
-    account: &pro_core::Account,
+    account: &auth::Acting,
     id: &str,
 ) -> Result<DomainListing> {
     let listing = pro_db::domains::listing(&state.db, id).await?;
     if listing.account_id != account.id {
         return Err(ProError::NotFound("No such domain.".into()));
     }
+    account.check_site(&listing.domain.tenant_id)?;
     Ok(listing)
 }
 
 async fn render_customer_domain(
     state: &AppState,
     theme: Theme,
-    account: &pro_core::Account,
+    account: &auth::Acting,
     listing: &DomainListing,
     setup: DnsSetup<'_>,
     flash: Option<&Flash>,
@@ -909,7 +911,7 @@ pub async fn customer_dns_setup(
         if start_approval {
             auth::require_same_origin(&headers, &state.config.host())?;
         }
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let listing = customer_domain(&state, &account, &id).await?;
         let domain = &listing.domain;
         if domain.kind != DomainKind::Custom || domain.status == DomainStatus::Active {
@@ -987,7 +989,7 @@ pub async fn customer_dns_apply(
     let setup = format!("{back}/dns/setup");
     reply::or_redirect(&setup, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let listing = customer_domain(&state, &account, &id).await?;
         let domain = &listing.domain;
         if domain.kind != DomainKind::Custom || domain.status == DomainStatus::Active {
@@ -1063,7 +1065,7 @@ pub async fn customer_dns_finished(
     let chrome = state.chrome(&headers);
     let back = Panel::Customer.domain_href(&id);
     reply::or_redirect(&back, &chrome, async {
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let listing = customer_domain(&state, &account, &id).await?;
         if listing.domain.kind != DomainKind::Custom {
             return Err(ProError::NotFound("No such custom domain.".into()));

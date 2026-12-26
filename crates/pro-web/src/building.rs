@@ -127,7 +127,7 @@ pub struct Start {
 }
 
 /// The part of the new-site form that depends on what the site starts with.
-pub async fn start_part(state: &AppState, account: &Account, query: &HashMap<String, String>) -> Result<Start> {
+pub async fn start_part(state: &AppState, account: &auth::Acting, query: &HashMap<String, String>) -> Result<Start> {
     let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
     let key = if !get("backup").is_empty() { "backup" } else { get("start") };
     let start = |fields: String, whole: bool| Start { key: key.to_string(), fields, whole, upload_first: false };
@@ -217,14 +217,14 @@ pub async fn upload(side: Side, State(state): State<AppState>, headers: HeaderMa
                 ("house".to_string(), u64::MAX)
             }
             Side::Customer => {
-                let account = auth::account(&state, &headers).await?;
+                let account = auth::account(&state, &headers, pro_core::Need::Own).await?;
                 let live = state.live();
                 if live.require_email_verification() && !account.is_verified() {
                     return Err(ProError::Forbidden("Please confirm your email address first.".into()));
                 }
                 // Nothing larger than the roomiest plan could hold.
                 let most = live.purchasable_plans().iter().map(|p| p.max_storage_bytes.unwrap_or(50 << 30)).max().unwrap_or(0);
-                (account.id, most.clamp(0, 50 << 30) as u64)
+                (account.id.clone(), most.clamp(0, 50 << 30) as u64)
             }
         };
         let dir = pro_provision::build::uploads(&state.config);
@@ -311,7 +311,7 @@ pub async fn forget_uploads(state: &AppState) {
 
 /// What a customer's form asks for. `None` for an empty site, which is made
 /// at once.
-pub async fn wanted(state: &AppState, account: &Account, form: &Fields) -> Result<Option<(Content, String, String)>> {
+pub async fn wanted(state: &AppState, account: &auth::Acting, form: &Fields) -> Result<Option<(Content, String, String)>> {
     let own_site = |id: String| async move {
         let source = auth::owned_tenant(state, account, &id).await?;
         if source.status != TenantStatus::Active {

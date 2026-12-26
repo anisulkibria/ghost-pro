@@ -6,7 +6,7 @@
 use axum::extract::{Form, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use pro_core::{Account, ProError, Result};
+use pro_core::{ProError, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -14,33 +14,7 @@ use crate::auth;
 use crate::dashboard::{self, Tab};
 use crate::reply::{self, redirect_with};
 use crate::state::AppState;
-use crate::view::{self, esc, Flash, Page, Theme};
-
-fn shell(
-    state: &AppState,
-    theme: Theme,
-    title: &str,
-    tab: Tab,
-    account: &Account,
-    flash: Option<&Flash>,
-    body: &str,
-) -> Response {
-    let platform = state.platform_name();
-    let nav = dashboard::nav(tab);
-    let who = dashboard::who(account);
-    reply::html(view::page(Page {
-        title,
-        platform: &platform,
-        tag: None,
-        brand_href: "/dashboard",
-        search: Some("/dashboard/search"),
-        nav: &nav,
-        who: Some(&who),
-        flash,
-        theme,
-        body,
-    }))
-}
+use crate::view::{self, esc, Flash, Theme};
 
 // ---------------------------------------------------------------------------
 // Billing
@@ -65,7 +39,7 @@ async fn billing_inner(
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> Result<Response> {
-    let account = auth::account(state, headers).await?;
+    let account = auth::account(state, headers, pro_core::Need::Money).await?;
     let live = state.live();
     let tenants = pro_db::tenants::list_for_account(&state.db, &account.id).await?;
     let subscriptions = pro_db::subscriptions::list_for_account(&state.db, &account.id).await?;
@@ -345,7 +319,7 @@ async fn billing_inner(
         body.push_str(&crate::invoices::details_form(&account));
     }
 
-    Ok(shell(
+    Ok(dashboard::shell(
         state,
         theme,
         "Billing",
@@ -394,7 +368,7 @@ async fn change_plan_inner(
     form: ChangePlanForm,
 ) -> Result<Response> {
     auth::require_same_origin(headers, &state.config.host())?;
-    let account = auth::account(state, headers).await?;
+    let account = auth::account(state, headers, pro_core::Need::Money).await?;
     let tenant = auth::owned_tenant(state, &account, &form.tenant_id).await?;
     let live = state.live();
 
@@ -427,7 +401,7 @@ async fn change_plan_inner(
             .await?;
         pro_db::audit::record(
             &state.db,
-            &format!("account:{}", account.id),
+            &account.actor(),
             "tenant.plan_changed",
             Some(&tenant.id),
             Some(&account.id),
@@ -463,7 +437,7 @@ async fn change_plan_inner(
             provider.change_plan(&existing, &plan).await?;
             pro_db::audit::record(
                 &state.db,
-                &format!("account:{}", account.id),
+                &account.actor(),
                 "subscription.plan_changed",
                 Some(&tenant.id),
                 Some(&account.id),
@@ -490,7 +464,7 @@ async fn change_plan_inner(
 
     pro_db::audit::record(
         &state.db,
-        &format!("account:{}", account.id),
+        &account.actor(),
         "checkout.started",
         Some(&tenant.id),
         Some(&account.id),
@@ -510,7 +484,7 @@ pub async fn manage_subscription(
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard/billing", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Money).await?;
         let subscription = pro_db::subscriptions::get(&state.db, &subscription_id).await?;
 
         // A subscription id in a URL must not let one customer open another's
@@ -549,7 +523,7 @@ pub async fn cancel_subscription(
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard/billing", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Money).await?;
         let subscription = pro_db::subscriptions::get(&state.db, &subscription_id).await?;
         if subscription.account_id != account.id {
             return Err(ProError::NotFound("No such subscription.".into()));
@@ -600,7 +574,7 @@ pub async fn cancel_subscription(
 
         pro_db::audit::record(
             &state.db,
-            &format!("account:{}", account.id),
+            &account.actor(),
             "subscription.cancelled",
             subscription.tenant_id.as_deref(),
             Some(&account.id),
@@ -646,7 +620,8 @@ async fn account_inner(
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> Result<Response> {
-    let account = auth::account(state, headers).await?;
+    let who = auth::account(state, headers, pro_core::Need::Look).await?;
+    let account = &who.me;
     let sessions =
         pro_db::sessions::list_for(&state.db, pro_db::sessions::Subject::Account, &account.id)
             .await?;
@@ -657,7 +632,7 @@ async fn account_inner(
             format!(
                 r#"<tr><td class="wrap">{ua}</td><td class="mono">{ip}</td>
 <td class="muted">{seen}</td><td class="end">{revoke}</td></tr>"#,
-                ua = esc(s.user_agent.as_deref().unwrap_or("Unknown device")),
+                ua = esc(&crate::subscribers::device(s.user_agent.as_deref())),
                 ip = esc(s.ip.as_deref().unwrap_or("—")),
                 seen = esc(&view::when(s.last_seen_at.as_deref())),
                 revoke = view::action_button(
@@ -681,10 +656,13 @@ async fn account_inner(
 <div class="card padded">{email_card}</div>
 {section_password}
 <div class="card padded">{password}</div>
+{two_step}
 {section_devices}
 {sessions}
 <p class="footnote">These are sessions for your {platform} account. Your sites have
-their own separate logins.</p>"#,
+their own separate logins.</p>{rest}"#,
+        two_step = crate::two_step::section(state, crate::here::Side::Customer, &account.id).await?,
+        rest = crate::my_account::section(state, account).await?,
         head = view::page_head("Account", &esc(&account.email), ""),
         notice = if unverified {
             crate::public::verify_notice(&account.email, state.mailer().is_live())
@@ -743,15 +721,15 @@ their own separate logins.</p>"#,
         sessions = view::table(&["Device", "Address", "Last seen", "end:"], &session_rows),
     );
 
-    Ok(shell(
+    Ok(reply::may_use_passkeys(dashboard::shell(
         state,
         theme,
         "Account",
         Tab::Account,
-        &account,
+        &who,
         Flash::from_query(query).as_ref(),
         &body,
-    ))
+    )))
 }
 
 #[derive(Deserialize)]
@@ -767,7 +745,7 @@ pub async fn update_account(
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard/account", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::person(&state, &headers).await?;
         let name = form.name.trim();
         if name.is_empty() {
             return Err(ProError::BadRequest("Enter your name.".into()));
@@ -791,7 +769,7 @@ pub async fn change_email(
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard/account", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::person(&state, &headers).await?;
 
         let email = form.email.trim().to_lowercase();
         if email == account.email {
@@ -881,7 +859,7 @@ pub async fn change_password(
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard/account", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::person(&state, &headers).await?;
 
         // The current password is required even though the session proves
         // identity: a session is what an attacker with a stolen cookie has,
@@ -931,7 +909,7 @@ pub async fn revoke_session(
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard/account", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::person(&state, &headers).await?;
         pro_db::sessions::revoke(
             &state.db,
             pro_db::sessions::Subject::Account,

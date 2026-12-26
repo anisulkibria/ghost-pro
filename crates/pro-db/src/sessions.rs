@@ -90,6 +90,7 @@ pub async fn create(
     subject_id: &str,
     ip: Option<&str>,
     user_agent: Option<&str>,
+    strong: bool,
 ) -> Result<String> {
     let token = ids::secret_token();
     let ttl = match subject {
@@ -98,7 +99,7 @@ pub async fn create(
     };
     sqlx::query(
         "INSERT INTO sessions (id, subject_type, subject_id, token_hash, expires_at, \
-         created_at, last_seen_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         created_at, last_seen_at, ip, user_agent, strong) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(ids::object_id())
     .bind(subject.as_str())
@@ -112,6 +113,7 @@ pub async fn create(
     // column exists to help somebody recognise their own session, not to
     // archive whatever was sent.
     .bind(user_agent.map(|ua| ua.chars().take(255).collect::<String>()))
+    .bind(i64::from(strong))
     .execute(pool)
     .await
     .db_err()?;
@@ -123,11 +125,16 @@ pub async fn create(
 /// `subject` is not a hint — it is part of the lookup. A customer's token
 /// presented to the console finds nothing, even though the row exists.
 pub async fn resolve(pool: &Db, subject: Subject, token: &str) -> Result<String> {
+    resolve_strong(pool, subject, token).await.map(|(id, _)| id)
+}
+
+/// The same, and whether it began with more than a password.
+pub async fn resolve_strong(pool: &Db, subject: Subject, token: &str) -> Result<(String, bool)> {
     if token.is_empty() {
         return Err(ProError::Unauthorized("Not signed in.".into()));
     }
     let row = sqlx::query(
-        "SELECT id, subject_id FROM sessions \
+        "SELECT id, subject_id, strong FROM sessions \
          WHERE token_hash = ? AND subject_type = ? AND expires_at > ?",
     )
     .bind(ids::sha256_hex(token))
@@ -150,7 +157,7 @@ pub async fn resolve(pool: &Db, subject: Subject, token: &str) -> Result<String>
         .execute(pool)
         .await;
 
-    Ok(subject_id)
+    Ok((subject_id, row.get::<i64, _>("strong") != 0))
 }
 
 /// End one session — signing out.
@@ -258,7 +265,7 @@ mod tests {
     #[tokio::test]
     async fn round_trips_a_session() {
         let pool = pool().await;
-        let token = create(&pool, Subject::Account, "acc1", Some("1.2.3.4"), Some("Firefox"))
+        let token = create(&pool, Subject::Account, "acc1", Some("1.2.3.4"), Some("Firefox"), false)
             .await
             .unwrap();
         assert_eq!(resolve(&pool, Subject::Account, &token).await.unwrap(), "acc1");
@@ -269,7 +276,7 @@ mod tests {
     #[tokio::test]
     async fn stores_only_a_hash() {
         let pool = pool().await;
-        let token = create(&pool, Subject::Account, "acc1", None, None).await.unwrap();
+        let token = create(&pool, Subject::Account, "acc1", None, None, false).await.unwrap();
         let stored: String = sqlx::query_scalar("SELECT token_hash FROM sessions")
             .fetch_one(&pool)
             .await
@@ -283,7 +290,7 @@ mod tests {
     #[tokio::test]
     async fn a_customer_token_does_not_resolve_as_staff() {
         let pool = pool().await;
-        let token = create(&pool, Subject::Account, "acc1", None, None).await.unwrap();
+        let token = create(&pool, Subject::Account, "acc1", None, None, false).await.unwrap();
         let err = resolve(&pool, Subject::Staff, &token).await.unwrap_err();
         assert_eq!(err.status(), 401);
     }
@@ -292,7 +299,7 @@ mod tests {
     #[tokio::test]
     async fn a_staff_token_does_not_resolve_as_an_account() {
         let pool = pool().await;
-        let token = create(&pool, Subject::Staff, "staff1", None, None).await.unwrap();
+        let token = create(&pool, Subject::Staff, "staff1", None, None, false).await.unwrap();
         assert!(resolve(&pool, Subject::Account, &token).await.is_err());
         assert_eq!(resolve(&pool, Subject::Staff, &token).await.unwrap(), "staff1");
     }
@@ -313,7 +320,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_session_is_rejected() {
         let pool = pool().await;
-        let token = create(&pool, Subject::Account, "acc1", None, None).await.unwrap();
+        let token = create(&pool, Subject::Account, "acc1", None, None, false).await.unwrap();
         sqlx::query("UPDATE sessions SET expires_at = ?")
             .bind(pro_core::days_from_now(-1))
             .execute(&pool)
@@ -334,8 +341,8 @@ mod tests {
     #[tokio::test]
     async fn signing_out_ends_that_session_only() {
         let pool = pool().await;
-        let a = create(&pool, Subject::Account, "acc1", None, None).await.unwrap();
-        let b = create(&pool, Subject::Account, "acc1", None, None).await.unwrap();
+        let a = create(&pool, Subject::Account, "acc1", None, None, false).await.unwrap();
+        let b = create(&pool, Subject::Account, "acc1", None, None, false).await.unwrap();
         destroy(&pool, &a).await.unwrap();
         assert!(resolve(&pool, Subject::Account, &a).await.is_err());
         assert!(resolve(&pool, Subject::Account, &b).await.is_ok(), "the other device stays in");
@@ -346,9 +353,9 @@ mod tests {
     #[tokio::test]
     async fn destroying_all_locks_every_device_out() {
         let pool = pool().await;
-        let a = create(&pool, Subject::Account, "acc1", None, None).await.unwrap();
-        let b = create(&pool, Subject::Account, "acc1", None, None).await.unwrap();
-        let other = create(&pool, Subject::Account, "acc2", None, None).await.unwrap();
+        let a = create(&pool, Subject::Account, "acc1", None, None, false).await.unwrap();
+        let b = create(&pool, Subject::Account, "acc1", None, None, false).await.unwrap();
+        let other = create(&pool, Subject::Account, "acc2", None, None, false).await.unwrap();
 
         assert_eq!(destroy_all(&pool, Subject::Account, "acc1").await.unwrap(), 2);
         assert!(resolve(&pool, Subject::Account, &a).await.is_err());
@@ -361,7 +368,7 @@ mod tests {
     #[tokio::test]
     async fn revoking_is_scoped_to_the_owner() {
         let pool = pool().await;
-        create(&pool, Subject::Account, "victim", None, None).await.unwrap();
+        create(&pool, Subject::Account, "victim", None, None, false).await.unwrap();
         let victim_session = list_for(&pool, Subject::Account, "victim").await.unwrap();
         let id = &victim_session[0].id;
 
@@ -379,13 +386,13 @@ mod tests {
     #[tokio::test]
     async fn lists_sessions_for_their_owner() {
         let pool = pool().await;
-        create(&pool, Subject::Account, "acc1", Some("10.0.0.1"), Some("Safari")).await.unwrap();
+        create(&pool, Subject::Account, "acc1", Some("10.0.0.1"), Some("Safari"), false).await.unwrap();
         let list = list_for(&pool, Subject::Account, "acc1").await.unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].ip.as_deref(), Some("10.0.0.1"));
         assert_eq!(list[0].user_agent.as_deref(), Some("Safari"));
         // Staff sessions are a separate population and must not appear here.
-        create(&pool, Subject::Staff, "acc1", None, None).await.unwrap();
+        create(&pool, Subject::Staff, "acc1", None, None, false).await.unwrap();
         assert_eq!(list_for(&pool, Subject::Account, "acc1").await.unwrap().len(), 1);
     }
 
@@ -393,7 +400,7 @@ mod tests {
     #[tokio::test]
     async fn truncates_a_huge_user_agent() {
         let pool = pool().await;
-        create(&pool, Subject::Account, "acc1", None, Some(&"x".repeat(10_000))).await.unwrap();
+        create(&pool, Subject::Account, "acc1", None, Some(&"x".repeat(10_000)), false).await.unwrap();
         let ua = list_for(&pool, Subject::Account, "acc1").await.unwrap()[0]
             .user_agent
             .clone()

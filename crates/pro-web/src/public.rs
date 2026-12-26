@@ -29,7 +29,7 @@ fn nav() -> Vec<NavItem> {
 }
 
 /// The sales page's shell.
-fn shell(state: &AppState, theme: Theme, title: &str, flash: Option<&Flash>, body: &str) -> Response {
+pub(crate) fn shell(state: &AppState, theme: Theme, title: &str, flash: Option<&Flash>, body: &str) -> Response {
     let platform = state.platform_name();
     let nav = nav();
     reply::html(view::public_page(Page {
@@ -362,7 +362,7 @@ pub async fn signup_form(
     // Already signed in: the landing page's "Start free trial" is the same
     // button for everyone, so this is the point where a customer gets sent to
     // their own sites rather than asked to create a second account.
-    if auth::account(&state, &headers).await.is_ok() {
+    if auth::person(&state, &headers).await.is_ok() {
         return reply::redirect("/dashboard");
     }
     let live = state.live();
@@ -514,6 +514,7 @@ async fn signup_inner(
         &account.id,
         ip.as_deref(),
         user_agent,
+        false,
     )
     .await?;
 
@@ -558,6 +559,7 @@ async fn signup_inner(
         }
     } else {
         pro_db::accounts::mark_verified(&state.db, &account.id).await?;
+        crate::lifecycle::welcomed(state, &account.id).await;
     }
 
     let cookie = auth::set_cookie(
@@ -567,7 +569,9 @@ async fn signup_inner(
         sessions::ACCOUNT_TTL_DAYS,
     );
 
-    let destination = if form.plan.is_empty() {
+    let destination = if let Some(next) = crate::two_step::next(headers) {
+        next
+    } else if form.plan.is_empty() {
         "/dashboard".to_string()
     } else {
         format!("/dashboard/new?plan={}", view::urlencode(&form.plan))
@@ -585,18 +589,18 @@ pub async fn signin_form(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     // Signing in again when you already are is a no-op worth skipping.
-    if auth::account(&state, &headers).await.is_ok() {
+    if auth::person(&state, &headers).await.is_ok() {
         return reply::redirect("/dashboard");
     }
     let card = view::form(
         "/dashboard/signin",
         &format!(
-            r#"{email}{password}<button class="btn" type="submit">Sign in</button>"#,
+            r#"{email}{password}<button class="btn block" type="submit">Sign in</button>"#,
             email = view::field("email", "Email", "email", "", None, true),
             password = view::field("password", "Password", "password", "", None, true),
         ),
-    );
-    gate(
+    ) + &crate::two_step::sign_in_button(crate::here::Side::Customer, false);
+    reply::may_use_passkeys(gate(
         &state,
         auth::theme(&headers),
         "Sign in",
@@ -606,7 +610,7 @@ pub async fn signin_form(
         &card,
         r#"<p class="auth-foot"><a href="/forgot">Forgotten your password?</a> ·
 <a href="/signup">Create an account</a></p>"#,
-    )
+    ))
 }
 
 #[derive(Deserialize)]
@@ -639,24 +643,7 @@ pub async fn signin(
                 return Err(e);
             }
         };
-        let ip = client.ip_string();
-        let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
-        let token = sessions::create(
-            &state.db,
-            Subject::Account,
-            &account.id,
-            ip.as_deref(),
-            user_agent,
-        )
-        .await?;
-        pro_db::audit::record(&state.db, &format!("account:{}", account.id), "account.signed_in", None, Some(&account.id), serde_json::json!({})).await;
-        let cookie = auth::set_cookie(
-            sessions::account_cookie_name(state.secure_cookies()),
-            &token,
-            state.secure_cookies(),
-            sessions::ACCOUNT_TTL_DAYS,
-        );
-        Ok(redirect_with_cookie("/dashboard", &cookie))
+        crate::two_step::after_password(&state, &headers, client, crate::here::Side::Customer, &account.id).await
     }.await)
 }
 
@@ -687,6 +674,7 @@ pub async fn verify(
         let claim =
             pro_db::tokens::consume(&state.db, pro_db::tokens::VERIFY_EMAIL, token).await?;
         pro_db::accounts::mark_verified(&state.db, &claim.subject_id).await?;
+        crate::lifecycle::welcomed(&state, &claim.subject_id).await;
 
         pro_db::audit::record(
             &state.db,
@@ -709,7 +697,7 @@ pub async fn resend_verification(State(state): State<AppState>, headers: HeaderM
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard", &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::person(&state, &headers).await?;
         if account.is_verified() {
             return Ok(redirect_with("/dashboard", Flash::ok("Your email is already confirmed.")));
         }

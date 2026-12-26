@@ -464,7 +464,7 @@ pub async fn customer_measure(State(state): State<AppState>, headers: HeaderMap,
     let back = format!("/dashboard/sites/{id}/resources");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let t = auth::owned_tenant(&state, &account, &id).await?;
         // Walking a large library is work, and this button is for anybody.
         let recent = pro_db::storage::get(&state.db, &t.id).await?.and_then(|p| pro_core::parse_iso(&p.measured_at)).is_some_and(|at| Utc::now() - at < chrono::Duration::minutes(1));

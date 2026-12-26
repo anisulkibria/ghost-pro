@@ -19,11 +19,12 @@ fn map(row: &AnyRow) -> Staff {
         status: row.get("status"),
         created_at: row.get("created_at"),
         last_login_at: row.get("last_login_at"),
+        areas: pro_core::access::read_areas(row.get::<Option<String>, _>("areas").as_deref()),
     }
 }
 
 const COLS: &str =
-    "id, email, name, password_hash, role, status, created_at, last_login_at";
+    "id, email, name, password_hash, role, status, created_at, last_login_at, areas";
 
 pub async fn create(
     pool: &Db,
@@ -167,6 +168,13 @@ pub async fn set_role(
         .execute(pool)
         .await
         .db_err()?;
+    Ok(())
+}
+
+/// Where somebody may do less than their role.
+pub async fn set_areas(pool: &Db, id: &str, areas: &std::collections::BTreeMap<pro_core::Area, pro_core::Level>) -> Result<()> {
+    let named: std::collections::BTreeMap<_, _> = areas.iter().map(|(a, l)| (a.key(), l.as_str())).collect();
+    sqlx::query("UPDATE staff SET areas = ? WHERE id = ?").bind(serde_json::to_string(&named)?).bind(id).execute(pool).await.db_err()?;
     Ok(())
 }
 
@@ -391,7 +399,7 @@ mod tests {
             .await
             .unwrap();
         let token =
-            crate::sessions::create(&pool, crate::sessions::Subject::Staff, &helper.id, None, None)
+            crate::sessions::create(&pool, crate::sessions::Subject::Staff, &helper.id, None, None, false)
                 .await
                 .unwrap();
         assert!(crate::sessions::resolve(&pool, crate::sessions::Subject::Staff, &token).await.is_ok());
@@ -411,7 +419,7 @@ mod tests {
     async fn changing_a_password_ends_sessions() {
         let (pool, owner) = fixture().await;
         let token =
-            crate::sessions::create(&pool, crate::sessions::Subject::Staff, &owner.id, None, None)
+            crate::sessions::create(&pool, crate::sessions::Subject::Staff, &owner.id, None, None, false)
                 .await
                 .unwrap();
         set_password(&pool, &owner.id, "another-long-password").await.unwrap();

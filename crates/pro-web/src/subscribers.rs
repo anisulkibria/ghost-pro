@@ -237,6 +237,17 @@ impl Asked {
     }
 }
 
+/// The lists there always are, as a search and a name.
+pub fn groups() -> Vec<(String, &'static str)> {
+    Show::ALL.iter().filter(|s| **s != Show::Blocked).map(|s| (if s.key().is_empty() { String::new() } else { format!("show={}", s.key()) }, s.label())).collect()
+}
+
+/// Everybody a search of this screen finds, who can still sign in.
+pub async fn matching(state: &AppState, search: &str) -> Result<Vec<Account>> {
+    let query: HashMap<String, String> = form_urlencoded::parse(search.as_bytes()).into_owned().collect();
+    Ok(Asked::of(&query).from(everybody(state).await?).into_iter().map(|s| s.account).filter(|a| a.is_active()).collect())
+}
+
 const SHOWN: usize = 100;
 
 pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Response {
@@ -285,7 +296,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query
                 standing = s.standing(),
                 plans = esc(&plans.into_iter().collect::<Vec<_>>().join(", ")),
                 sites = view::number(s.sites.len() as i64),
-                paid = esc(&amounts(&s.paid)),
+                paid = if member.sees(pro_core::Area::Money) { esc(&amounts(&s.paid)) } else { "—".into() },
                 closest = s.closest.filter(|(p, _)| *p >= 1.0).map(|(p, what)| format!("{p:.0}% {}", esc(&what.to_lowercase()))).unwrap_or_else(|| "—".into()),
                 seen = esc(&view::when(s.last_visit.as_deref())),
                 joined = esc(&view::when(Some(&s.account.created_at))),
@@ -330,7 +341,7 @@ pub async fn csv(State(state): State<AppState>, headers: HeaderMap, Query(query)
             let row = [
                 s.account.email.clone(), s.account.name.clone(), s.labels.clone(),
                 if s.account.is_verified() { "yes" } else { "no" }.into(), s.account.status.clone(), s.sites.len().to_string(), plans,
-                if s.paid.is_empty() { String::new() } else { amounts(&s.paid) },
+                if s.paid.is_empty() || !member.sees(pro_core::Area::Money) { String::new() } else { amounts(&s.paid) },
                 s.closest.map(|c| c.1.to_string()).unwrap_or_default(), s.closest.map(|c| format!("{:.0}", c.0)).unwrap_or_default(),
                 s.last_visit.clone().unwrap_or_default(), s.account.created_at.clone(),
             ];
@@ -431,12 +442,12 @@ async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<St
             out.push_str(&view::banner(BannerKind::Error, "<strong>Blocked.</strong> They cannot sign in. Their sites keep running."));
         }
         out.push_str(&view::seg_bar(&[("", "Overview", Part::Overview), ("/usage", "Usage", Part::Usage), ("/payments", "Payments", Part::Payments), ("/history", "History", Part::History), ("/manage", "Manage", Part::Manage)]
-            .map(|(path, label, p)| (format!("{base}{path}"), label.to_string(), None, p == part))));
+            .into_iter().filter(|(_, _, p)| *p != Part::Payments || member.sees(pro_core::Area::Money)).collect::<Vec<_>>().iter().map(|(path, label, p)| (format!("{base}{path}"), label.to_string(), None, *p == part)).collect::<Vec<_>>()));
         out.push_str(&match part {
             Part::Overview => overview_part(&state, &member, &account, &tenants).await?,
             Part::Usage => crate::usage::body(&state, &tenants, Range::from_query(&query), &format!("{base}/usage"), "/owner/sites").await?,
             Part::Payments => payments_part(&state, &member, &account, &tenants).await?,
-            Part::History => history_part(&state, &account).await?,
+            Part::History => history_part(&state, &member, &account).await?,
             Part::Manage => manage_part(&state, &member, &account, &tenants).await?,
         });
         Ok(shell(&state, chrome.theme, &account.email, Tab::Customers, &member, Flash::from_query(&query).as_ref(), &out))
@@ -492,8 +503,10 @@ async fn overview_part(state: &AppState, member: &Staff, a: &Account, tenants: &
     let next = current.iter().filter(|s| !s.cancel_at_period_end).filter_map(|s| if s.is_trialing() { s.trial_ends_at.clone().map(|d| (d, "trial ends")) } else if s.provider != "manual" { s.current_period_end.clone().map(|d| (d, "renews")) } else { None }).min();
     let ending = current.iter().filter(|s| s.cancel_at_period_end).filter_map(|s| s.current_period_end.clone()).min();
     let mut out = String::from(r#"<div class="tiles">"#);
-    out.push_str(&view::metric("Paid in all", &amounts(&money::net(&paid)), Some("less refunds")));
-    out.push_str(&view::metric("Per month", &amounts(&per_month), Some("price of their plans, before tax")));
+    if member.sees(pro_core::Area::Money) {
+        out.push_str(&view::metric("Paid in all", &amounts(&money::net(&paid)), Some("less refunds")));
+        out.push_str(&view::metric("Per month", &amounts(&per_month), Some("price of their plans, before tax")));
+    }
     out.push_str(&match (&next, &ending) {
         (Some((at, what)), _) => view::metric("Next", &view::when(Some(at)), Some(what)),
         (None, Some(at)) => view::metric("Next", &view::when(Some(at)), Some("subscription ends")),
@@ -517,6 +530,18 @@ async fn overview_part(state: &AppState, member: &Staff, a: &Account, tenants: &
     rows.push_str(&view::row("person", "purple", &format!("Joined {}", view::when(Some(&a.created_at))), &esc(&match &a.last_login_at { Some(at) => format!("Last signed in {}", view::when(Some(at))), None => "Has not signed in again since".into() }), ""));
     rows.push_str(&view::row("shield", "blue", &format!("Signed in on {} device{}", devices.len(), if devices.len() == 1 { "" } else { "s" }),
         &devices.iter().take(5).map(|d| format!("{} from {}, {}", esc(&device(d.user_agent.as_deref())), esc(d.ip.as_deref().unwrap_or("an unknown address")), esc(&view::when(d.last_seen_at.as_deref().or(Some(&d.created_at)))))).collect::<Vec<_>>().join("<br>"), ""));
+    let asked = pro_db::help::of_account(&state.db, &a.id).await?;
+    if !asked.is_empty() && member.sees(pro_core::Area::Help) {
+        let open = asked.iter().filter(|r| r.state == "open").count();
+        rows.push_str(&view::row("help", if open > 0 { "amber" } else { "teal" }, &format!("Asked for help {} time{}", asked.len(), if asked.len() == 1 { "" } else { "s" }),
+            &if open > 0 { format!("{open} still need{} an answer.", if open == 1 { "s" } else { "" }) } else { "All answered.".into() },
+            &format!(r#"<a class="btn outlined small" href="/owner/support?q={}">See them</a>"#, view::urlencode(&a.email))));
+    }
+    let team = pro_db::team::of_account(&state.db, &a.id).await?;
+    if !team.is_empty() {
+        rows.push_str(&view::row("people", "pink", &format!("{} in the team", if team.len() == 1 { "One person".into() } else { format!("{} people", team.len()) }),
+            &team.iter().map(|m| format!("{}, {}{}", esc(&m.email), m.role.label().to_lowercase(), if m.accepted_at.is_none() { ", invited" } else { "" })).collect::<Vec<_>>().join("<br>"), ""));
+    }
     out.push_str(&view::rows(&rows));
 
     // ---- what staff keep --------------------------------------------------
@@ -545,7 +570,7 @@ async fn overview_part(state: &AppState, member: &Staff, a: &Account, tenants: &
 }
 
 /// A browser's long name, short: “Safari on Mac”.
-fn device(agent: Option<&str>) -> String {
+pub(crate) fn device(agent: Option<&str>) -> String {
     let a = agent.unwrap_or("");
     let find = |list: &[(&str, &'static str)]| list.iter().find(|(k, _)| a.contains(k)).map(|(_, v)| *v);
     let browser = find(&[("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("Chrome/", "Chrome"), ("Safari/", "Safari")]).unwrap_or("A browser");
@@ -677,14 +702,15 @@ async fn payments_part(state: &AppState, member: &Staff, a: &Account, tenants: &
 }
 
 /// One line per thing that happened, of every kind, newest first.
-async fn history_part(state: &AppState, a: &Account) -> Result<String> {
+async fn history_part(state: &AppState, member: &Staff, a: &Account) -> Result<String> {
     let names = staff_names(state).await?;
     let sites: HashMap<String, String> = pro_db::tenants::list_for_account(&state.db, &a.id).await?.into_iter().map(|t| (t.id, t.name)).collect();
     let mut lines: Vec<(String, String, String, String)> = Vec::new();
     for e in pro_db::audit::for_account(&state.db, &a.id, 500).await? {
         let who = match e.actor.split_once(':') {
             Some(("staff", id)) => names.get(id).cloned().unwrap_or_else(|| "Staff".into()),
-            Some(("account", _)) => "The subscriber".into(),
+            Some(("account", id)) => if id == a.id { "The subscriber" } else { "Somebody in their team" }.into(),
+            Some(("key", _)) => "The API".into(),
             Some(("webhook", p)) => capital(p),
             _ => "Automatic".into(),
         };
@@ -696,7 +722,7 @@ async fn history_part(state: &AppState, a: &Account) -> Result<String> {
         }
         lines.push((e.created_at.clone(), deed(&e.action), detail.join(", "), who));
     }
-    for p in money::for_account(&state.db, &a.id).await? {
+    for p in if member.sees(pro_core::Area::Money) { money::for_account(&state.db, &a.id).await? } else { Vec::new() } {
         let what = match (p.is_refund(), p.is_paid()) { (true, _) => "Money given back", (_, true) => "Paid", _ => "Payment failed" };
         lines.push((p.paid_at.clone(), what.into(), amount(p.amount, &p.currency), capital(&p.provider)));
     }
@@ -760,6 +786,10 @@ async fn manage_part(state: &AppState, member: &Staff, a: &Account, tenants: &[T
     let mut rows = view::row("download", "blue", "Export their data", "One file with everything this platform knows about them: profile, sites, payments, emails and history. A site’s own content comes with its backup.",
         &format!(r#"<a class="btn outlined small" href="{}/export">Download</a>"#, attr(&base)));
     let active = a.is_active();
+    if pro_db::second_steps::who_has(&state.db, pro_db::sessions::Subject::Account).await?.contains(&a.id) {
+        rows.push_str(&view::row("key", "amber", "Two-step sign-in is on", "Reset it for somebody who lost their phone and their recovery codes. Make sure it is them first.",
+            &view::action_button(&format!("{base}/two-step"), "Reset", "outlined small", Some("Reset their two-step sign-in?|Their password is enough again until they set it up anew. They are signed out, and told by email."))));
+    }
     if a.status != "closing" {
         rows.push_str(&view::row(if active { "lock" } else { "check" }, if active { "red" } else { "green" }, if active { "Block" } else { "Unblock" },
             if active { "Signs them out and stops them signing in. Their sites keep running." } else { "They can sign in again." },
@@ -803,6 +833,17 @@ pub async fn toggle(State(state): State<AppState>, headers: HeaderMap, Path(id):
         }
         pro_db::audit::record(&state.db, &actor, if block { "account.blocked" } else { "account.unblocked" }, None, Some(&a.id), serde_json::json!({})).await;
         Ok(redirect_with(&back, Flash::ok(if block { "Customer blocked." } else { "Customer unblocked." })))
+    }.await)
+}
+
+/// `POST /owner/customers/{id}/two-step`.
+pub async fn reset_steps(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let chrome = state.chrome(&headers);
+    let back = format!("/owner/customers/{id}/manage");
+    reply::or_redirect(&back, &chrome, async {
+        let (a, actor) = change(&state, &headers, &id, StaffRole::Admin).await?;
+        crate::two_step::reset(&state, crate::here::Side::Customer, &a.id, &actor).await?;
+        Ok(redirect_with(&back, Flash::ok("Reset. They sign in with their password alone now.")))
     }.await)
 }
 
@@ -905,26 +946,7 @@ pub async fn export(State(state): State<AppState>, headers: HeaderMap, Path(id):
     reply::or_page_or_signin("/owner/signin", &chrome, async {
         let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
         let a = customer(&state, &id).await?;
-        let mut sites = Vec::new();
-        for t in pro_db::tenants::list_for_account(&state.db, &a.id).await? {
-            let domains: Vec<String> = pro_db::domains::list_for_tenant(&state.db, &t.id).await?.into_iter().map(|d| d.domain).collect();
-            sites.push(serde_json::json!({
-                "name": t.name, "address": state.config.tenant_host(&t.slug), "domains": domains, "plan": t.plan_slug, "status": t.status.as_str(),
-                "created_at": t.created_at, "last_visit_at": t.last_request_at, "storage_bytes": t.storage_bytes,
-                "usage": pro_db::usage::history(&state.db, &t.id, 400).await?,
-            }));
-        }
-        let body = serde_json::json!({
-            "exported_at": pro_core::now_iso(),
-            "account": a,
-            "sites": sites,
-            "subscriptions": pro_db::subscriptions::list_for_account(&state.db, &a.id).await?,
-            "payments": money::for_account(&state.db, &a.id).await?,
-            "emails": kept::emails(&state.db, &a.id, 10_000).await?,
-            "sign_ins": pro_db::sessions::list_for(&state.db, pro_db::sessions::Subject::Account, &a.id).await?,
-            "notes": kept::notes(&state.db, &a.id).await?,
-            "history": pro_db::audit::for_account(&state.db, &a.id, 10_000).await?.iter().map(|e| serde_json::json!({"at": e.created_at, "what": e.action, "details": e.meta})).collect::<Vec<_>>(),
-        });
+        let body = crate::my_account::everything(&state, &a, true).await?;
         pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "account.exported", None, Some(&a.id), serde_json::json!({})).await;
         Ok(file(&format!("subscriber-{}.json", a.id), "application/json", serde_json::to_string_pretty(&body).map_err(ProError::internal)?))
     }.await)
@@ -943,19 +965,7 @@ pub async fn close(State(state): State<AppState>, headers: HeaderMap, Path(id): 
         if let Some(s) = subs.iter().find(|s| s.provider != "manual" && s.is_entitled() && !s.cancel_at_period_end) {
             return Err(ProError::BadRequest(format!("They still have a running subscription at {}. Cancel it there first.", capital(&s.provider))));
         }
-        for t in pro_db::tenants::list_for_account(&state.db, &a.id).await? {
-            if matches!(t.status, TenantStatus::Deleted | TenantStatus::PendingDeletion) {
-                continue;
-            }
-            pro_db::jobs::enqueue(&state.db, "backup_tenant", Some(&t.id), serde_json::json!({"reason": "pre_delete"})).await?;
-            pro_db::tenants::schedule_deletion(&state.db, &t.id, 30).await?;
-            state.supervisor.stop(&t.id).await?;
-            pro_db::audit::record(&state.db, &actor, "tenant.deletion_scheduled", Some(&t.id), Some(&a.id), serde_json::json!({"with": "account"})).await;
-        }
-        state.tell(crate::state::News::Hosts);
-        pro_db::accounts::set_status(&state.db, &a.id, "closing").await?;
-        pro_db::sessions::destroy_all(&state.db, pro_db::sessions::Subject::Account, &a.id).await?;
-        pro_db::audit::record(&state.db, &actor, "account.deletion_asked", None, Some(&a.id), serde_json::json!({})).await;
+        crate::my_account::close(&state, &a, &actor).await?;
         Ok(redirect_with(&format!("/owner/customers/{}", a.id), Flash::ok("Their sites are closed. Everything is deleted in 30 days.")))
     }.await)
 }
@@ -966,15 +976,7 @@ pub async fn keep(State(state): State<AppState>, headers: HeaderMap, Path(id): P
     let back = format!("/owner/customers/{id}");
     reply::or_redirect(&back, &chrome, async {
         let (a, actor) = change(&state, &headers, &id, StaffRole::Admin).await?;
-        if a.status != "closing" {
-            return Err(ProError::BadRequest("This account is not being deleted.".into()));
-        }
-        for t in pro_db::tenants::list_for_account(&state.db, &a.id).await?.iter().filter(|t| t.status == TenantStatus::PendingDeletion) {
-            pro_db::tenants::clear_deletion(&state.db, &t.id).await?;
-        }
-        state.tell(crate::state::News::Hosts);
-        pro_db::accounts::set_status(&state.db, &a.id, "active").await?;
-        pro_db::audit::record(&state.db, &actor, "account.kept", None, Some(&a.id), serde_json::json!({})).await;
+        crate::my_account::keep(&state, &a, &actor).await?;
         Ok(redirect_with(&back, Flash::ok("The account and its sites stay.")))
     }.await)
 }

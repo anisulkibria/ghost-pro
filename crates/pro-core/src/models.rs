@@ -93,6 +93,9 @@ pub struct Staff {
     pub status: String,
     pub created_at: String,
     pub last_login_at: Option<String>,
+    /// Where they may do less than their role; see [`crate::access`].
+    #[serde(default)]
+    pub areas: std::collections::BTreeMap<crate::access::Area, crate::access::Level>,
 }
 
 impl Staff {
@@ -127,6 +130,9 @@ pub struct Account {
     /// JSON; see [`BilledTo`].
     #[serde(default)]
     pub billing_details: Option<String>,
+    /// Whether they want advice by email.
+    #[serde(default)]
+    pub tips: bool,
 }
 
 /// Who an invoice is made out to.

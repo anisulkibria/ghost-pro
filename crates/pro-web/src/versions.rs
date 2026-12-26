@@ -286,8 +286,12 @@ async fn bring(state: &AppState, r: &Rollout, s: &RolloutSite, tenant: &Tenant) 
     let from = if s.state == "working" { s.from_version.clone() } else { tenant.version_id.clone() };
     rows::site_state(&state.db, &r.id, &tenant.id, "working", "", from.as_deref(), None).await?;
     let begun = s.backup_id.as_deref().filter(|_| s.state == "working");
-    match update_site(state, r, tenant, from.as_deref(), begun).await {
-        Ok(()) => rows::site_state(&state.db, &r.id, &tenant.id, "done", "", None, None).await,
+    match update_site(state, &r.version_id, Some(&r.id), tenant, from.as_deref(), begun).await {
+        Ok(()) => {
+            let version = rows::get(&state.db, &r.version_id).await.map(|v| v.label()).unwrap_or_default();
+            pro_db::api::raise(&state.db, "site.updated", &tenant.id, &serde_json::json!({"version": version})).await;
+            rows::site_state(&state.db, &r.id, &tenant.id, "done", "", None, None).await
+        }
         Err(e) => {
             let why = if e.is_public() { e.public_message() } else { e.to_string() };
             tracing::error!(tenant = %tenant.slug, "was not updated: {why}");
@@ -300,11 +304,11 @@ async fn bring(state: &AppState, r: &Rollout, s: &RolloutSite, tenant: &Tenant) 
     }
 }
 
-async fn update_site(state: &AppState, r: &Rollout, tenant: &Tenant, from: Option<&str>, begun: Option<&str>) -> Result<()> {
+async fn update_site(state: &AppState, to: &str, rollout: Option<&str>, tenant: &Tenant, from: Option<&str>, begun: Option<&str>) -> Result<()> {
     let was_running = state.supervisor.is_running(&tenant.id);
     let before = if was_running { crate::health::home(state, tenant).await } else { None };
     let old = Tenant { version_id: from.map(String::from), ..tenant.clone() };
-    let new = Tenant { version_id: Some(r.version_id.clone()), ..tenant.clone() };
+    let new = Tenant { version_id: Some(to.to_string()), ..tenant.clone() };
 
     // Its database is about to be changed for good.
     let backup = match begun {
@@ -317,15 +321,17 @@ async fn update_site(state: &AppState, r: &Rollout, tenant: &Tenant, from: Optio
     };
     let Some(backup) = backup else {
         // No files, so nothing that could go wrong either.
-        return rows::set_site(&state.db, &tenant.id, Some(&r.version_id)).await;
+        return rows::set_site(&state.db, &tenant.id, Some(to)).await;
     };
-    rows::site_state(&state.db, &r.id, &tenant.id, "working", "", None, Some(&backup.id)).await?;
+    if let Some(r) = rollout {
+        rows::site_state(&state.db, r, &tenant.id, "working", "", None, Some(&backup.id)).await?;
+    }
 
     let moved = async {
         // Visitors wait the second or two this takes.
         let _hold = state.supervisor.hold(&tenant.id).await;
         state.supervisor.stop(&tenant.id).await?;
-        rows::set_site(&state.db, &tenant.id, Some(&r.version_id)).await?;
+        rows::set_site(&state.db, &tenant.id, Some(to)).await?;
         state.supervisor.ensure_running(&new).await
     }
     .await;
@@ -352,6 +358,57 @@ async fn update_site(state: &AppState, r: &Rollout, tenant: &Tenant, from: Optio
         Ok(()) => format!("{} It is back on the version it had, as it was before.", full_stop(&why)),
         Err(e) => format!("{} It could not be put back either: {e}. Its backup is on its Backups tab.", full_stop(&why)),
     }))
+}
+
+/// The version a site could have instead of its own.
+pub async fn newer(state: &AppState, tenant: &Tenant) -> Result<Option<Version>> {
+    Ok(rows::current(&state.db, CMS).await?.filter(|v| tenant.version_id.as_deref() != Some(&v.id)))
+}
+
+/// Queue the newest version for one site, before it is its turn. What it is
+/// called.
+pub async fn ask_update(state: &AppState, tenant: &Tenant) -> Result<String> {
+    let Some(v) = newer(state, tenant).await? else {
+        return Err(ProError::Conflict("This site has the newest version already.".into()));
+    };
+    if let Some(r) = rows::active(&state.db).await? {
+        if rows::sites(&state.db, &r.id).await?.iter().any(|s| s.tenant_id == tenant.id && matches!(s.state.as_str(), "waiting" | "working")) {
+            return Err(ProError::Conflict("A new version is coming to this site by itself. It gets it when it is its turn.".into()));
+        }
+    }
+    pro_db::jobs::enqueue_unique(&state.db, "update_site", Some(&tenant.id), serde_json::json!({})).await?;
+    Ok(v.label())
+}
+
+/// The job behind it. Not tried again by itself: when it fails the site is
+/// back on what it had, and the next try would go the same way.
+pub async fn one(state: &AppState, tenant: &Tenant) -> Result<()> {
+    let Some(v) = newer(state, tenant).await? else { return Ok(()) };
+    let said = serde_json::json!({"version": v.label()});
+    match update_site(state, &v.id, None, tenant, tenant.version_id.as_deref(), None).await {
+        Ok(()) => {
+            pro_db::audit::record(&state.db, "system", "tenant.updated", Some(&tenant.id), Some(&tenant.account_id), said.clone()).await;
+            pro_db::api::raise(&state.db, "site.updated", &tenant.id, &said).await;
+        }
+        Err(e) => {
+            let why = if e.is_public() { e.public_message() } else { e.to_string() };
+            tracing::error!(tenant = %tenant.slug, "was not updated: {why}");
+            pro_db::audit::record(&state.db, "system", "tenant.update_failed", Some(&tenant.id), Some(&tenant.account_id), serde_json::json!({"reason": why})).await;
+        }
+    }
+    Ok(())
+}
+
+/// `POST …/sites/{id}/update`.
+pub async fn update_now(side: Side, State(state): State<AppState>, headers: HeaderMap, UrlPath(id): UrlPath<String>) -> Response {
+    let back = format!("{}/settings", side.site(&id));
+    reply::or_redirect(&back, &state.chrome(&headers), async {
+        let here = Here::act(&state, &headers, side, &id, StaffRole::Admin).await?;
+        here.is_up()?;
+        let to = ask_update(&state, &here.tenant).await?;
+        here.note(&state, "tenant.update_asked", serde_json::json!({"version": to})).await;
+        Ok(redirect_with(&back, Flash::ok(format!("Vuuut {to} is being installed. The site is backed up first."))))
+    }.await)
 }
 
 fn full_stop(text: &str) -> String {
@@ -410,8 +467,13 @@ pub async fn settings_part(state: &AppState, tenant: &Tenant, base: &str, can: b
         .chain((0..24).step_by(2).map(|h| (h.to_string(), format!("From {h:02}:00 to {:02}:00 UTC", (h + WINDOW_HOURS) % 24))))
         .map(|(v, l)| format!(r#"<option value="{v}"{}>{l}</option>"#, view::flag("selected", tenant.update_hour.map(|h| h.to_string()).unwrap_or_default() == v)))
         .collect();
+    let now = match newer(state, tenant).await? {
+        Some(v) if can && tenant.status == TenantStatus::Active => view::rows(&view::row("upload", "blue", &format!("Vuuut {} is there", v.label()), "It comes by itself. If you want it now, the site is backed up and restarted.",
+            &view::action_button(&format!("{base}/update"), "Update now", "outlined small", Some("Update now?|The site is backed up first, and visitors wait a second or two.")))),
+        _ => String::new(),
+    };
     Ok(format!(
-        r#"{}<form method="post" action="{base}/update-hour"><div class="card padded">{}<div class="inline-form">{}<button class="btn" type="submit"{}>Save</button></div>
+        r#"{}{now}<form method="post" action="{base}/update-hour"><div class="card padded">{}<div class="inline-form">{}<button class="btn" type="submit"{}>Save</button></div>
 <p class="hint">A new version of Vuuut is installed for you. The site is backed up first, and visitors wait a second or two while it restarts.</p></div></form>"#,
         view::section("Updates of Vuuut"),
         if version.is_empty() { String::new() } else { format!(r#"<p class="flat" style="margin-bottom:16px">This site runs Vuuut {}.</p>"#, view::esc(&version)) },

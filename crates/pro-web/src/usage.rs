@@ -162,8 +162,8 @@ pub async fn body(state: &AppState, tenants: &[Tenant], range: Range, base: &str
 pub async fn page(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Response {
     let chrome = state.chrome(&headers);
     reply::or_page_or_signin("/dashboard/signin", &chrome, async {
-        let account = auth::account(&state, &headers).await?;
-        let tenants = pro_db::tenants::list_for_account(&state.db, &account.id).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Look).await?;
+        let tenants = account.sites(&state).await?;
         let body = format!(
             "{}{}",
             view::page_head("Usage", "What your sites use, and what your plans include.", r#"<a class="btn outlined" href="/dashboard/billing">Change plan</a>"#),

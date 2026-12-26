@@ -10,7 +10,7 @@
 //! is the proof of which. A permissive helper is how a customer ends up inside
 //! the operator console.
 use axum::http::HeaderMap;
-use pro_core::{Account, ProError, Result, Staff, StaffRole};
+use pro_core::{Account, Need, ProError, Result, Staff, StaffRole, TeamRole};
 use pro_db::sessions::{self, Subject};
 
 use crate::state::AppState;
@@ -102,8 +102,9 @@ pub fn theme(headers: &HeaderMap) -> crate::view::Theme {
         .unwrap_or_default()
 }
 
-/// The signed-in customer, or an error.
-pub async fn account(state: &AppState, headers: &HeaderMap) -> Result<Account> {
+/// The signed-in person, or an error. For what is about them: their name,
+/// their password, the accounts they were let into.
+pub async fn person(state: &AppState, headers: &HeaderMap) -> Result<Account> {
     let name = sessions::account_cookie_name(state.secure_cookies());
     let token = cookie(headers, name)
         .ok_or_else(|| ProError::Unauthorized("Please sign in.".into()))?;
@@ -120,12 +121,137 @@ pub async fn account(state: &AppState, headers: &HeaderMap) -> Result<Account> {
     Ok(account)
 }
 
+/// The cookie that says in whose account somebody is working. It only
+/// chooses: whether they may be there is looked up for every request.
+pub const WORKING_IN: &str = "pro_account";
+
+/// Somebody at work in an account: their own, or one they were let into.
+///
+/// It stands for that account wherever an [`Account`] is wanted. What is about
+/// the person is in `me`.
+#[derive(Debug, Clone)]
+pub struct Acting {
+    pub account: Account,
+    pub me: Account,
+    pub role: TeamRole,
+    /// The sites they were let into and as what, when it is not all of them.
+    pub only: Option<Vec<(String, TeamRole)>>,
+    /// What the request at hand takes, checked again for the one site it is
+    /// about.
+    asked: Need,
+    /// Whether there are other accounts they could work in.
+    pub others: bool,
+    /// Answers from support that nobody has read.
+    pub answers: i64,
+}
+
+impl std::ops::Deref for Acting {
+    type Target = Account;
+    fn deref(&self) -> &Account {
+        &self.account
+    }
+}
+
+impl Acting {
+    pub fn is_own(&self) -> bool {
+        self.me.id == self.account.id
+    }
+    pub fn may(&self, need: Need) -> bool {
+        self.role.may(need)
+    }
+    /// Who did it, for the audit trail.
+    pub fn actor(&self) -> String {
+        format!("account:{}", self.me.id)
+    }
+    pub fn sees(&self, tenant_id: &str) -> bool {
+        self.role_at(tenant_id).is_some()
+    }
+    /// What they are on one site. `None` when it is not theirs to see.
+    pub fn role_at(&self, tenant_id: &str) -> Option<TeamRole> {
+        match &self.only {
+            None => Some(self.role),
+            Some(sites) => sites.iter().find(|(id, _)| id == tenant_id).map(|(_, r)| *r),
+        }
+    }
+    /// Refuse a site they may not do this on.
+    pub fn check_site(&self, tenant_id: &str) -> Result<()> {
+        match self.role_at(tenant_id) {
+            None => Err(ProError::NotFound("No such site.".into())),
+            Some(role) if role.may(self.asked) => Ok(()),
+            Some(role) => Err(self.refused(role)),
+        }
+    }
+    fn refused(&self, role: TeamRole) -> ProError {
+        ProError::Forbidden(format!("{} let you in as {}, and this takes more than that. Ask them to change it.", self.account.name, role.label().to_lowercase()))
+    }
+    /// Somebody in their own account, or a key of it.
+    pub fn whole_account(me: Account) -> Acting {
+        Acting { account: me.clone(), me, role: TeamRole::Owner, only: None, asked: Need::Own, others: false, answers: 0 }
+    }
+    /// The sites of the account that they may see.
+    pub async fn sites(&self, state: &AppState) -> Result<Vec<pro_core::Tenant>> {
+        let all = pro_db::tenants::list_for_account(&state.db, &self.account.id).await?;
+        Ok(all.into_iter().filter(|t| self.sees(&t.id)).collect())
+    }
+    /// Refuse what is about the account and not about one site.
+    pub fn whole(&self) -> Result<()> {
+        if self.only.is_some() {
+            return Err(ProError::Forbidden("You were let into one site here, not into the whole account.".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Whoever is signed in, in the account they are working in, when they may do
+/// there what this takes.
+pub async fn account(state: &AppState, headers: &HeaderMap, need: Need) -> Result<Acting> {
+    let me = person(state, headers).await?;
+    let places = pro_db::team::of_member(&state.db, &me.id).await?;
+    let chosen = cookie(headers, WORKING_IN).filter(|id| *id != me.id);
+    let here: Vec<_> = places.iter().filter(|m| Some(&m.account_id) == chosen.as_ref()).collect();
+    let others = !places.is_empty();
+    let mut acting = match here.first() {
+        None => Acting { account: me.clone(), me, role: TeamRole::Owner, only: None, asked: need, others, answers: 0 },
+        Some(first) => {
+            // Somebody may be let into the account, or into several of its
+            // sites. Being let into all of it counts for more.
+            let whole = here.iter().find(|m| m.tenant_id.is_none());
+            Acting {
+                account: pro_db::accounts::get(&state.db, &first.account_id).await?,
+                // On several sites, the most they are on any of them.
+                role: whole.map_or(if here.iter().any(|m| m.role == TeamRole::Developer) { TeamRole::Developer } else { first.role }, |m| m.role),
+                only: whole.is_none().then(|| here.iter().filter_map(|m| Some((m.tenant_id.clone()?, m.role))).collect()),
+                asked: need,
+                me,
+                others,
+                answers: 0,
+            }
+        }
+    };
+    if !acting.role.may(need) {
+        return Err(acting.refused(acting.role));
+    }
+    if acting.only.is_none() {
+        acting.answers = pro_db::help::unread(&state.db, &acting.account.id).await?;
+    }
+    Ok(acting)
+}
+
+/// Whether staff have to sign in with more than a password. Never on an
+/// install on somebody's own computer.
+pub fn staff_must(state: &AppState) -> bool {
+    state.live().staff_two_step() && !state.config.host_is_local()
+}
+
 /// The signed-in operator, or an error.
 pub async fn staff(state: &AppState, headers: &HeaderMap) -> Result<Staff> {
     let name = sessions::staff_cookie_name(state.secure_cookies());
     let token = cookie(headers, name)
         .ok_or_else(|| ProError::Unauthorized("Please sign in.".into()))?;
-    let id = sessions::resolve(&state.db, Subject::Staff, &token).await?;
+    let (id, strong) = sessions::resolve_strong(&state.db, Subject::Staff, &token).await?;
+    if !strong && staff_must(state) {
+        return Err(ProError::Unauthorized("Please sign in again, with two steps.".into()));
+    }
     let staff = pro_db::staff::get(&state.db, &id).await?;
     if !staff.is_active() {
         return Err(ProError::Forbidden("This login has been disabled.".into()));
@@ -149,6 +275,34 @@ pub async fn staff_with(
     Ok(member)
 }
 
+/// Keep staff out of the parts of the console that are closed for them.
+///
+/// In one place and by address, so that a new screen in a part is closed with
+/// it. The screens ask for the role on top, as they always did.
+pub async fn area_gate(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request.uri().path().to_string();
+    if let Some(area) = pro_core::Area::of(&path) {
+        let get = matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+        // Somebody who is not signed in is sent to do so by the screen.
+        if let Ok(member) = staff(&state, request.headers()).await {
+            let needed = if pro_core::access::is_change(get, &path) { pro_core::Level::Change } else { pro_core::Level::Look };
+            if member.level(area) < needed {
+                let e = ProError::Forbidden(if member.sees(area) {
+                    format!("You can look at “{}”, and not change it.", area.label())
+                } else {
+                    format!("“{}” is closed for you. An owner can open it on the Staff screen.", area.label())
+                });
+                return crate::reply::error_page(&state.chrome(request.headers()), &e);
+            }
+        }
+    }
+    next.run(request).await
+}
+
 /// A tenant this customer owns.
 ///
 /// Every customer-facing handler that touches a site goes through here. The
@@ -160,7 +314,7 @@ pub async fn staff_with(
 /// site's page, and as a site of its own it would be a second one for free.
 pub async fn owned_tenant(
     state: &AppState,
-    account: &Account,
+    account: &Acting,
     tenant_id: &str,
 ) -> Result<pro_core::Tenant> {
     let tenant = owned_any(state, account, tenant_id).await?;
@@ -173,7 +327,7 @@ pub async fn owned_tenant(
 /// The same, staging copies included.
 pub async fn owned_any(
     state: &AppState,
-    account: &Account,
+    account: &Acting,
     tenant_id: &str,
 ) -> Result<pro_core::Tenant> {
     let tenant = pro_db::tenants::get(&state.db, tenant_id)
@@ -182,6 +336,7 @@ pub async fn owned_any(
     if tenant.account_id != account.id {
         return Err(ProError::NotFound("No such site.".into()));
     }
+    account.check_site(&tenant.id)?;
     if tenant.status == pro_core::TenantStatus::Deleted {
         return Err(ProError::NotFound("This site has been deleted.".into()));
     }
@@ -455,6 +610,7 @@ mod tests {
             role: Default::default(),
         };
 
+        let mine = Acting::whole_account(mine);
         let err = owned_tenant(&state, &mine, &their_site.id).await.unwrap_err();
         assert_eq!(err.status(), 404, "must not be 403, which would confirm it exists");
 

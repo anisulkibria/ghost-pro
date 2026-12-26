@@ -123,6 +123,9 @@ async fn run_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
             Ok(())
         }
         "export_site" => crate::restores::make(state, &tenant_of(state, job).await?, "export").await.map(|_| ()),
+        "email_notices" => crate::notices::send_emails(state).await,
+        "send_hook" => crate::hooks::send(state, job.payload["message"].as_str().unwrap_or_default()).await,
+        "update_site" => crate::versions::one(state, &tenant_of(state, job).await?).await,
         "sync_demos" => crate::demos::sync_job(state).await,
         "backup_platform" => crate::offsite::platform_backup(state).await,
         "restore_tenant" => restore_job(state, job).await,
@@ -244,7 +247,18 @@ async fn verify_domain_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<
 async fn backup_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
     let tenant = tenant_of(state, job).await?;
     let reason = job.payload["reason"].as_str().unwrap_or("auto");
-    crate::restores::make(state, &tenant, reason).await.map(|_| ())
+    match crate::restores::make(state, &tenant, reason).await {
+        Ok(Some(b)) => pro_db::api::raise(&state.db, "backup.finished", &tenant.id, &serde_json::json!({"backup": b.id, "size": b.size_bytes})).await,
+        Ok(None) => {}
+        Err(e) => {
+            // Once: it is tried again by itself.
+            if job.attempts <= 1 {
+                pro_db::api::raise(&state.db, "backup.failed", &tenant.id, &serde_json::Value::Null).await;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 async fn tenant_of(state: &AppState, job: &pro_db::jobs::Job) -> Result<pro_core::Tenant> {
@@ -471,14 +485,13 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
         }
 
         if let Ok(account) = pro_db::accounts::get(&state.db, &subscription.account_id).await {
-            state
-                .notify(pro_mail::templates::site_suspended(
-                    &live.platform_name(),
-                    &account.email,
-                    &account.name,
-                    &state.config.billing_url(),
-                ))
-                .await;
+            crate::lifecycle::send(state, "suspended", pro_mail::templates::site_suspended(
+                &live.platform_name(),
+                &account.email,
+                &account.name,
+                &state.config.billing_url(),
+            ))
+            .await;
         }
 
         pro_db::audit::record(
@@ -534,16 +547,15 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
         }
 
         if let Ok(account) = pro_db::accounts::get(&state.db, &subscription.account_id).await {
-            state
-                .notify(pro_mail::templates::trial_ended(
-                    &live.platform_name(),
-                    &account.email,
-                    &account.name,
-                    &tenant.name,
-                    &state.config.billing_url(),
-                    grace,
-                ))
-                .await;
+            crate::lifecycle::send(state, "suspended", pro_mail::templates::trial_ended(
+                &live.platform_name(),
+                &account.email,
+                &account.name,
+                &tenant.name,
+                &state.config.billing_url(),
+                grace,
+            ))
+            .await;
         }
         pro_db::audit::record(
             &state.db,
@@ -563,6 +575,14 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
     }
     if let Err(e) = crate::overuse::round(state).await {
         tracing::error!("could not check the sites' allowances: {e}");
+    }
+
+    // ---- what customers are told -----------------------------------------
+    if let Err(e) = crate::lifecycle::round(state).await {
+        tracing::error!("could not send the automatic emails: {e}");
+    }
+    if let Err(e) = crate::notices::send_emails(state).await {
+        tracing::error!("could not email the notices: {e}");
     }
 
     // ---- demos back to their clean copy ----------------------------------
@@ -672,6 +692,7 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
     let _ = pro_db::toolbox::purge(&state.db).await;
     let _ = pro_db::subscribers::purge_emails(&state.db, 400).await;
     let _ = pro_db::alerts::purge(&state.db, 90).await;
+    let _ = pro_db::api::purge(&state.db).await;
     let _ = pro_db::audit::purge(&state.db, 400).await;
 
     Ok(())

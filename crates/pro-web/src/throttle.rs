@@ -45,6 +45,18 @@ pub const MAIL_EMAIL: Rule = rule(4, 60);
 /// Reset links that did not work, from one place.
 pub const TOKEN_IP: Rule = rule(20, 60);
 
+/// Requests to the API with one key.
+pub const API: Rule = rule(300, 5);
+
+/// Messages to support from one person.
+pub const HELP: Rule = rule(20, 60);
+
+/// Invitations from one account.
+pub const INVITES: Rule = rule(30, 60);
+
+/// Wrong codes and passwords for one person who is known already.
+pub const CODE: Rule = rule(6, 15);
+
 /// Wrong passwords at the door of one site, from one place.
 pub const WALL_IP: Rule = rule(10, 15);
 

@@ -212,6 +212,25 @@ fn read(files: &[PathBuf], which: Which, search: &str, show: &str) -> Vec<String
     out
 }
 
+/// The last errors a site wrote down, newest first and without repeats.
+pub async fn recent_errors(state: &AppState, tenant: &Tenant, most: usize) -> Vec<String> {
+    let files = Which::Site.files(state, &tenant.slug);
+    let lines = tokio::task::spawn_blocking(move || read(&files, Which::Site, "", "error")).await.unwrap_or_default();
+    let home = format!("{}/", state.config.tenant_dir(&tenant.id).display());
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        // The same without its time.
+        let what = line.split_once(' ').map_or(line.as_str(), |(_, rest)| rest).to_string();
+        if !out.iter().any(|o| o.ends_with(&what)) {
+            out.push(line.replace(&home, "").chars().take(400).collect());
+        }
+        if out.len() == most {
+            break;
+        }
+    }
+    out
+}
+
 pub async fn part(state: &AppState, tenant: &Tenant, base: &str, query: &HashMap<String, String>) -> Result<String> {
     let which = Which::of(query);
     let (search, show) = (query.get("q").map(|q| q.trim()).unwrap_or(""), query.get("show").map(String::as_str).unwrap_or(""));

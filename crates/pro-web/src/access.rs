@@ -1,5 +1,5 @@
 //! Opening a site's admin in one click, and passing a site to somebody else.
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use pro_core::{BillingMode, ProError, Result, StaffRole, Tenant, TenantStatus};
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::auth;
 use crate::reply::{self, redirect_with};
 use crate::state::AppState;
-use crate::view::Flash;
+use crate::view::{self, Flash};
 
 /// Refuse when another website sent the browser here. Opening an admin is a
 /// GET, so that it can be a plain link in a new tab: a form would be stopped
@@ -20,8 +20,8 @@ pub(crate) fn from_here(headers: &HeaderMap) -> Result<()> {
     }
 }
 
-/// Start the site if it sleeps, get a link that signs in once, and go there.
-async fn open(state: &AppState, tenant: &Tenant, email: Option<&str>) -> Result<Response> {
+/// Start the site if it sleeps, and get a link that signs in once.
+async fn open(state: &AppState, tenant: &Tenant, email: Option<&str>) -> Result<String> {
     if !tenant.status.is_routable() {
         return Err(ProError::BadRequest("This site cannot be opened right now.".into()));
     }
@@ -30,32 +30,87 @@ async fn open(state: &AppState, tenant: &Tenant, email: Option<&str>) -> Result<
     match crate::site::sign_in_path(state, tenant, email).await {
         // Past the site's own maintenance page or password too, so that the
         // admin's previews of the site work.
-        Ok(path) => Ok(reply::redirect(&crate::rules::way_in(state, tenant, &origin, &path).await?)),
+        Ok(path) => crate::rules::way_in(state, tenant, &origin, &path).await,
         // An older CMS cannot do this; its own sign-in page still works.
-        Err(ProError::NotFound(_)) => Ok(reply::redirect(&format!("{origin}/vuuut/"))),
+        Err(ProError::NotFound(_)) => Ok(format!("{origin}/vuuut/")),
         Err(e) => Err(e),
     }
 }
 
-/// `GET /owner/sites/{id}/open`.
-pub async fn owner_open(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+/// A site staff may sign in to now.
+async fn for_staff(state: &AppState, id: &str) -> Result<Tenant> {
+    let tenant = pro_db::tenants::get(&state.db, id).await?;
+    if !tenant.allows_support() {
+        return Err(ProError::Forbidden(
+            "This customer has not allowed support to sign in. They can switch it on under \
+             Settings on their site's page."
+                .into(),
+        ));
+    }
+    Ok(tenant)
+}
+
+/// `GET /owner/sites/{id}/open`. One's own sites open at once; for a
+/// customer's, staff say why first.
+pub async fn owner_open(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
     let chrome = state.chrome(&headers);
     reply::or_redirect(&format!("/owner/sites/{id}"), &chrome, async {
         from_here(&headers)?;
         let member = auth::staff_with(&state, &headers, StaffRole::Support).await?;
-        let tenant = pro_db::tenants::get(&state.db, &id).await?;
-        if !tenant.allows_support() {
-            return Err(ProError::Forbidden(
-                "This customer has not allowed support to sign in. They can switch it on under \
-                 Settings on their site's page."
-                    .into(),
-            ));
+        let tenant = for_staff(&state, &id).await?;
+        if tenant.is_own() {
+            let to = open(&state, &tenant, None).await?;
+            pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "tenant.admin_opened",
+                Some(&tenant.id), Some(&tenant.account_id), serde_json::json!({"by": member.email})).await;
+            return Ok(reply::redirect(&to));
+        }
+        let body = format!(
+            r#"{}<div class="card padded narrow">{}</div>"#,
+            view::page_head(&format!("Open {}", tenant.name), "This is a customer's site. They see when you were there, and why.", ""),
+            view::form(&format!("/owner/sites/{}/open", tenant.id), &format!(
+                r#"{}<button class="btn" type="submit">{} Open admin</button>"#,
+                view::field_full("reason", "Why do you open it?", "text", query.get("reason").map(String::as_str).unwrap_or(""), Some("Such as “Request #1042: the menu is empty on phones”."), r#" required minlength="5" maxlength="200" autofocus"#),
+                view::svg("open"),
+            )),
+        );
+        Ok(crate::console::shell(&state, chrome.theme, &tenant.name, crate::console::Tab::Sites, &member, Flash::from_query(&query).as_ref(), &body))
+    }.await)
+}
+
+/// `POST /owner/sites/{id}/open`.
+pub async fn owner_open_why(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, axum::Form(form): axum::Form<HashMap<String, String>>) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect(&format!("/owner/sites/{id}/open"), &chrome, async {
+        auth::require_same_origin(&headers, &state.config.host())?;
+        let member = auth::staff_with(&state, &headers, StaffRole::Support).await?;
+        let tenant = for_staff(&state, &id).await?;
+        let reason: String = form.get("reason").map(|r| r.trim()).unwrap_or("").chars().take(200).collect();
+        if reason.chars().count() < 5 {
+            return Err(ProError::BadRequest("Say in a few words why you open this site.".into()));
         }
         let to = open(&state, &tenant, None).await?;
         pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "tenant.admin_opened",
-            Some(&tenant.id), Some(&tenant.account_id), serde_json::json!({"by": member.email})).await;
-        Ok(to)
+            Some(&tenant.id), Some(&tenant.account_id), serde_json::json!({"by": member.email, "reason": reason})).await;
+        Ok(reply::leave(&to))
     }.await)
+}
+
+/// When staff signed in to a site, for its owner.
+pub async fn visits_of_support(state: &AppState, tenant: &Tenant) -> Result<String> {
+    let mut rows = String::new();
+    for e in pro_db::audit::list(&state.db, Some(&tenant.id), None, 500, 0).await?.iter().filter(|e| e.action == "tenant.admin_opened").take(10) {
+        let name = match e.actor.strip_prefix("staff:") {
+            Some(id) => pro_db::staff::get(&state.db, id).await.map(|s| s.name).unwrap_or_default(),
+            None => String::new(),
+        };
+        rows.push_str(&format!(
+            r#"<tr><td class="muted">{}</td><td>{}</td><td class="wrap">{}</td></tr>"#,
+            view::esc(&view::when(Some(&e.created_at))),
+            view::esc(name.split_whitespace().next().unwrap_or("Support")),
+            view::esc(e.meta["reason"].as_str().unwrap_or("No reason was asked for then.")),
+        ));
+    }
+    Ok(if rows.is_empty() { String::new() } else { view::table(&["Support was here", "Who", "Why"], &rows) })
 }
 
 /// `GET /dashboard/sites/{id}/open`: as themselves when the site knows their
@@ -64,9 +119,9 @@ pub async fn customer_open(State(state): State<AppState>, headers: HeaderMap, Pa
     let chrome = state.chrome(&headers);
     reply::or_redirect(&format!("/dashboard/sites/{id}"), &chrome, async {
         from_here(&headers)?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let tenant = auth::owned_any(&state, &account, &id).await?;
-        open(&state, &tenant, Some(&account.email)).await
+        Ok(reply::redirect(&open(&state, &tenant, Some(&account.me.email)).await?))
     }.await)
 }
 
@@ -77,12 +132,12 @@ pub async fn customer_support(State(state): State<AppState>, headers: HeaderMap,
     let chrome = state.chrome(&headers);
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let tenant = auth::owned_tenant(&state, &account, &id).await?;
         let allow = form.get("allow").map(String::as_str) == Some("yes");
         let until = allow.then(|| pro_core::days_from_now(7));
         pro_db::tenants::set_support_until(&state.db, &tenant.id, until.as_deref()).await?;
-        pro_db::audit::record(&state.db, &format!("account:{}", account.id),
+        pro_db::audit::record(&state.db, &account.actor(),
             if allow { "tenant.support_allowed" } else { "tenant.support_ended" },
             Some(&tenant.id), Some(&account.id), serde_json::json!({})).await;
         Ok(redirect_with(&back, Flash::ok(if allow {
@@ -173,7 +228,7 @@ pub async fn to_customer(state: &AppState, tenant: &Tenant, email: &str, name: &
 
     let link = if new {
         let token = pro_db::tokens::issue(&state.db, pro_db::tokens::RESET_PASSWORD, "account", &account.id, serde_json::json!({})).await?;
-        state.url(&format!("/reset?token={}", crate::view::urlencode(&token)))
+        state.url(&format!("/reset?token={}", view::urlencode(&token)))
     } else {
         state.url(&format!("/dashboard/sites/{}", tenant.id))
     };

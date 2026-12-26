@@ -418,6 +418,16 @@ pub static REGISTRY: &[SettingDef] = &[
         min_role: StaffRole::Admin,
         fallback: |_| Value::String(String::new()),
     },
+    SettingDef {
+        key: "signup.staffTwoStep",
+        group: "Signup",
+        label: "Staff sign in with two steps",
+        help: "Everybody on the staff needs an authenticator app or a passkey, and is asked to set it up \
+               when they next sign in. An install on your own computer never asks for it.",
+        kind: Kind::Bool,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Bool(true),
+    },
     // ---- Platform --------------------------------------------------------
     SettingDef {
         key: "platform.name",
@@ -640,6 +650,43 @@ pub static REGISTRY: &[SettingDef] = &[
         kind: Kind::Bool,
         min_role: StaffRole::Admin,
         fallback: |_| Value::Bool(true),
+    },
+    // ---- Support ---------------------------------------------------------
+    SettingDef {
+        key: "support.places",
+        group: "Support",
+        label: "Where answers are looked up",
+        help: "Addresses of help centers made with the Docs app of Vuuut, separated by commas. They are \
+               searched before a customer writes to you. What the customer typed is sent there, without \
+               their name. Empty switches it off.",
+        kind: Kind::Text,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::String("https://vuuut.com/helpdesk, https://vuuut.com/docs".into()),
+    },
+    SettingDef {
+        key: "support.to",
+        group: "Support",
+        label: "Email new requests to",
+        help: "Addresses separated by commas. Empty sends them where alerts go. An install on your own \
+               computer never sends any.",
+        kind: Kind::Text,
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "support.closeDays",
+        group: "Support",
+        label: "Close answered requests after (days)",
+        help: "When the customer does not write back. Writing again opens it again.",
+        kind: Kind::Int { min: 1, max: 365 },
+        min_role: StaffRole::Admin,
+        fallback: |_| Value::from(14),
+    },
+    SettingDef {
+        key: "emails.off", group: "Platform", label: "Automatic emails",
+        help: "Which automatic emails customers get, chosen under Notices.",
+        kind: Kind::Managed, min_role: StaffRole::Admin,
+        fallback: |_| Value::Array(Vec::new()),
     },
     // ---- Alerts ----------------------------------------------------------
     SettingDef {
@@ -1427,6 +1474,10 @@ impl Effective {
         self.bool("signup.requireEmailVerification")
     }
 
+    pub fn staff_two_step(&self) -> bool {
+        self.bool("signup.staffTwoStep")
+    }
+
     /// The plan a signup with no choice lands on: the configured default if it
     /// still exists and is purchasable, else the cheapest that is.
     pub fn default_plan(&self) -> Option<crate::plans::Plan> {
@@ -1489,6 +1540,24 @@ impl Effective {
 
     pub fn alert_addresses(&self) -> Vec<String> {
         self.string("alerts.to").split(',').map(str::trim).filter(|a| crate::looks_like_email(a)).map(str::to_string).collect()
+    }
+
+    /// Help centers to look for answers in, without a slash at the end.
+    pub fn help_places(&self) -> Vec<String> {
+        self.string("support.places").split(',').map(|p| p.trim().trim_end_matches('/')).filter(|p| p.starts_with("https://") || p.starts_with("http://")).map(str::to_string).take(4).collect()
+    }
+
+    pub fn help_addresses(&self) -> Vec<String> {
+        self.string("support.to").split(',').map(str::trim).filter(|a| crate::looks_like_email(a)).map(str::to_string).collect()
+    }
+
+    pub fn help_close_days(&self) -> i64 {
+        self.int("support.closeDays")
+    }
+
+    /// Whether customers get this automatic email.
+    pub fn sends_email(&self, key: &str) -> bool {
+        !self.get("emails.off").as_array().is_some_and(|off| off.iter().any(|k| k == key))
     }
 
     pub fn alert_disk_percent(&self) -> i64 {

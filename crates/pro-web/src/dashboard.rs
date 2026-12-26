@@ -11,11 +11,11 @@
 use axum::extract::{Form, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use pro_core::{Account, DomainKind, ProError, Result, Tenant, TenantStatus};
+use pro_core::{Account, DomainKind, Need, ProError, Result, Tenant, TenantStatus};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-use crate::auth;
+use crate::auth::{self, Acting};
 use crate::reply::{self, redirect_with};
 use crate::here::{Fields, Here, Side};
 use crate::owner_site::Part;
@@ -29,29 +29,31 @@ pub(crate) enum Tab {
     Domains,
     Usage,
     Billing,
+    Team,
+    Support,
     Account,
     Search,
 }
 
-/// The dashboard's navigation.
-pub(crate) fn nav(active: Tab) -> Vec<NavItem> {
-    vec![
+/// The dashboard's navigation: what this person can do in this account.
+fn nav(active: Tab, who: &Acting) -> Vec<NavItem> {
+    let mut items = vec![
         NavItem::new("Sites", "/dashboard", "sites", "blue", active == Tab::Sites),
         NavItem::new("Domains", "/dashboard/domains", "globe", "amber", active == Tab::Domains),
         NavItem::new("Usage", "/dashboard/usage", "chart", "teal", active == Tab::Usage),
-        NavItem::new("Billing", "/dashboard/billing", "billing", "green", active == Tab::Billing),
-        NavItem::new("Account", "/dashboard/account", "person", "purple", active == Tab::Account),
-    ]
-}
-
-/// The account block in the rail's foot.
-pub(crate) fn who(account: &Account) -> Who {
-    Who {
-        name: account.name.clone(),
-        detail: account.email.clone(),
-        href: Some("/dashboard/account".into()),
-        signout: "/dashboard/signout".into(),
+    ];
+    if who.may(Need::Money) {
+        items.push(NavItem::new("Billing", "/dashboard/billing", "billing", "green", active == Tab::Billing));
     }
+    if who.may(Need::Own) {
+        items.push(NavItem::new("Team", "/dashboard/team", "people", "pink", active == Tab::Team));
+    }
+    items.push(NavItem::new("Support", "/dashboard/support", "help", "teal", active == Tab::Support).waiting(who.answers));
+    items.push(NavItem::new("Account", "/dashboard/account", "person", "purple", active == Tab::Account));
+    if who.others {
+        items.push(NavItem::new("Switch account", "/dashboard/accounts", "swap", "slate", false));
+    }
+    items
 }
 
 pub(crate) fn shell(
@@ -59,24 +61,35 @@ pub(crate) fn shell(
     theme: Theme,
     title: &str,
     tab: Tab,
-    account: &Account,
+    account: &Acting,
     flash: Option<&Flash>,
     body: &str,
 ) -> Response {
     let platform = state.platform_name();
-    let nav = nav(tab);
-    let who = who(account);
+    let nav = nav(tab, account);
+    let who = Who {
+        name: account.me.name.clone(),
+        detail: account.me.email.clone(),
+        href: Some("/dashboard/account".into()),
+        signout: "/dashboard/signout".into(),
+    };
+    let allowed = match tab {
+        Tab::Sites | Tab::Domains | Tab::Usage => account.may(Need::Work),
+        _ => true,
+    };
+    let frozen = (!allowed).then(|| view::freeze(body));
     reply::html(view::page(Page {
         title,
         platform: &platform,
-        tag: None,
+        // Whose account this is, when it is not one's own.
+        tag: (!account.is_own()).then_some(account.name.as_str()),
         brand_href: "/dashboard",
         search: Some("/dashboard/search"),
         nav: &nav,
         who: Some(&who),
         flash,
         theme,
-        body,
+        body: frozen.as_deref().unwrap_or(body),
     }))
 }
 
@@ -103,32 +116,34 @@ async fn sites_inner(
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> Result<Response> {
-    let account = auth::account(state, headers).await?;
-    let tenants = pro_db::tenants::list_for_account(&state.db, &account.id).await?;
+    let account = auth::account(state, headers, pro_core::Need::Look).await?;
+    let tenants = account.sites(state).await?;
     let live = state.live();
 
     // A customer who has not confirmed their address cannot provision yet,
     // and saying so plainly is better than a Create button that refuses.
     let unverified = live.require_email_verification() && !account.is_verified();
-    let notice = if unverified {
+    let mut notice = if unverified && account.is_own() {
         crate::public::verify_notice(&account.email, state.mailer().is_live())
     } else {
         String::new()
     };
+    notice.push_str(&crate::notices::for_customer(state, &account).await?);
+    let can_make = account.may(Need::Own);
 
     let body = if tenants.is_empty() {
         format!(
             "{head}{notice}{empty}",
             head = view::page_head(
-                &format!("Welcome, {}", first_name(&account)),
-                "You have no sites yet.",
+                &if account.is_own() { format!("Welcome, {}", first_name(&account)) } else { format!("The sites of {}", account.name) },
+                if account.is_own() && account.others { "You have no sites of your own yet. Those you were invited to are under “Switch account”." } else { "No sites yet." },
                 ""
             ),
             notice = notice,
             empty = view::empty(
                 "Install your first site",
                 "A Vuuut publication on your own address, ready to write in, in a few seconds.",
-                if unverified { None } else { Some(("Create a site", "/dashboard/new")) },
+                if unverified || !can_make { None } else { Some(("Create a site", "/dashboard/new")) },
             ),
         )
     } else {
@@ -155,12 +170,14 @@ async fn sites_inner(
 <td>{status} {sleeping}</td>
 <td>{plan}</td>
 <td class="muted">{seen}</td>
-<td class="end"><a class="btn tonal small" href="/dashboard/sites/{id}/open" rel="noopener" target="_blank">{open} Admin</a></td>
+<td class="end">{open}</td>
 </tr>"#,
                 id = view::attr(&tenant.id),
                 name = esc(&tenant.name),
                 address = esc(&address),
-                open = view::svg("open"),
+                open = if account.role_at(&tenant.id).is_some_and(|r| r.may(Need::Work)) {
+                    format!(r#"<a class="btn tonal small" href="/dashboard/sites/{}/open" rel="noopener" target="_blank">{} Admin</a>"#, attr(&tenant.id), view::svg("open"))
+                } else { String::new() },
                 status = view::tenant_pill(tenant.status),
                 sleeping = if tenant.status != TenantStatus::Active {
                     String::new()
@@ -179,12 +196,12 @@ async fn sites_inner(
 <p class="footnote">Sites with no recent traffic are paused to save resources, and wake
 automatically on the next visit — usually within a second.</p>"#,
             head = view::page_head(
-                "Your sites",
+                &if account.is_own() { "Your sites".to_string() } else { format!("The sites of {}", account.name) },
                 &format!("{} site{}", tenants.len(), if tenants.len() == 1 { "" } else { "s" }),
-                &format!(
+                &if can_make { format!(
                     r#"<a class="btn" href="/dashboard/new">{} New site</a>"#,
                     view::svg("add")
-                ),
+                ) } else { String::new() },
             ),
             notice = notice,
             table = view::table(
@@ -232,7 +249,7 @@ async fn new_site_form_inner(
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> Result<Response> {
-    let account = auth::account(state, headers).await?;
+    let account = auth::account(state, headers, pro_core::Need::Own).await?;
     let live = state.live();
 
     if live.require_email_verification() && !account.is_verified() {
@@ -372,7 +389,28 @@ async fn create_site_inner(
     form: Fields,
 ) -> Result<Response> {
     auth::require_same_origin(headers, &state.config.host())?;
-    let account = auth::account(state, headers).await?;
+    let account = auth::account(state, headers, pro_core::Need::Own).await?;
+    let coupon = form.get("coupon");
+    let made = make_site(state, &account, &form, &account.actor()).await?;
+    if let Some(provider) = &made.pay {
+        return to_checkout(state, provider.as_ref(), &account, &made.plan, &made.tenant, "site creation", &coupon).await;
+    }
+    let page = format!("/dashboard/sites/{}", made.tenant.id);
+    Ok(if made.in_steps { reply::redirect(&page) } else { redirect_with(&page, Flash::ok("Your site is ready.")) })
+}
+
+/// A site somebody just asked for.
+pub(crate) struct Made {
+    pub tenant: Tenant,
+    plan: pro_core::Plan,
+    /// It is being built, and has a page that says how far it is.
+    in_steps: bool,
+    /// Who takes the payment it waits for.
+    pub pay: Option<Box<dyn pro_billing::Provider>>,
+}
+
+/// Make a site for an account, from the form or the API.
+pub(crate) async fn make_site(state: &AppState, account: &Acting, form: &Fields, actor: &str) -> Result<Made> {
     let live = state.live();
 
     if live.require_email_verification() && !account.is_verified() {
@@ -384,7 +422,7 @@ async fn create_site_inner(
     // A plan, or one more site at its own price.
     let asked = form.get("plan");
     let (plan, sold_as) = match asked.strip_prefix(pro_core::extras::PREFIX) {
-        Some(extra) => crate::selling::further_site(state, &account).await?.into_iter().find(|(e, _)| e.slug == extra).map(|(e, p)| (p, Some(e))),
+        Some(extra) => crate::selling::further_site(state, account).await?.into_iter().find(|(e, _)| e.slug == extra).map(|(e, p)| (p, Some(e))),
         None => live.plans().into_iter().find(|p| p.slug == asked).map(|p| (p, None)),
     }
     .ok_or_else(|| ProError::BadRequest("Choose a plan.".into()))?;
@@ -426,12 +464,12 @@ async fn create_site_inner(
     let period_start = pro_core::now_iso();
     // An empty site is there in a second or two, so it is made right here.
     // Anything else is a job with steps to look at.
-    let starts_with = crate::building::wanted(state, &account, &form).await?;
+    let starts_with = crate::building::wanted(state, account, form).await?;
     let in_steps = starts_with.is_some();
     let tenant = match starts_with {
         Some((content, theme, key)) => {
             crate::building::start(state, crate::building::New {
-                account: &account,
+                account,
                 plan: &plan,
                 slug: &slug,
                 title,
@@ -468,7 +506,6 @@ async fn create_site_inner(
         }
         None => tenant,
     };
-    let coupon = form.get("coupon");
 
     // The edge caches hostname lookups, and this tenant's subdomain is new.
     state.tell(crate::state::News::Hosts);
@@ -476,7 +513,7 @@ async fn create_site_inner(
 
     pro_db::audit::record(
         &state.db,
-        &format!("account:{}", account.id),
+        actor,
         "tenant.created",
         Some(&tenant.id),
         Some(&account.id),
@@ -484,14 +521,14 @@ async fn create_site_inner(
     )
     .await;
 
-    // Payment first: the site stays closed and the customer goes straight to
-    // the checkout, rather than getting a working site and a bill later.
-    if let (Some(provider), true) = (&provider, in_steps) {
-        // It is closed once it is built, unless the payment is quicker.
-        return to_checkout(state, provider.as_ref(), &account, &plan, &tenant, "site creation", &coupon).await;
-    }
-    if let Some(provider) = provider {
-        return start_paid_site(state, provider, &account, &plan, &tenant, &coupon).await;
+    // Payment first: the site stays closed until it has come. One that is
+    // built in steps is closed once it is built, unless the payment is quicker.
+    if payment_first {
+        if !in_steps {
+            crate::agent::suspend_site(state, &tenant, pro_core::suspension::AWAITING_PAYMENT).await?;
+        }
+        let tenant = pro_db::tenants::get(&state.db, &tenant.id).await?;
+        return Ok(Made { tenant, plan, in_steps, pay: provider });
     }
 
     // A trial subscription so the plan's periodic limits have a start date and
@@ -523,52 +560,11 @@ async fn create_site_inner(
         .await;
     }
 
-    if in_steps {
-        return Ok(reply::redirect(&format!("/dashboard/sites/{}", tenant.id)));
+    if !in_steps {
+        let site_url = state.config.tenant_url(&tenant.slug);
+        let _ = state.send(pro_mail::templates::site_ready(&live.platform_name(), &account.email, &account.name, &site_url)).await;
     }
-
-    let site_url = state.config.tenant_url(&tenant.slug);
-    let _ = state.send(pro_mail::templates::site_ready(
-            &live.platform_name(),
-            &account.email,
-            &account.name,
-            &site_url,
-        ))
-        .await;
-
-    Ok(redirect_with(
-        &format!("/dashboard/sites/{}", tenant.id),
-        Flash::ok("Your site is ready."),
-    ))
-}
-
-/// A site on a platform that takes payment before the site opens: built,
-/// closed, and handed to the provider's checkout.
-///
-/// The site is provisioned rather than deferred because the address has to be
-/// claimed the moment the customer picks it — a reservation that lived only
-/// until a webhook arrived would let two customers be sold the same subdomain.
-/// What it is *not* is open: it is suspended, which is the same state a lapsed
-/// site sits in, so the payment webhook that reopens one reopens this one too
-/// and no second lifecycle has to be invented. The public half is closed and
-/// the admin still answers, which is what lets the owner come back and pay.
-///
-/// No `site_ready` email goes out here. The site is not ready, and saying so
-/// is the provider's job once the money has moved.
-async fn start_paid_site(
-    state: &AppState,
-    provider: Box<dyn pro_billing::Provider>,
-    account: &Account,
-    plan: &pro_core::Plan,
-    tenant: &Tenant,
-    coupon: &str,
-) -> Result<Response> {
-    crate::agent::suspend_site(state, tenant,
-        pro_core::suspension::AWAITING_PAYMENT,
-    )
-    .await?;
-
-    to_checkout(state, provider.as_ref(), account, plan, tenant, "site creation", coupon).await
+    Ok(Made { tenant, plan, in_steps, pay: None })
 }
 
 /// Hand the customer to the provider's checkout for this site's own plan.
@@ -579,7 +575,7 @@ async fn start_paid_site(
 async fn to_checkout(
     state: &AppState,
     provider: &dyn pro_billing::Provider,
-    account: &Account,
+    account: &Acting,
     plan: &pro_core::Plan,
     tenant: &Tenant,
     reason: &'static str,
@@ -603,7 +599,7 @@ async fn to_checkout(
 
     pro_db::audit::record(
         &state.db,
-        &format!("account:{}", account.id),
+        &account.actor(),
         "checkout.started",
         Some(&tenant.id),
         Some(&account.id),
@@ -655,7 +651,7 @@ pub async fn pay_site(
 
 async fn pay_site_inner(state: &AppState, headers: &HeaderMap, id: &str, coupon: String) -> Result<Response> {
     auth::require_same_origin(headers, &state.config.host())?;
-    let account = auth::account(state, headers).await?;
+    let account = auth::account(state, headers, pro_core::Need::Money).await?;
     let tenant = auth::owned_tenant(state, &account, id).await?;
     let live = state.live();
 
@@ -737,7 +733,7 @@ pub(crate) const PARTS: [Part; 10] = [
 
 /// The site's name, address and state, and whatever has to be said about it
 /// before anything else.
-pub(crate) async fn site_head(state: &AppState, tenant: &Tenant) -> Result<String> {
+pub(crate) async fn site_head(state: &AppState, tenant: &Tenant, can: bool) -> Result<String> {
     let host = crate::own::host_of(state, tenant).await?;
     // The address as the customer would type it, and the origin to link to —
     // both carry the edge's port, which in development is not 80.
@@ -762,10 +758,9 @@ pub(crate) async fn site_head(state: &AppState, tenant: &Tenant) -> Result<Strin
             },
         ),
         &if tenant.status.is_routable() { format!(
-            r#"<a class="btn outlined" href="{origin}" rel="noopener" target="_blank">Visit</a><a class="btn" href="/dashboard/sites/{id}/open" rel="noopener" target="_blank">{open} Open admin</a>"#,
+            r#"<a class="btn outlined" href="{origin}" rel="noopener" target="_blank">Visit</a>{admin}"#,
             origin = attr(&origin),
-            id = attr(&tenant.id),
-            open = view::svg("open"),
+            admin = if can { format!(r#"<a class="btn" href="/dashboard/sites/{}/open" rel="noopener" target="_blank">{} Open admin</a>"#, attr(&tenant.id), view::svg("open")) } else { String::new() },
         ) } else { String::new() },
     );
 
@@ -832,13 +827,13 @@ async fn site_inner(
     query: &HashMap<String, String>,
     part: Part,
 ) -> Result<Response> {
-    let account = auth::account(state, headers).await?;
+    let account = auth::account(state, headers, pro_core::Need::Look).await?;
     let tenant = auth::owned_any(state, &account, id).await?;
     if let Some(to) = crate::staging::to_parent(Side::Customer, &tenant) {
         return Ok(to);
     }
     if crate::building::is_building(&tenant) {
-        let body = format!("{}{}", site_head(state, &tenant).await?, crate::building::unfinished(&tenant, Side::Customer, true));
+        let body = format!("{}{}", site_head(state, &tenant, account.may(Need::Work)).await?, crate::building::unfinished(&tenant, Side::Customer, true));
         return Ok(shell(state, theme, &tenant.name, Tab::Sites, &account, Flash::from_query(query).as_ref(), &body));
     }
     let live = state.live();
@@ -954,6 +949,7 @@ creating a site.</p>"#
                 if allowed { "Stop now" } else { "Allow for 7 days" },
             ),
         )));
+        body.push_str(&crate::access::visits_of_support(state, &tenant).await?);
     body.push_str(&crate::versions::settings_part(state, &tenant, &format!("/dashboard/sites/{}", tenant.id), true).await?);
     body.push_str(&view::section("Maintenance"));
     body.push_str(&view::rows(&format!(
@@ -970,7 +966,7 @@ creating a site.</p>"#
                 None
             ),
         ),
-        delete = if tenant.status == TenantStatus::PendingDeletion {
+        delete = if tenant.status == TenantStatus::PendingDeletion || !account.may(Need::Own) {
             String::new()
         } else {
             view::row(
@@ -991,6 +987,9 @@ creating a site.</p>"#
         },
     )));
 
+    if account.is_own() {
+        body.push_str(&crate::team::transfer_part(state, &tenant).await?);
+    }
     if pro_provision::click::Settings::load(&state.config)?.is_some() {
         body.push_str(&view::section("Vuuut Click analytics"));
         type ClickSyncRow=(String,i64,i64,Option<String>,Option<String>);
@@ -1223,7 +1222,7 @@ pub async fn add_domain(
     let back = format!("/dashboard/sites/{id}/domains");
     reply::or_redirect(&back, &chrome, async {
         let added = add_domain_inner(&state, &headers, &id, &form.domain).await?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let outcome = crate::dns_providers::auto_setup(&state, &account, &added).await;
         Ok(redirect_with(&format!("/dashboard/domains/{}", added.id), outcome.flash(&added.domain)))
     }.await)
@@ -1240,9 +1239,9 @@ pub(crate) async fn add_domain_inner(
     domain: &str,
 ) -> Result<pro_core::Domain> {
     auth::require_same_origin(headers, &state.config.host())?;
-    let account = auth::account(state, headers).await?;
+    let account = auth::account(state, headers, pro_core::Need::Work).await?;
     let tenant = auth::owned_tenant(state, &account, tenant_id).await?;
-    attach_domain(state, &tenant, domain, &format!("account:{}", account.id)).await
+    attach_domain(state, &tenant, domain, &account.actor()).await
 }
 
 /// Attach a domain to a site and start looking for its DNS records. Shared by
@@ -1321,7 +1320,7 @@ pub async fn check_domain(
     let back = to.path(&tenant_id, &domain_id);
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let tenant = auth::owned_tenant(&state, &account, &tenant_id).await?;
         let domain = crate::domains::of_tenant(&state, &tenant, &domain_id).await?;
         Ok(crate::domains::check_and_report(&state, &domain, &back).await?)
@@ -1338,9 +1337,9 @@ pub async fn set_primary_domain(
     let back = to.path(&tenant_id, &domain_id);
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let tenant = auth::owned_tenant(&state, &account, &tenant_id).await?;
-        crate::domains::make_primary(&state, &tenant, &domain_id, &format!("account:{}", account.id))
+        crate::domains::make_primary(&state, &tenant, &domain_id, &account.actor())
             .await?;
         Ok(redirect_with(&back, Flash::ok("Primary address updated.")))
     }.await)
@@ -1363,10 +1362,10 @@ pub async fn remove_domain(
     };
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let tenant = auth::owned_tenant(&state, &account, &tenant_id).await?;
         let removed =
-            crate::domains::detach(&state, &tenant, &domain_id, &format!("account:{}", account.id))
+            crate::domains::detach(&state, &tenant, &domain_id, &account.actor())
                 .await?;
         Ok(redirect_with(&after, Flash::ok(format!("{} removed.", removed.domain))))
     }.await)
@@ -1385,7 +1384,7 @@ pub async fn restart_site(
     let back = format!("/dashboard/sites/{id}/settings");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let tenant = auth::owned_tenant(&state, &account, &id).await?;
         state.supervisor.restart(&tenant).await?;
         Ok(redirect_with(&back, Flash::ok("Site restarted.")))
@@ -1401,7 +1400,7 @@ pub async fn backup_site(
     let back = format!("/dashboard/sites/{id}/backups");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let tenant = auth::owned_tenant(&state, &account, &id).await?;
 
         // Queued rather than run inline: archiving a large site takes longer
@@ -1433,7 +1432,7 @@ pub async fn download_backup(
     let back = format!("/dashboard/sites/{id}/backups");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
         let tenant = auth::owned_tenant(&state, &account, &id).await?;
 
         let (backup, file) = crate::open_backup(&state, &tenant.id, &backup_id).await?;
@@ -1454,7 +1453,7 @@ pub async fn delete_site(
     let back = format!("/dashboard/sites/{id}");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Own).await?;
         let tenant = auth::owned_tenant(&state, &account, &id).await?;
 
         // A snapshot before the clock starts, so even a customer who deletes
@@ -1471,7 +1470,7 @@ pub async fn delete_site(
         pro_db::tenants::schedule_deletion(&state.db, &tenant.id, 30).await?;
         pro_db::audit::record(
             &state.db,
-            &format!("account:{}", account.id),
+            &account.actor(),
             "tenant.deletion_scheduled",
             Some(&tenant.id),
             Some(&account.id),
@@ -1495,7 +1494,7 @@ pub async fn restore_site(
     let back = format!("/dashboard/sites/{id}");
     reply::or_redirect(&back, &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Own).await?;
         let tenant = auth::owned_tenant(&state, &account, &id).await?;
 
         if tenant.status != TenantStatus::PendingDeletion {
@@ -1504,7 +1503,7 @@ pub async fn restore_site(
         pro_db::tenants::clear_deletion(&state.db, &tenant.id).await?;
         pro_db::audit::record(
             &state.db,
-            &format!("account:{}", account.id),
+            &account.actor(),
             "tenant.deletion_cancelled",
             Some(&tenant.id),
             Some(&account.id),
@@ -1522,12 +1521,12 @@ pub async fn click_action(State(state):State<AppState>,headers:HeaderMap,Path(id
     let back=format!("/dashboard/sites/{id}/settings");
     reply::or_redirect(&back,&chrome,async {
         auth::require_same_origin(&headers,&state.config.host())?;
-        let account=auth::account(&state,&headers).await?;
+        let account=auth::account(&state, &headers, pro_core::Need::Work).await?;
         auth::owned_tenant(&state,&account,&id).await?;
         if pro_provision::click::Settings::load(&state.config)?.is_none() {return Err(ProError::BadRequest("The platform has not configured Click".into()));}
         let action=form.get("action").map(String::as_str).unwrap_or("");
         pro_provision::click::action(&state.db,&id,action).await?;
-        pro_db::audit::record(&state.db,&format!("account:{}",account.id),&format!("click.{action}"),Some(&id),Some(&account.id),serde_json::json!({})).await;
+        pro_db::audit::record(&state.db,&account.actor(),&format!("click.{action}"),Some(&id),Some(&account.id),serde_json::json!({})).await;
         Ok(redirect_with(&back,Flash::ok("Analytics change queued.")))
     }.await)
 }

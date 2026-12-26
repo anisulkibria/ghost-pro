@@ -820,6 +820,71 @@ in Paddle.
 To try payments without a provider, on a platform at a local address only, set
 `billing.testApi` in `pro.json` to the address of a stand-in for their APIs.
 
+## Signing in, teams and staff
+
+**Two steps.** Customers and staff can add an authenticator app and passkeys
+under Account. On a public address everybody on the staff has to: whoever has
+neither is asked to set up an app after the password, the next time they sign
+in. Settings → Signup & security switches that off. An install on your own
+computer never asks.
+
+Passkeys belong to the address they were made on. When the panel moves to
+another address, they have to be made again; the authenticator app keeps
+working. So sign in with the app first after a move.
+
+Somebody who lost the phone and the recovery codes is let back in by another
+owner (Staff → Reset two steps), a customer by an administrator (Subscribers →
+Manage). When no other owner is left:
+
+```sh
+vuuut-pro reset-two-step --email you@example.com
+```
+
+**Teams.** A customer invites others under Team, to the whole account or to one
+site, as owner, billing, developer or viewer. Each has an account of their own
+and changes between accounts in the menu. A site can also be given to somebody
+else for good, under Settings on its page. What the first owner paid through a
+payment provider has to be cancelled first; the days that are left go along.
+
+**Staff.** On top of the three roles, an owner closes parts of the console for
+somebody or lets them only look: Staff → What they see. Whoever opens a
+customer's site says why, and the customer reads it on the site's Settings tab.
+
+## Support, notices and the status page
+
+- **Support** has the requests of customers. Before they write, the dashboard
+  looks for an answer in the help centers named in Settings → Support, which
+  are vuuut.com's unless you change them. The words the customer typed are sent
+  there, and nothing about who they are. New requests are emailed to the address
+  set there, or to where alerts go.
+- **Notices** are shown at the top of the dashboard of all customers or of one
+  list from the Subscribers screen, and can go out by email as well.
+- **The status page** is at `/status`, with the same as JSON at `/status.json`.
+  It says what you write under Notices → Status page. It runs on this server, so
+  it cannot tell anybody that the whole server is down.
+- **Automatic emails** are listed, shown and switched off under Notices →
+  Automatic emails. None leave an install on your own computer.
+
+## The API, webhooks and the terminal
+
+Customers make keys under Account → API, owners under API in the console. A key
+of the console reaches every site. The page lists every address and right.
+Keys are shown once and kept as a hash.
+
+```sh
+curl https://pro.example.com/api/v1/sites -H "Authorization: Bearer vp_…"
+
+export VUUUT_PRO_URL=https://pro.example.com VUUUT_PRO_KEY=vp_…
+vuuut-pro sites
+vuuut-pro site backup my-site
+vuuut-pro help
+```
+
+Webhooks send a signed POST when something happens to a site. A message that
+does not arrive is tried again five times over about eleven hours, and an
+address that misses twenty in a row is switched off. Only addresses on the
+internet are called: one that leads into the server's own network is refused.
+
 ## Monthly email allowances and usage
 
 Every monthly and yearly plan includes custom integrations and API access,

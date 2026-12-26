@@ -119,6 +119,10 @@ fn icon(name: &str) -> &'static str {
         "lock" => r#"<path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"/>"#,
         "warn" => r#"<path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/>"#,
         "info" => r#"<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/>"#,
+        "help" => r#"<path d="M11 18h2v-2h-2v2zm1-16C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-14c-2.21 0-4 1.79-4 4h2c0-1.1.9-2 2-2s2 .9 2 2c0 2-3 1.75-3 5h2c0-2.25 3-2.5 3-5 0-2.21-1.79-4-4-4z"/>"#,
+        "swap" => r#"<path d="M6.99 11 3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/>"#,
+        "bell" => r#"<path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.89 2 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/>"#,
+        "code" => r#"<path d="M9.4 16.6 4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0 4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/>"#,
         "vuuut" => r#"<path d="M12 2a8 8 0 0 0-8 8v10.6c0 .7.85 1.05 1.35.55l1.9-1.9 2.2 2.2c.3.3.78.3 1.08 0L12 20l1.47 1.45c.3.3.78.3 1.08 0l2.2-2.2 1.9 1.9c.5.5 1.35.15 1.35-.55V10a8 8 0 0 0-8-8zm-3 8.5A1.5 1.5 0 1 1 10.5 9 1.5 1.5 0 0 1 9 10.5zm6 0A1.5 1.5 0 1 1 16.5 9 1.5 1.5 0 0 1 15 10.5z"/>"#,
         "dns" => r#"<path d="M20 13H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1v-6c0-.55-.45-1-1-1zM7 19c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zM20 3H4c-.55 0-1 .45-1 1v6c0 .55.45 1 1 1h16c.55 0 1-.45 1-1V4c0-.55-.45-1-1-1zM7 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>"#,
         "key" => r#"<path d="M12.65 10A5.99 5.99 0 0 0 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6a5.99 5.99 0 0 0 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>"#,
@@ -321,6 +325,9 @@ code, .mono { font-family: var(--mono); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 [hidden] { display: none !important; }
+.frozen { display: contents; border: 0; }
+.frozen .btn, .frozen .switch, .frozen .field { opacity: .45; pointer-events: none; }
+.frozen details.confirm > summary { pointer-events: none; }
 
 /* ---- shell: nav rail + content ----
    The rail is a 246px column with the same proportions as the Click
@@ -867,7 +874,7 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
 /* ---- a top bar, for the pages with no rail ---- */
 .topbar { display: flex; align-items: center; gap: 16px; padding: 14px 24px; flex-wrap: wrap;
   border-bottom: 1px solid color-mix(in srgb, var(--outline-variant) 55%, transparent); }
-.topbar .brand { min-height: 0; padding: 4px 8px; }
+.topbar .brand { min-height: 0; margin: 0; padding: 4px 8px; }
 .topbar .brand-mark { width: 30px; height: 32px; font-size: 28px; border-radius: 10px 10px 10px 3px; }
 .topbar .brand-mark span { font-size: 11px; right: 2px; top: 1px; }
 .topbar .brand b { font-size: 17px; }
@@ -1127,6 +1134,54 @@ table.tbl.data thead a { color: inherit; text-decoration: none; }
 table.tbl.data thead a:hover { color: var(--primary); }
 table.tbl td.whole { white-space: pre-wrap; }
 .pager { display: flex; gap: 14px; align-items: center; margin-top: 14px; }
+.nav-item .seg-count { background: var(--primary); color: var(--on-primary); }
+.check { display: flex; gap: 10px; align-items: baseline; font-size: 14.5px; line-height: 1.5; padding: 5px 0; cursor: pointer; }
+.check input { width: 17px; height: 17px; accent-color: var(--primary); flex: none; transform: translateY(3px); }
+.check b { font-weight: 600; }
+.card-title { margin: 0 0 6px; font-size: 16px; font-weight: 600; }
+.card-title + .hint { margin: 0 0 16px; }
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 2px 22px; margin: 4px 0 20px; }
+.card.narrow { max-width: 520px; }
+.card .flat + .btn, .card .flat + .field, .card .flat + form, .card .flat + .grid2 { margin-top: 16px; }
+.card .flat + .hint { margin-top: 10px; }
+.card.padded > form > .flat { margin-bottom: 16px; }
+.qr { width: 208px; margin: 18px auto 12px; border-radius: 14px; overflow: hidden; background: #fff; }
+.qr svg { display: block; width: 100%; height: auto; }
+.qr ~ form { margin-top: 20px; }
+pre.codes { margin: 16px 0 20px; padding: 16px 18px; border-radius: 14px; background: var(--sc-high); font: 15px/1.9 var(--mono, ui-monospace, Menlo, monospace);
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.auth form + form, .auth form + p + form { margin-top: 12px; }
+.hint.bad { color: var(--error); }
+.roles { margin: 4px 0 8px; padding-left: 20px; font-size: 14px; line-height: 1.7; color: var(--on-surface-variant); }
+.roles b { color: var(--on-surface); font-weight: 600; }
+.talk { display: grid; gap: 12px; margin-bottom: 18px; }
+.say { justify-self: start; max-width: min(760px, 92%); border-radius: 18px; padding: 14px 18px; background: var(--glass-strong); border: 1px solid var(--glass-stroke); }
+.say.ours { justify-self: end; background: var(--secondary-container); color: var(--on-secondary-container); }
+.say.note { justify-self: end; background: var(--amber-bg); color: var(--amber-fg); }
+.say header { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; margin-bottom: 6px; font-size: 13px; }
+.say header b { font-weight: 600; }
+.say header span { opacity: .75; }
+.say .body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; font-size: 14.5px; }
+.say .body a { color: inherit; }
+.actions > form { margin: 0; }
+p.actions, div.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.card p.actions, .card div.actions { margin-top: 4px; }
+.tbl .line { display: block; font-size: 13px; }
+.incident { margin-bottom: 14px; }
+.incident ul { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 14px; font-size: 14.5px; }
+.incident p { line-height: 1.6; }
+.incident li p { margin: 4px 0 0; }
+.banner .msg p { margin: 6px 0; }
+.levels { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 18px; margin: 14px 0; }
+.levels label { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 14px; }
+td details summary { cursor: pointer; }
+form.inline:has(.selbox) { display: inline-flex; align-items: center; gap: 6px; }
+.hint + .btn { margin-top: 16px; }
+.banner .msg p + form { margin-top: 8px; }
+.states .row { flex-wrap: nowrap; }
+.rows.states .row + .row::before { left: 20px; }
+@media (max-width: 639px) { table.tbl td.wrap { min-width: 170px; } .states .row { align-items: center; } .states .row .body { flex: 1 1 auto; } .states .row .trailing { flex: none; width: auto; margin: 0; } }
+.flat.wrap { overflow-wrap: anywhere; }
 .crumb { margin: 0 0 4px; font-size: 14px; }
 .crumb a { color: var(--primary); }
 @media (max-width: 639px) { .card-in { padding: 16px; } .log-do { margin-left: 0; } }
@@ -1169,11 +1224,18 @@ pub struct NavItem {
     pub active: bool,
     /// Opens in a new tab — for "View site" and the like.
     pub external: bool,
+    /// Something new is waiting there.
+    pub new: i64,
 }
 
 impl NavItem {
     pub fn new(label: &'static str, href: impl Into<String>, icon: &'static str, tint: &'static str, active: bool) -> Self {
-        Self { label, href: href.into(), icon, tint, active, external: false }
+        Self { label, href: href.into(), icon, tint, active, external: false, new: 0 }
+    }
+
+    pub fn waiting(mut self, n: i64) -> Self {
+        self.new = n;
+        self
     }
 
     pub fn external(mut self) -> Self {
@@ -1310,7 +1372,8 @@ fn rail(page: &Page) -> String {
         .iter()
         .map(|item| {
             format!(
-                r#"<a class="nav-item{cls}" href="{href}"{current}{target}><span class="ic tint-{tint}">{svg}</span><span class="nav-label">{label}</span></a>"#,
+                r#"<a class="nav-item{cls}" href="{href}"{current}{target}><span class="ic tint-{tint}">{svg}</span><span class="nav-label">{label}</span>{new}</a>"#,
+                new = if item.new > 0 { format!(r#"<span class="seg-count" title="New">{}</span>"#, item.new) } else { String::new() },
                 cls = if item.active { " active" } else { "" },
                 current = if item.active { r#" aria-current="page""# } else { "" },
                 href = attr(&item.href),
@@ -1845,6 +1908,32 @@ pub fn number(n: i64) -> String {
 /// might follow.
 pub fn form(action: &str, body: &str) -> String {
     format!(r#"<form method="post" action="{}">{body}</form>"#, attr(action))
+}
+
+/// Fields side by side, each with its hint under it.
+pub fn grid(fields: &[String]) -> String {
+    format!(r#"<div class="grid2">{}</div>"#, fields.iter().map(|f| format!("<div>{f}</div>")).collect::<String>())
+}
+
+/// The same page for somebody who may only look at it: every form that would
+/// change something is there, and switched off. The handlers refuse it as
+/// well. A form marked `data-always` is about the reader, and stays.
+pub fn freeze(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut rest = html;
+    while let Some(at) = rest.find("<form ") {
+        let Some(open) = rest[at..].find('>').map(|n| at + n + 1) else { break };
+        let tag = &rest[at..open];
+        let Some(close) = rest[open..].find("</form>").map(|n| open + n) else { break };
+        out.push_str(&rest[..open]);
+        if tag.contains(r#"method="post""#) && !tag.contains("data-always") {
+            out.push_str(&format!(r#"<fieldset class="frozen" disabled>{}</fieldset>"#, &rest[open..close]));
+        } else {
+            out.push_str(&rest[open..close]);
+        }
+        rest = &rest[close..];
+    }
+    out + rest
 }
 
 /// A one-button POST form, for an action with no other input.

@@ -27,6 +27,7 @@ use pro_core::{ProError, Result};
 pub mod access;
 pub mod agent;
 pub mod alerts;
+pub mod api;
 pub mod auth;
 pub mod backups_screen;
 pub mod building;
@@ -45,11 +46,15 @@ pub mod dns_providers;
 pub mod domains;
 pub mod health;
 pub mod here;
+pub mod hooks;
 mod invoice_pdf;
 pub mod invoices;
+pub mod lifecycle;
 pub mod logs;
 pub mod offsite;
 pub mod metering;
+pub mod my_account;
+pub mod notices;
 pub mod own;
 pub mod owner_site;
 pub mod overuse;
@@ -67,8 +72,11 @@ pub mod site_themes;
 pub mod sleep;
 pub mod staging;
 pub mod state;
+pub mod support;
 pub mod subscribers;
+pub mod team;
 pub mod throttle;
+pub mod two_step;
 pub mod view;
 pub mod webhooks;
 pub mod worker;
@@ -82,7 +90,7 @@ pub use state::AppState;
 /// the platform's hostname — a tenant's domain cannot be used to reach the
 /// console.
 pub fn platform_router(state: AppState) -> Router {
-    platform_routes().with_state(state)
+    platform_routes().layer(axum::middleware::from_fn_with_state(state.clone(), auth::area_gate)).with_state(state)
 }
 
 /// The routes themselves, before state is applied.
@@ -93,6 +101,24 @@ pub fn platform_router(state: AppState) -> Router {
 fn platform_routes() -> Router<AppState> {
     tools("/dashboard/sites/{id}")
         .merge(tools("/owner/sites/{id}"))
+        .merge(signing_in("/dashboard"))
+        .merge(signing_in("/owner"))
+        .merge(keys_and_hooks("/dashboard/api"))
+        .merge(keys_and_hooks("/owner/api"))
+        .route("/api/v1/me", get(api::me))
+        .route("/api/v1/plans", get(api::plans))
+        .route("/api/v1/sites", get(api::sites).post(api::create))
+        .route("/api/v1/sites/{site}", get(api::site).delete(api::delete))
+        .route("/api/v1/sites/{site}/restart", post(api::restart))
+        .route("/api/v1/sites/{site}/update", post(api::update))
+        .route("/api/v1/sites/{site}/backups", get(api::backups).post(api::back_up))
+        .route("/api/v1/sites/{site}/backups/{backup}", get(api::download))
+        .route("/api/v1/sites/{site}/domains", get(api::domains).post(api::add_domain))
+        .route("/api/v1/sites/{site}/domains/{domain}", axum::routing::delete(api::remove_domain))
+        .route("/api/v1/sites/{site}/domains/{domain}/check", post(api::check_domain))
+        .route("/api/v1/{*rest}", axum::routing::any(api::nothing))
+        .route("/owner/signin/setup", get(two_step::setup_form).post(two_step::setup))
+        .route("/assets/passkey.js", get(two_step::script))
         .route("/dashboard/sites/{id}/backups/{backup_id}/restore", get(restores::form).post(restores::restore))
         .route("/console", axum::routing::any(legacy_console))
         .route("/console/", axum::routing::any(legacy_console))
@@ -181,6 +207,33 @@ fn platform_routes() -> Router<AppState> {
             get(dns_providers::page).post(dns_providers::save),
         )
         .route("/dashboard/dns-providers/{provider}/remove", post(dns_providers::remove))
+        .route("/keep", get(my_account::keep_form).post(my_account::keep_now))
+        .route("/dashboard/account/export", get(my_account::export))
+        .route("/dashboard/account/emails", post(my_account::emails))
+        .route("/dashboard/account/delete", post(my_account::delete))
+        .route("/dashboard/support", get(support::page))
+        .route("/dashboard/support/new", get(support::new_form).post(support::ask))
+        .route("/dashboard/support/{id}", get(support::read).post(support::say))
+        .route("/dashboard/support/{id}/close", post(support::close))
+        .route("/owner/support", get(support::owner_list))
+        .route("/owner/support/{id}", get(support::owner_read).post(support::owner_say))
+        .route("/owner/support/{id}/{what}", post(support::owner_act))
+        .route("/status", get(notices::status_page))
+        .route("/status.json", get(notices::status_json))
+        .route("/dashboard/notices/{id}/away", post(notices::put_away))
+        .route("/owner/notices", get(notices::page).post(notices::add))
+        .route("/owner/notices/emails", get(notices::emails_page).post(notices::save_emails))
+        .route("/owner/notices/emails/{key}", get(notices::email_preview))
+        .route("/owner/notices/{id}/{what}", post(notices::act))
+        .route("/owner/status", get(notices::owner_status).post(notices::add_incident))
+        .route("/owner/status/{id}", post(notices::say_more))
+        .route("/owner/status/{id}/remove", post(notices::remove_incident))
+        .route("/join", get(team::join_form).post(team::join))
+        .route("/dashboard/team", get(team::page).post(team::invite))
+        .route("/dashboard/team/{id}/{what}", post(team::act))
+        .route("/dashboard/accounts", get(team::accounts).post(team::switch))
+        .route("/dashboard/accounts/leave", post(team::leave))
+        .route("/dashboard/sites/{id}/transfer", post(team::transfer))
         .route("/dashboard/usage", get(usage::page))
         .route("/dashboard/billing", get(dashboard_billing::billing))
         .route("/dashboard/billing/change", post(dashboard_billing::change_plan))
@@ -225,7 +278,7 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/sites/{id}/email", get(owner_site::email))
         .route("/owner/sites/{id}/settings", get(owner_site::settings))
         .route("/owner/sites/{id}/activity", get(owner_site::activity))
-        .route("/owner/sites/{id}/open", get(access::owner_open))
+        .route("/owner/sites/{id}/open", get(access::owner_open).post(access::owner_open_why))
         .route("/owner/sites/{id}/hand-over", post(access::hand_over))
         .route("/owner/sites/{id}/reset", post(own::reset))
         .route("/owner/sites/{id}/rebuild", post(own::rebuild))
@@ -325,6 +378,9 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/settings/backups/platform", post(offsite::platform_now))
         .route("/owner/settings/{section}", get(console::settings_group).post(console::save_settings_group))
         .route("/owner/staff", get(console::staff_page).post(console::create_staff))
+        .route("/owner/staff/{id}", get(console::staff_areas).post(console::save_staff_areas))
+        .route("/owner/staff/{id}/two-step", post(console::reset_staff_steps))
+        .route("/owner/customers/{id}/two-step", post(subscribers::reset_steps))
         .route("/owner/staff/{id}/role", post(console::set_staff_role))
         .route("/owner/staff/{id}/toggle", post(console::toggle_staff))
         .route("/owner/search", get(search::owner))
@@ -353,12 +409,40 @@ fn platform_routes() -> Router<AppState> {
         .route("/webhooks/{provider}", post(webhooks::receive))
 }
 
+/// Keys for the API and webhooks, in both dashboards.
+fn keys_and_hooks(root: &str) -> Router<AppState> {
+    let at = |rest: &str| format!("{root}{rest}");
+    Router::new()
+        .route(root, get(api::page))
+        .route(&at("/keys"), post(api::make_key))
+        .route(&at("/keys/{id}/remove"), post(api::remove_key))
+        .route(&at("/hooks"), post(api::add_hook))
+        .route(&at("/hooks/{id}"), get(api::hook_page))
+        .route(&at("/hooks/{id}/{what}"), post(api::hook_act))
+}
+
+/// How somebody signs in, the same for customers and staff.
+fn signing_in(root: &str) -> Router<AppState> {
+    let at = |rest: &str| format!("{root}{rest}");
+    Router::new()
+        .route(&at("/signin/step"), get(two_step::step_form).post(two_step::step))
+        .route(&at("/signin/passkey"), post(two_step::sign_in))
+        .route(&at("/signin/passkey/challenge"), post(two_step::challenge))
+        .route(&at("/account/two-step"), get(two_step::app_form).post(two_step::app_on))
+        .route(&at("/account/two-step/off"), post(two_step::app_off))
+        .route(&at("/account/two-step/codes"), post(two_step::new_codes))
+        .route(&at("/account/passkeys"), post(two_step::add_passkey))
+        .route(&at("/account/passkeys/challenge"), post(two_step::new_challenge))
+        .route(&at("/account/passkeys/{id}/remove"), post(two_step::remove_passkey))
+}
+
 /// The tools on a site's page that are the same in both dashboards. The
 /// address says which one it is, see [`here::Side`].
 fn tools(site: &str) -> Router<AppState> {
     let at = |rest: &str| format!("{site}{rest}");
     Router::new()
         .route(&at("/build"), post(building::again))
+        .route(&at("/update"), post(versions::update_now))
         .route(&at("/update-hour"), post(versions::set_hour))
         .route(&at("/export"), post(restores::export))
         .route(&at("/backups/undo/{restore}"), post(restores::undo))
@@ -413,6 +497,7 @@ pub fn entry(state: AppState) -> Router {
     platform_routes()
         // The platform's own 404, for a path it genuinely does not serve.
         .fallback(platform_not_found)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth::area_gate))
         .layer(axum::middleware::from_fn_with_state(state.clone(), host_gate))
         .with_state(state)
 }

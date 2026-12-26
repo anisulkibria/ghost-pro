@@ -200,7 +200,7 @@ pub async fn find(State(state): State<AppState>, headers: HeaderMap, body: Strin
     let back = format!("/dashboard/sites/{}/themes", view::urlencode(&site));
     reply::or_redirect(&back, &state.chrome(&headers), async {
         auth::require_same_origin(&headers, &state.config.host())?;
-        let account = auth::account(&state, &headers).await?;
+        let account = auth::account(&state, &headers, pro_core::Need::Own).await?;
         // The address is all that says the purchases are theirs.
         if !account.is_verified() {
             return Err(ProError::BadRequest("Confirm your email address first. Then we can look for what was bought with it.".into()));
@@ -219,7 +219,7 @@ pub async fn find(State(state): State<AppState>, headers: HeaderMap, body: Strin
         if found.is_empty() {
             return Ok(redirect_with(&back, Flash::warn(format!("Nothing was bought with {} yet. If you used another address in the shop, tell support.", account.email))));
         }
-        pro_db::audit::record(&state.db, &format!("account:{}", account.id), "themes.unlocked", None, Some(&account.id), json!({"themes": found})).await;
+        pro_db::audit::record(&state.db, &account.actor(), "themes.unlocked", None, Some(&account.id), json!({"themes": found})).await;
         Ok(redirect_with(&back, Flash::ok(format!("Yours: {}.", found.join(", ")))))
     }.await)
 }

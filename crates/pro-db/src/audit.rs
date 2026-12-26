@@ -45,6 +45,7 @@ pub async fn record(
             "could not write audit event: {e}"
         );
     }
+    crate::api::heard(pool, action, tenant_id, &meta).await;
 }
 
 fn map(row: &AnyRow) -> AuditEvent {

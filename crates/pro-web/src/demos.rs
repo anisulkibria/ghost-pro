@@ -135,7 +135,7 @@ pub async fn shot(side: crate::here::Side, State(state): State<AppState>, header
         if owner {
             auth::staff(&state, &headers).await?;
         } else {
-            auth::account(&state, &headers).await?;
+            auth::account(&state, &headers, pro_core::Need::Look).await?;
         }
         let theme = own::themes(&state).await.into_iter().find(|t| t.slug == slug && (owner || t.price.is_some()));
         let file = theme.and_then(|t| t.screenshot(false)).ok_or_else(|| ProError::NotFound("No picture.".into()))?;

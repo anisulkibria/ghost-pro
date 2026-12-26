@@ -24,12 +24,15 @@ pub enum Command {
     /// Copy the platform's database file as it is at one moment, for
     /// `deploy/switch-platform.sh`.
     CopyDb(Args),
+    /// Work with sites over the API, here or on another computer.
+    Sites(Args),
+    ResetTwoStep(Args),
     Help,
     Version,
 }
 
-/// `--key value` and `--flag`, parsed into a map.
-pub struct Args(HashMap<String, String>);
+/// `--key value` and `--flag`, parsed into a map, and the words in between.
+pub struct Args(HashMap<String, String>, pub Vec<String>);
 
 impl Args {
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -48,6 +51,7 @@ pub fn parse() -> Command {
     };
 
     let mut args = HashMap::new();
+    let mut words = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let token = &rest[i];
@@ -63,10 +67,11 @@ pub fn parse() -> Command {
                 }
             }
         } else {
+            words.push(token.clone());
             i += 1;
         }
     }
-    let args = Args(args);
+    let args = Args(args, words);
 
     match name {
         "serve" | "start" | "run" => Command::Serve(Role::All),
@@ -80,6 +85,8 @@ pub fn parse() -> Command {
         "restore-platform" => Command::RestorePlatform(args),
         "restore-sites" => Command::RestoreSites,
         "create-staff" | "createstaff" | "staff" => Command::CreateStaff(args),
+        "sites" | "site" => Command::Sites(args),
+        "reset-two-step" => Command::ResetTwoStep(args),
         "copy-db" => Command::CopyDb(args),
         "version" | "--version" | "-V" => Command::Version,
         _ => Command::Help,
@@ -101,6 +108,8 @@ COMMANDS
     doctor                Check this machine can serve the current config
     db                    Create and check the database, on either engine
     create-staff          Create an operator login
+    reset-two-step        Let a member of staff who lost their phone back in
+    sites, site           Work with sites from any computer, see below
     restore-platform      Rebuild a platform in an empty folder from its copy
     restore-sites         Queue a restore for every site whose files are missing
     version               Print the version
@@ -120,6 +129,30 @@ CREATE-STAFF OPTIONS
     --name <name>         Required
     --password <password> Prompted for if omitted
     --role <role>         owner | admin | support (default: owner)
+
+RESET-TWO-STEP OPTIONS
+    --email <address>     The console login. Its password stays as it is
+
+SITES
+    Needs the address of the platform and a key made there under API, as
+    VUUUT_PRO_URL and VUUUT_PRO_KEY or as --url and --key.
+
+    sites                              List them
+    site show <site>                   One site
+    site new <address> --name <name> [--plan <plan>] [--theme <theme>]
+             [--owner-name <name>] [--owner-email <email>]
+                                       Make one. Its password is asked for, or
+                                       read from VUUUT_PRO_SITE_PASSWORD
+    site restart <site>                Restart it
+    site update <site>                 Bring it to the newest version
+    site backup <site>                 Make a backup
+    site backups <site>                List its backups
+    site download <site> [<backup>] [--to <file>]
+                                       Download one, or the newest
+    site domains <site>                List its domains
+    site add-domain <site> <domain>    Add one, and show the DNS records
+    site delete <site> --yes           Delete it. It is kept for 30 days
+    Add --json for the answer as it came.
 
 RESTORE-PLATFORM OPTIONS
     --endpoint <url>      The storage address, e.g. https://<id>.r2.cloudflarestorage.com
@@ -883,4 +916,18 @@ pub async fn copy_db(args: Args) -> Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     pro_provision::backup::vacuum_into(&from, std::path::Path::new(to)).await
+}
+
+/// The way back in when nobody else is an owner.
+pub async fn reset_two_step(args: Args) -> Result<()> {
+    let email = args.get("email").ok_or_else(|| ProError::Config("--email is required".into()))?;
+    let config = Config::load(None)?;
+    let target = config.db_target()?;
+    let db = pro_db::open(&target, config.database.pool_size(target.engine())).await?;
+    let member = pro_db::staff::find_by_email(&db, email).await?.ok_or_else(|| ProError::NotFound(format!("no console login for {email}")))?;
+    pro_db::second_steps::reset(&db, pro_db::sessions::Subject::Staff, &member.id).await?;
+    pro_db::sessions::destroy_all(&db, pro_db::sessions::Subject::Staff, &member.id).await?;
+    pro_db::audit::record(&db, "system", "staff.two_step_reset", None, None, serde_json::json!({"for": member.id, "from": "command line"})).await;
+    println!("{email} signs in with the password alone now, and sets two steps up again.");
+    Ok(())
 }

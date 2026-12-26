@@ -255,6 +255,11 @@ async fn keep_money(state: &AppState, provider: &dyn Provider, parsed: &serde_js
     let Some(account) = account else { return Ok(false) };
     let tenant = known.and_then(|s| s.tenant_id).or(money.tenant_id);
     pro_db::payments::record(&state.db, provider.name(), &account, tenant.as_deref(), &money.payment).await?;
+    if money.payment.paid && !money.payment.refund {
+        if let Err(e) = crate::lifecycle::paid(state, provider, &account, &money.payment.provider_payment_id).await {
+            tracing::warn!("could not send a receipt: {e}");
+        }
+    }
     Ok(true)
 }
 
@@ -480,6 +485,12 @@ async fn apply_subscription(
             if sites.len() == 1 { Some(sites[0].id.clone()) } else { None }
         }
     };
+    // A site that was given to somebody else is not touched by what its last
+    // owner paid: the message is kept with their account.
+    let tenant_id = match tenant_id {
+        Some(id) if existing.is_some() && pro_db::tenants::get(&state.db, &id).await.is_ok_and(|t| t.account_id != account_id) => None,
+        other => other,
+    };
     if is_polar {
         if let Some(id) = &tenant_id {
             let tenant = pro_db::tenants::get(&state.db, id).await?;
@@ -633,6 +644,8 @@ async fn apply_subscription(
                 )
                 .await?;
                 summary = format!("suspended {}", tenant.slug);
+                pro_db::audit::record(&state.db, &format!("webhook:{}", provider.name()), "tenant.suspended", Some(&tenant.id), Some(&account_id),
+                    serde_json::json!({"reason": pro_core::suspension::SUBSCRIPTION_ENDED})).await;
 
                 if let Ok(account) = pro_db::accounts::get(&state.db, &account_id).await {
                     let _ = state.send(pro_mail::templates::site_suspended(
