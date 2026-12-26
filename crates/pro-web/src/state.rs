@@ -18,6 +18,8 @@ pub struct AppState {
     pub certs: Arc<pro_certs::CertStore>,
     /// Counts attempts on the forms anybody can reach.
     pub throttle: Arc<crate::throttle::Throttle>,
+    /// The proxies in front that are not on this network.
+    pub proxies: Arc<Vec<pro_core::net::Range>>,
     /// What every site uses, counted since it was last written down.
     pub metering: Arc<crate::metering::Metering>,
     /// What the tools on a site's page keep in memory.
@@ -210,7 +212,7 @@ impl AppState {
         headers: &axum::http::HeaderMap,
         client: crate::client_ip::ClientAddr,
     ) -> Option<std::net::IpAddr> {
-        pro_proxy::client_ip(headers, client.0, self.behind_proxy())
+        pro_proxy::client_ip(headers, client.0, self.behind_proxy(), &self.proxies)
     }
 
     /// Whether the visitor's address is in a header. The panel is always

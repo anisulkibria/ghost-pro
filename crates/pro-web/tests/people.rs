@@ -54,6 +54,7 @@ async fn platform(host: &'static str) -> Site {
         config,
         forwarder: pro_proxy::Forwarder::new(),
         throttle: Default::default(),
+        proxies: Default::default(),
         certs: Default::default(),
         metering: Default::default(),
         tools: Default::default(),
@@ -463,7 +464,7 @@ async fn staff_stay_out_of_what_is_closed_for_them() {
         assert!(a.body.contains("closed for you"));
     }
     let home = ops.page("/owner/dashboard").await;
-    assert!(!home.contains(r#"href="/owner/revenue""#) && !home.contains("Every month"));
+    assert!(!home.contains(r#"href="/owner/revenue""#) && !home.contains("Monthly revenue"));
     assert!(!ops.page("/owner/search?q=coupons").await.contains("/owner/plans/coupons"));
     assert!(ops.page("/owner/domains").await.contains("Domains"));
     let a = ops.post("/owner/certificates/install", &[("name", "x")]).await;
@@ -511,7 +512,7 @@ async fn a_customer_asks_and_support_answers() {
     assert!(pro_db::tenants::get(db, &t.id).await.unwrap().allows_support());
 
     let (_, mut ops) = staff(&site, "ops@example.com", StaffRole::Support).await;
-    assert!(ops.page("/owner/dashboard").await.contains("1 request from customers waits"));
+    assert!(ops.page("/owner/dashboard").await.contains("1 request waits for an answer"));
     assert!(ops.page("/owner/support").await.contains("No emails"));
     let read = ops.page(&format!("/owner/support/{}", r.id)).await;
     assert!(read.contains("could not send: refused") && read.contains("&lt;b&gt;arrives") && read.contains("Open admin"));
@@ -683,7 +684,7 @@ async fn a_webhook_is_signed_and_tried_again() {
     assert_eq!(pro_web::hooks::signature(&secret, at, body), signed);
     let v: Value = serde_json::from_str(body).unwrap();
     assert_eq!((v["event"].as_str(), v["site"]["name"].as_str(), v["details"]["reason"].as_str()), (Some("site.suspended"), Some("The one"), Some("Late")));
-    assert!(b.page(&format!("/dashboard/api/hooks/{}", hook.id)).await.contains("Arrived"));
+    assert!(b.page(&format!("/dashboard/api/webhooks/{}", hook.id)).await.contains("Arrived"));
 
     // On a public platform nothing inside can be reached.
     let public = platform(PUBLIC).await;
@@ -778,12 +779,12 @@ async fn every_new_screen_renders() {
     let ada = customer(&site, "ada@example.com", "Ada").await;
     a_site(&site, &ada.id, "one").await;
     let mut b = signed_in(&site, "ada@example.com").await;
-    for path in ["/dashboard/team", "/dashboard/accounts", "/dashboard/support", "/dashboard/support/new", "/dashboard/api", "/dashboard/account", "/dashboard/account/two-step", "/status", "/dashboard/search?q=passkey"] {
+    for path in ["/dashboard/team", "/dashboard/accounts", "/dashboard/support", "/dashboard/support/new", "/dashboard/api", "/dashboard/api/webhooks", "/dashboard/api/guide", "/dashboard/account", "/dashboard/account/two-step", "/status", "/dashboard/search?q=passkey"] {
         let p = b.page(path).await;
         assert!(p.contains("</html>") && !p.contains("{}"), "{path}");
     }
     let (_, mut o) = staff(&site, "boss@example.com", StaffRole::Owner).await;
-    for path in ["/owner/support", "/owner/notices", "/owner/status", "/owner/notices/emails", "/owner/notices/emails/welcome", "/owner/api", "/owner/account", "/owner/account/two-step", "/owner/settings/support", "/owner/staff", "/owner/search?q=status"] {
+    for path in ["/owner/support", "/owner/notices", "/owner/status", "/owner/notices/emails", "/owner/notices/emails/welcome", "/owner/api", "/owner/api/webhooks", "/owner/api/guide", "/owner/modules", "/owner/modules?q=coupon", "/owner/modules?show=team", "/owner/account", "/owner/account/two-step", "/owner/settings/support", "/owner/staff", "/owner/search?q=status"] {
         o.page(path).await;
     }
 }

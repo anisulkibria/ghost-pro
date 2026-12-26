@@ -17,6 +17,7 @@
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use pro_core::net::{is_inside, Range};
 use pro_core::{ProError, Result};
 
 /// Headers that describe a single connection and must not be forwarded.
@@ -46,6 +47,9 @@ const CLIENT_CONTROLLED: &[&str] = &[
     "x-forwarded-port",
     "x-real-ip",
     "forwarded",
+    // The platform's own way into a site, which is refused at the edge as
+    // well. Nobody outside has a use for it.
+    "x-vuuut-platform",
 ];
 
 /// A pooled HTTP client for talking to tenant processes.
@@ -183,30 +187,34 @@ pub async fn to_panel(
     Ok(axum::response::Response::from_parts(parts, axum::body::Body::new(body)))
 }
 
-/// The client's IP, honouring a trusted proxy in front when configured.
+/// Where a visitor is.
 ///
-/// `behind_proxy` is the switch that decides whether `X-Forwarded-For` may be
-/// believed. Off, the socket address is the only truth. On, the *left-most*
-/// entry is taken, which is the original client as each hop appends itself.
-///
-/// This is only safe when something really is in front, which is why it is an
-/// explicit setting and not a guess: trusting the header unconditionally lets
-/// any visitor claim any address.
+/// Behind a proxy that is in `X-Forwarded-For`, which every proxy adds the
+/// address it was called from to the end of. The beginning is whatever the
+/// visitor sent themselves, so the list is read from the end, past the proxies
+/// that are part of this installation: those on this machine and its private
+/// network, and those named in `ssl.proxies`.
 pub fn client_ip(
     headers: &axum::http::HeaderMap,
     socket_addr: Option<std::net::SocketAddr>,
     behind_proxy: bool,
+    proxies: &[Range],
 ) -> Option<std::net::IpAddr> {
-    if behind_proxy {
-        if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = forwarded.split(',').next() {
-                if let Ok(ip) = first.trim().parse() {
-                    return Some(ip);
-                }
-            }
+    let peer = socket_addr.map(|a| a.ip());
+    if !behind_proxy {
+        return peer;
+    }
+    let mut nearest = None;
+    let lines: Vec<&str> = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+    for entry in lines.iter().rev().flat_map(|l| l.rsplit(',')) {
+        // Something that is no address ends the part that can be trusted.
+        let Ok(ip) = entry.trim().parse::<std::net::IpAddr>() else { break };
+        nearest = Some(ip);
+        if !is_inside(ip) && !proxies.iter().any(|p| p.has(ip)) {
+            return Some(ip);
         }
     }
-    socket_addr.map(|a| a.ip())
+    nearest.or(peer)
 }
 
 /// The scheme the *browser* used.
@@ -252,38 +260,35 @@ mod tests {
 
     /// Without a proxy in front, the socket is the only truth — a header
     /// claiming otherwise is a forgery attempt.
-    #[test]
-    fn ignores_forwarded_for_when_not_behind_a_proxy() {
-        let h = headers(&[("x-forwarded-for", "1.2.3.4")]);
-        let ip = client_ip(&h, socket("10.0.0.9"), false);
-        assert_eq!(ip.unwrap().to_string(), "10.0.0.9");
-    }
-
-    /// With a proxy in front, the left-most entry is the original client.
-    #[test]
-    fn trusts_forwarded_for_when_configured() {
-        let h = headers(&[("x-forwarded-for", "1.2.3.4, 10.0.0.1, 10.0.0.2")]);
-        let ip = client_ip(&h, socket("10.0.0.9"), true);
-        assert_eq!(ip.unwrap().to_string(), "1.2.3.4");
+    fn at(value: &str, peer: &str, behind: bool, proxies: &[Range]) -> String {
+        client_ip(&headers(&[("x-forwarded-for", value)]), socket(peer), behind, proxies).unwrap().to_string()
     }
 
     #[test]
-    fn falls_back_to_the_socket_when_the_header_is_unusable() {
-        let h = headers(&[("x-forwarded-for", "not-an-ip")]);
-        assert_eq!(client_ip(&h, socket("10.0.0.9"), true).unwrap().to_string(), "10.0.0.9");
-        assert_eq!(client_ip(&HeaderMap::new(), socket("10.0.0.9"), true).unwrap().to_string(), "10.0.0.9");
-        assert!(client_ip(&HeaderMap::new(), None, true).is_none());
+    fn a_visitor_cannot_choose_their_address() {
+        // Without a proxy the header is only what the visitor says.
+        assert_eq!(at("1.2.3.4", "198.51.100.9", false, &[]), "198.51.100.9");
+        // Behind one, what they sent is in front of what the proxy saw.
+        assert_eq!(at("1.2.3.4, 198.51.100.9", "127.0.0.1", true, &[]), "198.51.100.9");
+        assert_eq!(at("127.0.0.1, 198.51.100.9, 10.0.0.2", "127.0.0.1", true, &[]), "198.51.100.9");
+        assert_eq!(at("1.2.3.4, nonsense", "10.0.0.9", true, &[]), "10.0.0.9");
     }
 
     #[test]
-    fn handles_ipv6() {
-        let h = headers(&[("x-forwarded-for", "2001:db8::1")]);
-        assert_eq!(client_ip(&h, None, true).unwrap().to_string(), "2001:db8::1");
+    fn a_proxy_elsewhere_is_read_past_when_it_is_named() {
+        let edge = [Range::parse("173.245.48.0/20").unwrap()];
+        assert_eq!(at("1.2.3.4, 198.51.100.9, 173.245.48.7", "127.0.0.1", true, &edge), "198.51.100.9");
+        assert_eq!(at("198.51.100.9, 173.245.48.7", "127.0.0.1", true, &[]), "173.245.48.7");
     }
 
-    /// The tenant always speaks plain HTTP, so the scheme it is told has to
-    /// come from the edge — otherwise it emits http:// links and non-secure
-    /// cookies on an HTTPS site.
+    #[test]
+    fn an_office_behind_the_same_network_keeps_its_address() {
+        assert_eq!(at("192.168.1.20", "127.0.0.1", true, &[]), "192.168.1.20");
+        assert_eq!(at("2001:db8::1", "127.0.0.1", true, &[]), "2001:db8::1");
+        assert_eq!(client_ip(&HeaderMap::new(), socket("10.0.0.9"), true, &[]).unwrap().to_string(), "10.0.0.9");
+        assert!(client_ip(&HeaderMap::new(), None, true, &[]).is_none());
+    }
+
     #[test]
     fn reports_https_when_the_edge_terminates_tls() {
         assert_eq!(client_scheme(&HeaderMap::new(), true, false), "https");

@@ -359,11 +359,16 @@ pub struct SslConfig {
     /// client claim its own scheme and address otherwise.
     #[serde(default)]
     pub behind_proxy: bool,
+    /// Addresses of the proxies in front, when they are not on this machine
+    /// or its private network: ranges such as `173.245.48.0/20`. A visitor's
+    /// address is the last one in `X-Forwarded-For` that is none of them.
+    #[serde(default)]
+    pub proxies: Vec<String>,
 }
 
 impl Default for SslConfig {
     fn default() -> Self {
-        Self { enabled: false, email: None, staging: false, behind_proxy: false }
+        Self { enabled: false, email: None, staging: false, behind_proxy: false, proxies: Vec::new() }
     }
 }
 

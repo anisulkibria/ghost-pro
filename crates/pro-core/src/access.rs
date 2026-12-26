@@ -127,7 +127,7 @@ impl Area {
     pub fn label(self) -> &'static str {
         match self {
             Area::Sites => "Sites and themes",
-            Area::People => "Subscribers",
+            Area::People => "Customers",
             Area::Money => "Revenue and plans",
             Area::Domains => "Domains and certificates",
             Area::Backups => "Backups",

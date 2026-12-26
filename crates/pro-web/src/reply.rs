@@ -201,6 +201,16 @@ pub fn landing_asset(body: &'static str, content_type: &'static str) -> Response
     response
 }
 
+/// A picture anybody may see.
+pub fn picture(bytes: Vec<u8>, content_type: &'static str) -> Response {
+    let mut response = (StatusCode::OK, bytes).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    response
+}
+
 /// A redirect, as a `303 See Other`.
 ///
 /// `303` rather than `302`, because every redirect here follows a POST: it

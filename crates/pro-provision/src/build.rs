@@ -94,6 +94,9 @@ pub struct Setup {
     /// On a staging copy: what its site had when it was copied.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub had: Value,
+    /// What a customer said it is for; see `pro_web::first_run`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub purpose: String,
     /// For the strip on a demo.
     pub theme_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]

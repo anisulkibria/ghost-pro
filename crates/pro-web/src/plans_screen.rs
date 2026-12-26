@@ -25,20 +25,6 @@ use crate::view::{self, attr, esc, BannerKind, Flash, PillKind};
 const GB: i64 = 1 << 30;
 const MB: i64 = 1 << 20;
 
-/// The tabs over every page about money.
-pub fn tabs(on: &str) -> String {
-    view::seg_bar(
-        &[("revenue", "Revenue"), ("plans", "Plans"), ("extras", "Extras"), ("coupons", "Coupons"), ("webhooks", "Payment messages")]
-            .map(|(key, name)| {
-                let href = match key {
-                    "revenue" | "plans" => format!("/owner/{key}"),
-                    _ => format!("/owner/plans/{key}"),
-                };
-                (href, name.to_string(), None, key == on)
-            }),
-    )
-}
-
 /// What each provider calls the thing a plan is there, and where to find it.
 fn price_id_hint(provider: &str) -> (&'static str, &'static str) {
     match provider {
@@ -119,7 +105,6 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query
         let active = live.billing_provider();
         let mut out = view::page_head("Plans", "What you sell, and what each plan includes.",
             &if member.can(StaffRole::Owner) { format!(r#"<a class="btn" href="/owner/plans/new">{} New plan</a>"#, view::svg("add")) } else { String::new() });
-        out.push_str(&tabs("plans"));
         let plans = live.plans();
         if active == "none" {
             out.push_str(&view::banner(BannerKind::Info, r#"No payment provider is chosen, so sites are made without paying. <a href="/owner/settings/billing">Choose a provider</a>"#));
@@ -611,7 +596,6 @@ pub async fn extras(State(state): State<AppState>, headers: HeaderMap, Query(que
         let live = state.live();
         let off = !member.can(StaffRole::Owner);
         let mut out = view::page_head("Extras", "What can be added to one site on top of its plan.", "");
-        out.push_str(&tabs("extras"));
         let mut sold: HashMap<String, i64> = HashMap::new();
         for e in pro_db::extras::all(&state.db).await?.iter().filter(|e| e.is_on() && !e.is_given()) {
             *sold.entry(e.slug.clone()).or_insert(0) += 1;
@@ -720,7 +704,6 @@ pub async fn coupon_list(State(state): State<AppState>, headers: HeaderMap, Quer
         let member = auth::staff(&state, &headers).await?;
         let live = state.live();
         let mut out = view::page_head("Coupons", "Codes that take something off the price of a plan.", "");
-        out.push_str(&tabs("coupons"));
         let provider = live.billing_provider();
         if provider == "none" {
             out.push_str(&view::banner(BannerKind::Info, r#"Coupons work once there is a payment provider. <a href="/owner/settings/billing">Choose one</a>"#));
@@ -860,8 +843,7 @@ pub async fn webhooks(State(state): State<AppState>, headers: HeaderMap, Query(q
     reply::or_page_or_signin("/owner/signin", &state.chrome(&headers), async {
         let member = auth::staff(&state, &headers).await?;
         let active = state.live().billing_provider();
-        let mut out = view::page_head("Payment messages", "Payments, renewals and cancellations arrive as messages from the payment provider.", r#"<a class="btn outlined" href="/owner/settings/billing">Provider settings</a>"#);
-        out.push_str(&tabs("webhooks"));
+        let mut out = view::page_head("Payment messages", "Payments, renewals and cancellations arrive as messages from the payment provider.", "");
         out.push_str(&view::banner(BannerKind::Info, "Add the address of the provider you use as a webhook endpoint there, and put its signing secret in Settings. Without it a payment is taken and the site does not know."));
         let rows: String = BILLING_PROVIDERS
             .iter()

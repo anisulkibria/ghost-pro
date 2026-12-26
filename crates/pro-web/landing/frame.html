@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en"{{theme}}>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{title}}</title>
+<meta name="description" content="{{description}}">
+<link rel="canonical" href="{{canonical}}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<meta property="og:image" content="{{origin}}/assets/shots/site.webp">
+<meta name="theme-color" content="#FFF8F8">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M10 0h12a10 10 0 0 1 10 10v12a10 10 0 0 1-10 10H3a3 3 0 0 1-3-3V10A10 10 0 0 1 10 0z' fill='%23984059'/%3E%3Ctext x='14' y='25' font-family='Georgia,serif' font-style='italic' font-size='25' fill='white' text-anchor='middle'%3Ev%3C/text%3E%3Cpath d='M21 11l5-5m-4 0h4v4' fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300..700;1,9..144,300..700&family=Outfit:wght@300..700&family=Roboto+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="/assets/landing.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="lp">
+
+<header class="lp-nav lp-glass" id="top">
+  <a class="lp-brand" href="/" aria-label="{{platform}}, home"><span class="lp-brand-mark" aria-hidden="true">v<span>↗</span></span><span>vuuut<span class="lp-brand-sub">PRO</span></span></a>
+  <nav class="lp-nav-links" aria-label="Primary">{{nav}}</nav>
+  <div class="lp-nav-act">
+    <a class="lp-login" href="/dashboard/signin">Sign in</a>
+    <a class="lp-btn lp-btn-sm" href="/signup">Make your site</a>
+    <details class="px-menu"><summary aria-label="Menu"><svg class="lp-i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16M4 16h16"/></svg></summary><nav aria-label="Menu">{{nav}}<a href="/dashboard/signin">Sign in</a></nav></details>
+  </div>
+</header>
+
+<main id="main">
+{{main}}
+
+  <section class="lp-wrap px-close">
+    <div class="vx-cta lp-glass lp-rise">
+      <div>
+        <h2>Your site can be <em>online today.</em></h2>
+        <a class="lp-btn lp-btn-lg" href="/signup">Make your site</a>
+      </div>
+      <ul class="vx-cta-list">
+        <li><b>1</b><span>Choose what the site is for</span></li>
+        <li><b>2</b><span>Choose a design</span></li>
+        <li><b>3</b><span>Give it a name</span></li>
+        <li><b>4</b><span>Sign in and publish</span></li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer class="lp-foot lp-wrap">
+  <div class="lp-foot-in">
+    <div class="lp-foot-brand">
+      <a class="lp-brand" href="/" aria-label="{{platform}}, home"><span class="lp-brand-mark" aria-hidden="true">v<span>↗</span></span><span>vuuut<span class="lp-brand-sub">PRO</span></span></a>
+      <p>Hosting made only for Vuuut, by the people who make Vuuut.</p>
+    </div>
+    <nav aria-label="Footer">
+      <div><h4>Hosting</h4><a href="/features">What you get</a><a href="/pricing">Pricing</a><a href="/status">Status</a></div>
+      <div><h4>Account</h4><a href="/signup">Make a site</a><a href="/dashboard/signin">Sign in</a><a href="/forgot">Reset password</a></div>
+      <div><h4>Vuuut</h4><a href="https://vuuut.com/">The software</a><a href="https://vuuut.com/themes/">Themes</a><a href="https://vuuut.com/docs/">Documentation</a><a href="https://vuuut.com/helpdesk/">Help center</a></div>
+    </nav>
+  </div>
+  <div class="lp-foot-end"><span>© <span id="yr">2026</span> Vuuut</span>{{look}}</div>
+</footer>
+
+</div>
+<script src="/assets/landing.js" defer></script>
+</body>
+</html>

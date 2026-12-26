@@ -191,6 +191,13 @@ async fn serve_platform(role: Role) -> Result<()> {
         hosts: hosts.clone(),
         forwarder: pro_proxy::Forwarder::new(),
         throttle: Arc::new(pro_web::throttle::Throttle::default()),
+        proxies: Arc::new(config.ssl.proxies.iter().filter_map(|p| {
+            let range = pro_core::net::Range::parse(p);
+            if range.is_none() {
+                tracing::warn!("ssl.proxies: “{p}” is no address and no range of them");
+            }
+            range
+        }).collect()),
         certs: certs.clone(),
         metering: Default::default(),
         tools: Default::default(),

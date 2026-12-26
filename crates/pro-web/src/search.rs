@@ -40,8 +40,8 @@ const OWNER: &[(Screen, StaffRole)] = &[
     (("/owner/mine/new", "New site of your own", "create install vuuut add website demo import ghost wordpress substack", "add", "green"), StaffRole::Admin),
     (("/owner/mine/upload", "Upload a Vuuut backup", "import restore move site zip", "upload", "green"), StaffRole::Admin),
     (("/owner/sites", "Customer sites", "hosted websites tenants", "sites", "green"), StaffRole::Support),
-    (("/owner/customers", "Subscribers", "customers people accounts members users", "people", "purple"), StaffRole::Support),
-    (("/owner/customers.csv", "Download the subscribers", "export customers csv list", "download", "purple"), StaffRole::Support),
+    (("/owner/customers", "Customers", "subscribers people accounts members users", "people", "purple"), StaffRole::Support),
+    (("/owner/customers.csv", "Download the customers", "export customers csv list", "download", "purple"), StaffRole::Support),
     (("/owner/domains", "Domains", "addresses dns connect", "globe", "blue"), StaffRole::Support),
     (("/owner/certificates", "Certificates", "ssl https tls premium upload install lets encrypt", "lock", "teal"), StaffRole::Support),
     (("/owner/themes", "Themes", "library demos designs", "palette", "amber"), StaffRole::Support),
@@ -59,12 +59,15 @@ const OWNER: &[(Screen, StaffRole)] = &[
     (("/owner/notices", "Notices", "announcement tell customers banner email news message", "bell", "amber"), StaffRole::Support),
     (("/owner/status", "Status page", "incident outage maintenance down public", "bell", "amber"), StaffRole::Support),
     (("/owner/notices/emails", "Automatic emails", "welcome trial renewal receipt first steps backup late", "mail", "blue"), StaffRole::Support),
+    (("/owner/modules", "Modules", "everything tools all screens", "grid", "blue"), StaffRole::Support),
+    (("/owner/api/webhooks", "Webhooks", "events tell server", "code", "slate"), StaffRole::Owner),
     (("/owner/api", "API", "keys tokens webhooks command line terminal curl", "code", "slate"), StaffRole::Owner),
     (("/owner/account", "Account", "your password profile two-step passkey authenticator", "person", "purple"), StaffRole::Support),
 ];
 
 const CUSTOMER: &[Screen] = &[
-    ("/dashboard", "Sites", "websites home", "sites", "blue"),
+    ("/dashboard", "Dashboard", "home start overview", "grid", "blue"),
+    ("/dashboard/sites", "Sites", "websites", "sites", "blue"),
     ("/dashboard/new", "New site", "create add website", "add", "green"),
     ("/dashboard/new?start=bring", "Bring a site from somewhere else", "import move ghost wordpress substack feed", "upload", "green"),
     ("/dashboard/domains", "Domains", "address dns connect", "globe", "amber"),
@@ -74,6 +77,7 @@ const CUSTOMER: &[Screen] = &[
     ("/dashboard/team", "Team", "people invite roles developer viewer members", "people", "pink"),
     ("/dashboard/support", "Support", "help contact question request answers", "help", "teal"),
     ("/dashboard/support/new", "Write to us", "contact support question problem", "mail", "teal"),
+    ("/dashboard/api/webhooks", "Webhooks", "events tell server", "code", "slate"),
     ("/dashboard/api", "API", "keys tokens webhooks command line terminal curl", "code", "slate"),
     ("/dashboard/accounts", "Switch account", "other accounts team working in", "swap", "slate"),
     ("/dashboard/account/two-step", "Two-step sign-in", "authenticator app code passkey security", "shield", "green"),
@@ -247,7 +251,7 @@ pub async fn owner(State(state): State<AppState>, headers: HeaderMap, Query(quer
                     })
                 })
                 .collect();
-            found.push_str(&group(&words, "Subscribers", people, Some(format!("/owner/customers?q={one_word}"))));
+            found.push_str(&group(&words, "Customers", people, Some(format!("/owner/customers?q={one_word}"))));
             let domains = domains
                 .into_iter()
                 .filter(|d| all_in(&words, &d.domain.domain))
@@ -273,7 +277,7 @@ pub async fn owner(State(state): State<AppState>, headers: HeaderMap, Query(quer
                 found.push_str(&group(&words, "Staff", staff, None));
             }
         }
-        let body = page_of("/owner/search", &asked, &found, &group_all("Every screen", screens(false)), "Sites, subscribers, domains, screens and settings. Add the name of a tab to go straight to it, such as “halogen logs”.");
+        let body = page_of("/owner/search", &asked, &found, &group_all("Every screen", screens(false)), "Sites, customers, domains, screens and settings. Add the name of a tab to go straight to it, such as “halogen logs”.");
         Ok(console::shell(&state, chrome.theme, "Search", Tab::Search, &member, None, &body))
     }.await)
 }
@@ -294,7 +298,7 @@ pub async fn customer(State(state): State<AppState>, headers: HeaderMap, Query(q
             CUSTOMER
                 .iter()
                 .filter(|(path, _, _, _, _)| account.may(match *path {
-                    "/dashboard/new" | "/dashboard/new?start=bring" | "/dashboard/team" | "/dashboard/api" => pro_core::Need::Own,
+                    "/dashboard/new" | "/dashboard/new?start=bring" | "/dashboard/team" | "/dashboard/api" | "/dashboard/api/webhooks" => pro_core::Need::Own,
                     "/dashboard/billing" => pro_core::Need::Money,
                     "/dashboard/dns-providers" => pro_core::Need::Work,
                     _ => pro_core::Need::Look,

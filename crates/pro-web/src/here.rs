@@ -164,17 +164,18 @@ impl Here {
         let theme = state.chrome(headers).theme;
         let flash = Flash::from_query(query);
         let site = &self.tenant;
+        let origin = state.config.public_origin(&crate::own::host_of(state, site).await?);
         match &self.who {
             Who::Staff(member) => {
-                let tabs = owner_site::tabs(&self.base(), &owner_site::parts(member), part);
-                let body = format!("{}{tabs}{inner}", owner_site::head(state, member, site).await?);
+                let bar = owner_site::bar(self.side, site, &origin, &self.base(), &owner_site::parts(member), part);
+                let body = format!("{bar}{}{inner}", owner_site::head(state, member, site, part.label()).await?);
                 let tab = if site.is_own() { crate::console::Tab::Mine } else { crate::console::Tab::Sites };
                 Ok(crate::console::shell(state, theme, &site.name, tab, member, flash.as_ref(), &body))
             }
             Who::Account(account) => {
-                let tabs = owner_site::tabs(&self.base(), &crate::dashboard::PARTS, part);
+                let bar = owner_site::bar(self.side, site, &origin, &self.base(), &crate::dashboard::PARTS, part);
                 let can = self.can(StaffRole::Support);
-                let mut body = format!("{}{tabs}{inner}", crate::dashboard::site_head(state, site, can).await?);
+                let mut body = format!("{bar}{}{inner}", crate::dashboard::site_head(state, site, can, part.label()).await?);
                 if !can {
                     body = crate::view::freeze(&body);
                 }

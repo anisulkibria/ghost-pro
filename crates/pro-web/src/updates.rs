@@ -528,7 +528,7 @@ async fn page_inner(state: &AppState, theme: Theme, headers: &HeaderMap, query: 
     let inst = installed(state);
     let live = state.live();
     let going = rows::active(&state.db).await?;
-    let mut body = view::page_head("Updates", "Which version of Vuuut the sites run, and how a new one gets to them.", r#"<a class="btn text" href="/owner/settings/updates">Settings</a>"#);
+    let mut body = view::page_head("Updates", "Which version of Vuuut the sites run, and how a new one gets to them.", "");
     let working = going.as_ref().is_some_and(|r| r.state == "running" && (r.urgent == 1 || r.resume_at.is_none()));
     if st.busy() || working {
         // No scripts on these pages; a refresh is how progress moves.

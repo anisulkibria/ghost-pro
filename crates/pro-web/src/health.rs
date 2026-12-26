@@ -281,6 +281,12 @@ pub async fn check_now(side: Side, State(state): State<AppState>, headers: Heade
 }
 
 /// The part of a site's Overview.
+/// What a report says is broken, with the tab it is put right on.
+pub fn faults(report: serde_json::Value) -> Vec<(String, String)> {
+    let items: Vec<Item> = serde_json::from_value(report).unwrap_or_default();
+    items.into_iter().filter(|i| i.state == Mark::Bad).map(|i| (i.title, i.tab)).collect()
+}
+
 pub async fn section(state: &AppState, here: &Here) -> Result<String> {
     let t = &here.tenant;
     if t.status != TenantStatus::Active {

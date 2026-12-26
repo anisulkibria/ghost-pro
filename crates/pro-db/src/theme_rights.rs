@@ -3,7 +3,7 @@ use pro_core::{ids, now_iso, DbErrorExt, Result};
 
 use crate::Db;
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow, Default)]
 pub struct ThemeRight {
     pub id: String,
     pub account_id: String,

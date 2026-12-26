@@ -112,7 +112,6 @@ async fn body(state: &AppState, query: &HashMap<String, String>) -> Result<Strin
 
     let mut out = view::page_head("Revenue", "From paid subscriptions. Trials, sites given away and your own sites are not counted.",
         r#"<a class="btn outlined" href="/owner/revenue/payments.csv">Download payments</a>"#);
-    out.push_str(&crate::plans_screen::tabs("revenue"));
     let all = monthly(state).await?;
 
     // Amounts in different currencies are never added up. The charts are about
@@ -176,7 +175,7 @@ async fn body(state: &AppState, query: &HashMap<String, String>) -> Result<Strin
         let mut said = Vec::new();
         if late > 0 { said.push(format!("{} a month is late: the last payment failed.", amount(late, &currency))); }
         if leaving > 0 { said.push(format!("{} a month is cancelled and ends when the paid time is over.", amount(leaving, &currency))); }
-        out.push_str(&view::banner(BannerKind::Warn, &format!(r#"{} <a href="/owner/customers">Subscribers</a>"#, esc(&said.join(" ")))));
+        out.push_str(&view::banner(BannerKind::Warn, &format!(r#"{} <a href="/owner/customers">Customers</a>"#, esc(&said.join(" ")))));
     }
 
     // ---- twelve months ----------------------------------------------------

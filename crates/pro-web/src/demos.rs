@@ -88,7 +88,7 @@ pub async fn library(State(state): State<AppState>, headers: HeaderMap, Query(qu
         }
 
         let tab = |key: &str, label: &str, n: usize| (if key.is_empty() { "/owner/themes".to_string() } else { format!("/owner/themes?show={key}") }, label.to_string(), Some(n as i64), show == key);
-        let mut actions = r#"<a class="btn text" href="/owner/settings/demos">Demo settings</a>"#.to_string();
+        let mut actions = String::new();
         if can_write && missing > 0 {
             actions.push_str(&view::action_button("/owner/themes/demos", &format!("Create {missing} missing demo{}", if missing == 1 { "" } else { "s" }), "",
                 Some(&format!("Create {missing} demos?|Each is a site of its own, built one or two at a time. It takes a few seconds for each."))));

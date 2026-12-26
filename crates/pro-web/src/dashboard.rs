@@ -11,7 +11,7 @@
 use axum::extract::{Form, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use pro_core::{Account, DomainKind, Need, ProError, Result, Tenant, TenantStatus};
+use pro_core::{DomainKind, Need, ProError, Result, Tenant, TenantStatus};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -25,6 +25,8 @@ use crate::view::{self, attr, esc, BannerKind, Flash, NavItem, Page, PillKind, T
 /// Which rail entry is lit.
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum Tab {
+    /// Behind the logo.
+    Home,
     Sites,
     Domains,
     Usage,
@@ -35,10 +37,11 @@ pub(crate) enum Tab {
     Search,
 }
 
-/// The dashboard's navigation: what this person can do in this account.
+/// The dashboard's navigation: what this person can do in this account. The
+/// logo leads to the dashboard and the name at the foot to one's own account.
 fn nav(active: Tab, who: &Acting) -> Vec<NavItem> {
     let mut items = vec![
-        NavItem::new("Sites", "/dashboard", "sites", "blue", active == Tab::Sites),
+        NavItem::new("Sites", "/dashboard/sites", "sites", "blue", active == Tab::Sites),
         NavItem::new("Domains", "/dashboard/domains", "globe", "amber", active == Tab::Domains),
         NavItem::new("Usage", "/dashboard/usage", "chart", "teal", active == Tab::Usage),
     ];
@@ -49,7 +52,6 @@ fn nav(active: Tab, who: &Acting) -> Vec<NavItem> {
         items.push(NavItem::new("Team", "/dashboard/team", "people", "pink", active == Tab::Team));
     }
     items.push(NavItem::new("Support", "/dashboard/support", "help", "teal", active == Tab::Support).waiting(who.answers));
-    items.push(NavItem::new("Account", "/dashboard/account", "person", "purple", active == Tab::Account));
     if who.others {
         items.push(NavItem::new("Switch account", "/dashboard/accounts", "swap", "slate", false));
     }
@@ -135,16 +137,12 @@ async fn sites_inner(
         format!(
             "{head}{notice}{empty}",
             head = view::page_head(
-                &if account.is_own() { format!("Welcome, {}", first_name(&account)) } else { format!("The sites of {}", account.name) },
-                if account.is_own() && account.others { "You have no sites of your own yet. Those you were invited to are under “Switch account”." } else { "No sites yet." },
+                &if account.is_own() { "Your sites".to_string() } else { format!("The sites of {}", account.name) },
+                "",
                 ""
             ),
             notice = notice,
-            empty = view::empty(
-                "Install your first site",
-                "A Vuuut publication on your own address, ready to write in, in a few seconds.",
-                if unverified || !can_make { None } else { Some(("Create a site", "/dashboard/new")) },
-            ),
+            empty = first_site(state, &account),
         )
     } else {
         let mut rows = String::new();
@@ -222,8 +220,18 @@ automatically on the next visit — usually within a second.</p>"#,
     ))
 }
 
-fn first_name(account: &Account) -> &str {
-    account.name.split_whitespace().next().unwrap_or(&account.name)
+/// Instead of a list, when there is nothing to list.
+pub(crate) fn first_site(state: &AppState, who: &Acting) -> String {
+    let may = who.may(Need::Own) && (who.is_verified() || !state.live().require_email_verification());
+    view::empty(
+        "Install your first site",
+        if who.is_own() && who.others {
+            "You have no sites of your own yet. Those you were invited to are under “Switch account”."
+        } else {
+            "A Vuuut site on an address of its own, ready to write in, in a few seconds."
+        },
+        may.then_some(("Create a site", "/dashboard/new")),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -252,24 +260,29 @@ async fn new_site_form_inner(
     let account = auth::account(state, headers, pro_core::Need::Own).await?;
     let live = state.live();
 
-    if live.require_email_verification() && !account.is_verified() {
-        return Err(ProError::Forbidden(
-            "Please confirm your email address before creating a site.".into(),
-        ));
+    // Looking around needs no confirmed address. Making the site does.
+    if let Some((title, body)) = crate::first_run::step(state, &account, query).await? {
+        return Ok(shell(state, theme, title, Tab::Sites, &account, Flash::from_query(query).as_ref(), &body));
     }
+    let unverified = live.require_email_verification() && !account.is_verified();
 
-    let plans = live.purchasable_plans();
+    let mut plans = live.purchasable_plans();
+    let picked = crate::first_run::picked(state, query).await.filter(|_| query.get("start").is_some_and(|s| s == "theme"));
+    if let Some((design, _)) = &picked {
+        let has = pro_db::theme_rights::for_account(&state.db, &account.account.id).await?;
+        plans.retain(|p| crate::first_run::may_start_with(design, p, &has));
+    }
     if plans.is_empty() {
         return Err(ProError::Config("no plans are available".into()));
     }
     let chosen = query
         .get("plan")
-        .and_then(|slug| live.plan(slug))
+        .and_then(|slug| plans.iter().find(|p| p.slug == *slug).cloned())
         .or_else(|| plans.first().cloned())
         .ok_or_else(|| ProError::Config("no plan to select".into()))?;
 
     let coupons = crate::selling::has_coupons(state).await?;
-    let further = crate::selling::further_site(state, &account).await?;
+    let further = if picked.is_some() { Vec::new() } else { crate::selling::further_site(state, &account).await? };
     let mut plan_options: String = plans
         .iter()
         .map(|p| {
@@ -312,8 +325,12 @@ continue. The site stays closed to the public until the payment for
         ("This takes a few seconds.", "Create site", String::new())
     };
 
-    let head = view::page_head("New site", lede, "");
-    let choices = format!("{}{}", view::section("Start with"), crate::building::start_choices(&start.key));
+    let head = view::page_head(if picked.is_some() { "Name your site" } else { "New site" }, lede, "");
+    let choices = crate::first_run::chosen(state, query, &start.key).await?;
+    if unverified {
+        let body = format!("{head}{choices}{}", crate::public::verify_notice(&account.email, state.mailer().is_live()));
+        return Ok(shell(state, theme, "New site", Tab::Sites, &account, Flash::from_query(query).as_ref(), &format!(r#"{body}<p class="hint">What you chose is in this page's address. Reload it once you have confirmed.</p>"#)));
+    }
     let body = if start.upload_first {
         format!("{head}{choices}{}{}", view::section("Your file"), crate::building::upload_form("/dashboard/upload"))
     } else {
@@ -321,10 +338,11 @@ continue. The site stays closed to the public until the payment for
             r#"<p class="hint" style="margin:0 0 16px">Everybody who could sign in to the site can sign in to the new one, with the same password.</p>"#.to_string()
         } else {
             format!(
-                r#"<p class="section" style="padding:12px 0 10px">Your site's login</p>{}{}{}"#,
+                r#"<details class="login"><summary>{}<span><b>Your site's login</b><span>You open the admin from here with one click. Change this only if somebody else runs the site, or to sign in at the site itself.</span></span></summary><div>{}{}{}</div></details>"#,
+                view::svg("chevron"),
                 view::field("owner_name", "Your name", "text", &account.name, None, true),
                 view::field("owner_email", "Email", "email", &account.email, Some("You will sign in to your site's admin with this."), true),
-                view::field_full("owner_password", "Site password", "password", "", Some("At least 10 characters."), r#" required minlength="10" autocomplete="new-password""#),
+                view::field_full("owner_password", "Site password", "password", "", Some("At least 10 characters. Empty is fine: you can set one later in the admin."), r#" minlength="10" autocomplete="new-password""#),
             )
         };
         let its = if start.fields.is_empty() { String::new() } else {
@@ -332,7 +350,7 @@ continue. The site stays closed to the public until the payment for
         };
         format!(
             r#"{head}{choices}
-<form method="post" action="/dashboard/new"><input type="hidden" name="start" value="{key}">{its}<div class="card padded">{title}
+<form method="post" action="/dashboard/new" id="new-site"><input type="hidden" name="start" value="{key}">{its}<div class="card padded">{title}
 {slug}
 <p class="hint" style="margin-top:-10px;margin-bottom:16px">Your address will be
 <code>{suggested_host}</code>. Lowercase letters, numbers and hyphens; you can add your own
@@ -340,11 +358,8 @@ domain afterwards.</p>
 {plan}{coupon}
 {people}
 {note}
-<button class="btn block" type="submit">{rocket} {action}</button></div></form>
-<p class="footnote">Your site's own password is separate from your {platform} account
-password — it signs you in to the publication's admin.</p>"#,
+<button class="btn block" type="submit">{rocket} {action}</button></div></form>"#,
             key = attr(&start.key),
-            platform = esc(&state.platform_name()),
             title = view::field("title", "Site title", "text", "", None, true),
             slug = view::field_full(
                 "slug",
@@ -376,7 +391,7 @@ pub async fn create_site(State(state): State<AppState>, headers: HeaderMap, body
     let form = Fields::parse(&body);
     // Back to the same form, with what the site starts with still chosen.
     let mut back = "/dashboard/new".to_string();
-    for (n, key) in ["start", "upload", "backup"].into_iter().filter(|k| !form.get(k).is_empty()).enumerate() {
+    for (n, key) in ["start", "upload", "backup", "for", "theme", "plan"].into_iter().filter(|k| !form.get(k).is_empty()).enumerate() {
         back.push_str(&format!("{}{key}={}", if n == 0 { '?' } else { '&' }, view::urlencode(&form.get(key))));
     }
     let chrome = state.chrome(&headers);
@@ -464,7 +479,12 @@ pub(crate) async fn make_site(state: &AppState, account: &Acting, form: &Fields,
     let period_start = pro_core::now_iso();
     // An empty site is there in a second or two, so it is made right here.
     // Anything else is a job with steps to look at.
-    let starts_with = crate::building::wanted(state, account, form).await?;
+    // Nobody has to think of one: the admin opens from here with one click.
+    let password = match form.raw("owner_password") {
+        p if p.is_empty() => pro_core::ids::secret_token(),
+        p => p,
+    };
+    let starts_with = crate::building::wanted(state, account, form, &plan).await?;
     let in_steps = starts_with.is_some();
     let tenant = match starts_with {
         Some((content, theme, key)) => {
@@ -478,8 +498,9 @@ pub(crate) async fn make_site(state: &AppState, account: &Acting, form: &Fields,
                 key,
                 owner_name: form.get("owner_name"),
                 owner_email: form.get("owner_email"),
-                password: form.raw("owner_password"),
+                password: password.clone(),
                 pay_first: payment_first,
+                purpose: form.get("for"),
             })
             .await?
         }
@@ -491,7 +512,7 @@ pub(crate) async fn make_site(state: &AppState, account: &Acting, form: &Fields,
                 plan: plan.clone(),
                 owner_name: form.get("owner_name"),
                 owner_email: form.get("owner_email"),
-                owner_password: form.raw("owner_password"),
+                owner_password: password,
                 period_start: period_start.clone(),
             };
             let id = crate::agent::ask(state, crate::agent::Ask::CreateSite(Box::new(new))).await?;
@@ -499,6 +520,14 @@ pub(crate) async fn make_site(state: &AppState, account: &Acting, form: &Fields,
         }
     };
 
+    // A paid design that came with the plan is this site's choice from it.
+    if !tenant.theme.is_empty() && form.get("start") == "theme" && plan.paid_themes > 0 {
+        let has = pro_db::theme_rights::for_account(&state.db, &account.account.id).await?;
+        let paid = crate::own::themes(state).await.iter().any(|t| t.slug == tenant.theme && !t.is_free());
+        if paid && !has.iter().any(|r| r.theme == tenant.theme && r.tenant_id.is_none()) {
+            pro_db::theme_rights::add(&state.db, &account.account.id, Some(&tenant.id), &tenant.theme, "plan", "").await?;
+        }
+    }
     let tenant = match &sold_as {
         Some(e) => {
             pro_db::tenants::set_sold_as(&state.db, &tenant.id, Some(&e.slug)).await?;
@@ -733,7 +762,7 @@ pub(crate) const PARTS: [Part; 10] = [
 
 /// The site's name, address and state, and whatever has to be said about it
 /// before anything else.
-pub(crate) async fn site_head(state: &AppState, tenant: &Tenant, can: bool) -> Result<String> {
+pub(crate) async fn site_head(state: &AppState, tenant: &Tenant, can: bool, title: &str) -> Result<String> {
     let host = crate::own::host_of(state, tenant).await?;
     // The address as the customer would type it, and the origin to link to —
     // both carry the edge's port, which in development is not 80.
@@ -742,7 +771,7 @@ pub(crate) async fn site_head(state: &AppState, tenant: &Tenant, can: bool) -> R
     let running = state.supervisor.is_running(&tenant.id);
     // ---- header -----------------------------------------------------------
     let mut body = view::page_head(
-        &tenant.name,
+        title,
         &format!(
             r#"<a href="{origin}" rel="noopener" target="_blank" class="mono">{address}</a>
 &nbsp;{status} {sleeping}"#,
@@ -758,8 +787,7 @@ pub(crate) async fn site_head(state: &AppState, tenant: &Tenant, can: bool) -> R
             },
         ),
         &if tenant.status.is_routable() { format!(
-            r#"<a class="btn outlined" href="{origin}" rel="noopener" target="_blank">Visit</a>{admin}"#,
-            origin = attr(&origin),
+            r#"{admin}"#,
             admin = if can { format!(r#"<a class="btn" href="/dashboard/sites/{}/open" rel="noopener" target="_blank">{} Open admin</a>"#, attr(&tenant.id), view::svg("open")) } else { String::new() },
         ) } else { String::new() },
     );
@@ -833,7 +861,7 @@ async fn site_inner(
         return Ok(to);
     }
     if crate::building::is_building(&tenant) {
-        let body = format!("{}{}", site_head(state, &tenant, account.may(Need::Work)).await?, crate::building::unfinished(&tenant, Side::Customer, true));
+        let body = format!("{}{}", site_head(state, &tenant, account.may(Need::Work), &tenant.name).await?, crate::building::unfinished(&tenant, Side::Customer, true));
         return Ok(shell(state, theme, &tenant.name, Tab::Sites, &account, Flash::from_query(query).as_ref(), &body));
     }
     let live = state.live();
@@ -859,6 +887,7 @@ async fn site_inner(
     // ---- usage ------------------------------------------------------------
     if part == Part::Overview {
     body.push_str(&crate::overuse::banners(state, &tenant).await?);
+    body.push_str(&crate::first_run::first_steps(state, &account, &tenant).await?);
     let members = usage.as_ref().map(|u| u.members).unwrap_or(0);
     let posts = usage.as_ref().map(|u| u.posts).unwrap_or(0);
     body.push_str(&view::section("This month"));

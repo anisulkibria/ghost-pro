@@ -39,6 +39,7 @@ pub mod error;
 pub mod extras;
 pub mod ids;
 pub mod models;
+pub mod net;
 pub mod owner;
 pub mod plans;
 pub mod secret_box;

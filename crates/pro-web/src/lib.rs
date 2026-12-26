@@ -44,8 +44,10 @@ pub mod demos;
 pub mod dashboard_billing;
 pub mod dns_providers;
 pub mod domains;
+pub mod first_run;
 pub mod health;
 pub mod here;
+pub mod home;
 pub mod hooks;
 mod invoice_pdf;
 pub mod invoices;
@@ -53,11 +55,13 @@ pub mod lifecycle;
 pub mod logs;
 pub mod offsite;
 pub mod metering;
+pub mod modules;
 pub mod my_account;
 pub mod notices;
 pub mod own;
 pub mod owner_site;
 pub mod overuse;
+pub mod overview;
 pub mod plans_screen;
 pub mod public;
 pub mod reply;
@@ -73,6 +77,7 @@ pub mod sleep;
 pub mod staging;
 pub mod state;
 pub mod support;
+pub mod shop_window;
 pub mod subscribers;
 pub mod team;
 pub mod throttle;
@@ -125,13 +130,16 @@ fn platform_routes() -> Router<AppState> {
         .route("/console/{*path}", axum::routing::any(legacy_console))
         .route("/owner", get(|| async { axum::response::Redirect::to("/owner/dashboard") }))
         // ---- public ------------------------------------------------------
-        .route("/", get(public::home))
+        .route("/", get(shop_window::home))
+        .route("/features", get(shop_window::features))
         // The landing page's two static files. Named paths rather than a
         // directory service: there are exactly two, they are compiled in, and
         // a served directory is a wider door than this needs.
-        .route("/assets/landing.css", get(public::landing_css))
-        .route("/assets/landing.js", get(public::landing_js))
-        .route("/pricing", get(public::pricing))
+        .route("/assets/landing.css", get(shop_window::css))
+        .route("/assets/landing.js", get(shop_window::js))
+        .route("/assets/shots/{name}", get(shop_window::shot))
+        .route("/assets/designs/{slug}", get(shop_window::design))
+        .route("/pricing", get(shop_window::pricing))
         .route("/signup", get(public::signup_form).post(public::signup))
         .route("/verify", get(public::verify))
         .route("/forgot", get(public::forgot_form).post(public::forgot))
@@ -143,7 +151,9 @@ fn platform_routes() -> Router<AppState> {
         // pages share it, and it needs no session: the choice is a cookie.
         .route("/appearance", post(public::appearance))
         // ---- customer dashboard ------------------------------------------
-        .route("/dashboard", get(dashboard::sites))
+        .route("/dashboard", get(home::page))
+        .route("/dashboard/sites", get(dashboard::sites))
+        .route("/sites", get(|| async { reply::redirect("/dashboard/sites") }))
         .route("/dashboard/signin", get(public::signin_form).post(public::signin))
         .route("/dashboard/signout", get(public::signout).post(public::signout))
         .route("/dashboard/resend-verification", post(public::resend_verification))
@@ -233,6 +243,7 @@ fn platform_routes() -> Router<AppState> {
         .route("/dashboard/team/{id}/{what}", post(team::act))
         .route("/dashboard/accounts", get(team::accounts).post(team::switch))
         .route("/dashboard/accounts/leave", post(team::leave))
+        .route("/dashboard/sites/{id}/steps/away", post(first_run::away))
         .route("/dashboard/sites/{id}/transfer", post(team::transfer))
         .route("/dashboard/usage", get(usage::page))
         .route("/dashboard/billing", get(dashboard_billing::billing))
@@ -256,7 +267,7 @@ fn platform_routes() -> Router<AppState> {
             post(dashboard_billing::revoke_session),
         )
         // ---- operator console --------------------------------------------
-        .route("/owner/dashboard", get(console::overview))
+        .route("/owner/dashboard", get(overview::page))
         .route("/owner/signin", get(console::signin_form).post(console::signin))
         .route("/owner/signout", get(console::signout).post(console::signout))
         .route("/owner/sites", get(console::sites))
@@ -383,6 +394,7 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/customers/{id}/two-step", post(subscribers::reset_steps))
         .route("/owner/staff/{id}/role", post(console::set_staff_role))
         .route("/owner/staff/{id}/toggle", post(console::toggle_staff))
+        .route("/owner/modules", get(modules::page))
         .route("/owner/search", get(search::owner))
         .route("/dashboard/search", get(search::customer))
         .route("/owner/backups", get(backups_screen::page))
@@ -416,8 +428,10 @@ fn keys_and_hooks(root: &str) -> Router<AppState> {
         .route(root, get(api::page))
         .route(&at("/keys"), post(api::make_key))
         .route(&at("/keys/{id}/remove"), post(api::remove_key))
+        .route(&at("/webhooks"), get(api::webhooks_page))
+        .route(&at("/guide"), get(api::guide_page))
         .route(&at("/hooks"), post(api::add_hook))
-        .route(&at("/hooks/{id}"), get(api::hook_page))
+        .route(&at("/webhooks/{id}"), get(api::hook_page))
         .route(&at("/hooks/{id}/{what}"), post(api::hook_act))
 }
 
@@ -555,14 +569,14 @@ async fn host_gate(
 
     if state.role == state::Role::Panel {
         // Only the edge can reach it, and sends it nothing but its own.
-        return next.run(request).await;
+        return only_https(&state, next.run(request).await);
     }
     if pro_core::normalize_host(&host) == state.hosts.platform_host() {
         if state.role != state::Role::Edge {
-            return next.run(request).await;
+            return only_https(&state, next.run(request).await);
         }
         let behind_proxy = state.behind_proxy();
-        let ip = pro_proxy::client_ip(request.headers(), client.0, behind_proxy);
+        let ip = state.visitor_ip(request.headers(), client);
         let scheme = pro_proxy::client_scheme(request.headers(), state.config.ssl.enabled, behind_proxy);
         let chrome = state.chrome(request.headers());
         let sent = pro_proxy::to_panel(&state.config.panel_socket(), request, ip, &host, scheme).await;
@@ -577,7 +591,7 @@ async fn host_gate(
     // (`passthrough` in the config): forwarded as is, no tenant involved.
     if let Some(port) = state.config.passthrough_port(&host) {
         let behind_proxy = state.behind_proxy();
-        let client_ip = pro_proxy::client_ip(request.headers(), client.0, behind_proxy);
+        let client_ip = state.visitor_ip(request.headers(), client);
         let scheme = pro_proxy::client_scheme(request.headers(), state.config.ssl.enabled, behind_proxy);
         let chrome = state.chrome(request.headers());
         return match state.forwarder.send(request, port, client_ip, &host, scheme).await {
@@ -602,6 +616,15 @@ async fn host_gate(
             unknown_host_page(&state, &chrome, &host, &e)
         }
     }
+}
+
+/// Tell the browser to come here over HTTPS only, once it has. The sites are
+/// left out: whether a domain has HTTPS everywhere is for its owner to say.
+fn only_https(state: &AppState, mut response: Response) -> Response {
+    if state.secure_cookies() {
+        response.headers_mut().insert(axum::http::header::STRICT_TRANSPORT_SECURITY, axum::http::HeaderValue::from_static("max-age=31536000"));
+    }
+    response
 }
 
 /// A path the platform does not serve, on the platform's own host.
@@ -661,7 +684,7 @@ async fn serve_tenant(
         }
     }
 
-    let ip = pro_proxy::client_ip(request.headers(), client.0, state.behind_proxy());
+    let ip = state.visitor_ip(request.headers(), client);
     let agent = request.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let only_path = request.uri().path().to_string();
     let slug = target.tenant.slug.clone();
@@ -733,7 +756,7 @@ async fn tenant_answer(
     }
 
     let behind_proxy = state.behind_proxy();
-    let client_ip = pro_proxy::client_ip(request.headers(), client.0, behind_proxy);
+    let client_ip = state.visitor_ip(request.headers(), client);
     let scheme = pro_proxy::client_scheme(
         request.headers(),
         state.config.ssl.enabled,

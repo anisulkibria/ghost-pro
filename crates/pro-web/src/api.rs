@@ -357,7 +357,7 @@ async fn find_domain(state: &AppState, t: &Tenant, name: &str) -> Result<pro_cor
 
 /// Anything else under `/api/v1`.
 pub async fn nothing() -> Response {
-    reply::json_error(&ProError::NotFound("No such address in the API. See /dashboard/api for what there is.".into()))
+    reply::json_error(&ProError::NotFound("No such address in the API. See /dashboard/api/guide for what there is.".into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -421,9 +421,8 @@ pub async fn page(side: Side, State(state): State<AppState>, headers: HeaderMap,
             Maker::Customer(a) => a.sites(&state).await?,
             Maker::Staff(_) => Vec::new(),
         };
-        let mut out = view::page_head("API", if side == Side::Owner { "Run the platform from your own programs. These keys reach every site." } else { "Work with your sites from your own programs." }, "");
+        let mut out = head(side, 0, "Keys", if side == Side::Owner { "Run the platform from your own programs. These keys reach every site." } else { "Work with your sites from your own programs." });
 
-        out.push_str(&view::section("Keys"));
         let lines: String = rows::keys(&state.db, who.account()).await?.iter().map(|k| format!(
             r#"<tr><td><span class="lead">{}</span><span class="sub mono">vp_…{}</span></td><td class="wrap">{}{}</td><td class="muted">{}</td><td class="muted">{}</td><td class="end">{}</td></tr>"#,
             esc(&k.name), esc(&k.hint), esc(&k.rights.join(", ")),
@@ -442,29 +441,57 @@ pub async fn page(side: Side, State(state): State<AppState>, headers: HeaderMap,
             if side == Side::Customer { view::select("site", "Reaches", &only, None, false) } else { String::new() }]),
         ));
 
-        out.push_str(&view::section("Webhooks"));
+        Ok(who.page(&state, &headers, "API", Flash::from_query(&query).as_ref(), &out))
+    }.await)
+}
+
+/// The heading of the three pages about the API. In the console the bar over
+/// it leads to the others; in a customer's dashboard these tabs do.
+fn head(side: Side, on: usize, title: &str, sub: &str) -> String {
+    let mut out = view::page_head(title, sub, "");
+    if side == Side::Customer {
+        let at = root(side);
+        out.push_str(&view::seg_bar(&[(at.to_string(), "Keys".into(), None, on == 0), (format!("{at}/webhooks"), "Webhooks".into(), None, on == 1), (format!("{at}/guide"), "How it works".into(), None, on == 2)]));
+    }
+    out
+}
+
+/// `GET …/api/webhooks`.
+pub async fn webhooks_page(side: Side, State(state): State<AppState>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Response {
+    reply::or_page_or_signin(side.sign_in(), &state.chrome(&headers), async {
+        let who = Maker::of(&state, &headers, side).await?;
+        let at = root(side);
+        let mut out = head(side, 1, "Webhooks", "Your own server is told when something happens to a site.");
         let mut lines = String::new();
         for h in rows::hooks(&state.db, who.account()).await? {
             lines.push_str(&format!(
-                r#"<tr><td class="wrap"><a class="lead mono" href="{at}/hooks/{}">{}</a></td><td class="wrap">{}</td><td>{}</td><td class="end">{}{}</td></tr>"#,
+                r#"<tr><td class="wrap"><a class="lead mono" href="{at}/webhooks/{}">{}</a></td><td class="wrap">{}</td><td>{}</td><td class="end">{}{}</td></tr>"#,
                 attr(&h.id), esc(&h.url), esc(&if h.events == "*" { "Everything".to_string() } else { h.events.replace(',', ", ") }),
                 if h.is_on { view::status_pill("On", PillKind::Ok) } else if h.failures >= rows::GIVE_UP { view::status_pill("Off, nobody answered", PillKind::Bad) } else { view::status_pill("Off", PillKind::Idle) },
                 view::action_button(&format!("{at}/hooks/{}/{}", h.id, if h.is_on { "off" } else { "on" }), if h.is_on { "Switch off" } else { "Switch on" }, "text small", None),
                 view::action_button(&format!("{at}/hooks/{}/remove", h.id), "Remove", "text danger small", Some("Remove this address?|It is not told about anything any more.")),
             ));
         }
-        out.push_str(&view::table(&["Address", "Told about", "", "end:"], &if lines.is_empty() { view::empty_row(4, "No addresses yet. A webhook tells your own server when something happens to a site.") } else { lines }));
+        out.push_str(&view::table(&["Address", "Told about", "", "end:"], &if lines.is_empty() { view::empty_row(4, "No addresses yet.") } else { lines }));
         let events: String = rows::EVENTS.iter().map(|(k, about)| format!(r#"<label class="check"><input type="checkbox" name="event-{k}" value="1" checked> <span><b>{k}</b> {about}</span></label>"#)).collect();
         out.push_str(&format!(
             r#"<form method="post" action="{at}/hooks"><div class="card padded"><p class="card-title">New address</p>{}<div class="checks">{events}</div><button class="btn" type="submit">Add the address</button></div></form>"#,
             view::field_full("url", "Address", "url", "", Some("We send a POST with JSON there, and try again for some hours when it does not answer."), r#" required maxlength="900" placeholder="https://""#),
         ));
-        out.push_str(&manual(&state, side));
-        Ok(who.page(&state, &headers, "API", Flash::from_query(&query).as_ref(), &out))
+        Ok(who.page(&state, &headers, "Webhooks", Flash::from_query(&query).as_ref(), &out))
     }.await)
 }
 
-/// How to use it, on the same page.
+/// `GET …/api/guide`.
+pub async fn guide_page(side: Side, State(state): State<AppState>, headers: HeaderMap) -> Response {
+    reply::or_page_or_signin(side.sign_in(), &state.chrome(&headers), async {
+        let who = Maker::of(&state, &headers, side).await?;
+        let out = head(side, 2, "How it works", "Every address, what a key needs for it, and the same from a terminal.") + &manual(&state, side);
+        Ok(who.page(&state, &headers, "How the API works", None, &out))
+    }.await)
+}
+
+/// How to use it.
 fn manual(state: &AppState, side: Side) -> String {
     let base = state.url("/api/v1");
     let lines: String = [
@@ -488,7 +515,7 @@ fn manual(state: &AppState, side: Side) -> String {
     .map(|(m, p, r, about)| format!(r#"<tr><td class="mono">{m}</td><td class="mono wrap">{p}</td><td>{r}</td><td class="wrap">{about}</td></tr>"#))
     .collect();
     format!(
-        r#"{}<div class="card padded"><p class="flat">Send the key with each request, and JSON where something is made. At most 300 requests in 5 minutes.</p>
+        r#"<div class="card padded"><p class="flat">Send the key with each request, and JSON where something is made. At most 300 requests in 5 minutes.</p>
 <pre class="log">curl {base}/sites \
   -H "Authorization: Bearer vp_…"
 
@@ -503,7 +530,6 @@ vuuut-pro sites
 vuuut-pro site backup ada
 vuuut-pro site update ada</pre></div>
 <div class="card padded"><p class="card-title">Check that a webhook is from us</p><p class="flat">Each message has the header <code>vuuut-signature: t=TIME,v1=SIGNATURE</code>. The signature is HMAC-SHA256 with the address's secret, over the time, a dot and the body as it came. Refuse one that is wrong, or whose time is more than five minutes ago.</p></div>"#,
-        view::section("How it works"),
         if side == Side::Owner { "" } else { r#""plan": "starter","# },
         view::table(&["", "Address", "Right", "What it does"], &lines),
         esc(&state.config.canonical_url()),
@@ -552,14 +578,14 @@ pub async fn remove_key(side: Side, State(state): State<AppState>, headers: Head
 
 /// `POST …/api/hooks`.
 pub async fn add_hook(side: Side, State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
-    reply::or_redirect(root(side), &state.chrome(&headers), async {
+    reply::or_redirect(&format!("{}/webhooks", root(side)), &state.chrome(&headers), async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let who = Maker::of(&state, &headers, side).await?;
         let f = Fields::parse(&body);
         let events: Vec<String> = rows::EVENTS.iter().map(|(k, _)| k.to_string()).filter(|k| f.has(&format!("event-{k}"))).collect();
         let (_, secret) = crate::hooks::add(&state, who.account(), &f.get("url"), &events).await?;
         who.note(&state, "api.hook_added", json!({"url": f.get("url")})).await;
-        Ok(who.page(&state, &headers, "New webhook", None, &once("The secret of this webhook", "Your server checks with it that a message is from us.", &secret, root(side))))
+        Ok(who.page(&state, &headers, "New webhook", None, &once("The secret of this webhook", "Your server checks with it that a message is from us.", &secret, &format!("{}/webhooks", root(side)))))
     }.await)
 }
 
@@ -571,7 +597,7 @@ async fn my_hook(state: &AppState, who: &Maker, id: &str) -> Result<rows::Hook> 
     Ok(h)
 }
 
-/// `GET …/api/hooks/{id}`: what was sent there.
+/// `GET …/api/webhooks/{id}`: what was sent there.
 pub async fn hook_page(side: Side, State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
     reply::or_page_or_signin(side.sign_in(), &state.chrome(&headers), async {
         let who = Maker::of(&state, &headers, side).await?;
@@ -585,7 +611,7 @@ pub async fn hook_page(side: Side, State(state): State<AppState>, headers: Heade
         )).collect();
         let body = format!(
             "{}{}",
-            view::page_head("Webhook", &format!(r#"<span class="mono">{}</span>"#, esc(&h.url)), &format!(r#"<a class="btn text" href="{}">Back</a>{}"#, root(side), view::action_button(&format!("{}/hooks/{}/try", root(side), h.id), "Send a test", "outlined", None))),
+            view::page_head("Webhook", &format!(r#"<span class="mono">{}</span>"#, esc(&h.url)), &format!(r#"<a class="btn text" href="{}/webhooks">Back</a>{}"#, root(side), view::action_button(&format!("{}/hooks/{}/try", root(side), h.id), "Send a test", "outlined", None))),
             view::table(&["Message", "", "Answer", "When"], &if lines.is_empty() { view::empty_row(4, "Nothing was sent yet. Messages are kept for 30 days.") } else { lines }),
         );
         Ok(who.page(&state, &headers, "Webhook", Flash::from_query(&query).as_ref(), &body))
@@ -595,7 +621,7 @@ pub async fn hook_page(side: Side, State(state): State<AppState>, headers: Heade
 /// `POST …/api/hooks/{id}/{what}`.
 pub async fn hook_act(side: Side, State(state): State<AppState>, headers: HeaderMap, Path((id, what)): Path<(String, String)>) -> Response {
     let at = root(side);
-    let back = if what == "try" { format!("{at}/hooks/{id}") } else { at.to_string() };
+    let back = if what == "try" { format!("{at}/webhooks/{id}") } else { format!("{at}/webhooks") };
     reply::or_redirect(&back, &state.chrome(&headers), async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let who = Maker::of(&state, &headers, side).await?;

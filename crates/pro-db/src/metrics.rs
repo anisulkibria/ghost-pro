@@ -190,6 +190,20 @@ impl Span {
     }
 }
 
+/// How long a sleeping site took to answer again, on average over the last
+/// month, in milliseconds. Nothing until one has been woken.
+pub async fn wake_time(pool: &Db) -> Result<Option<i64>> {
+    let from = Grain::Day.floor(Utc::now() - chrono::Duration::days(30));
+    let row: (i64, i64) = sqlx::query_as(
+        "SELECT CAST(COALESCE(SUM(wake_ms), 0) AS SIGNED), CAST(COALESCE(SUM(wakes), 0) AS SIGNED) FROM site_metrics WHERE grain = 'd' AND at >= ?",
+    )
+    .bind(from)
+    .fetch_one(pool)
+    .await
+    .db_err()?;
+    Ok((row.1 > 0).then(|| row.0 / row.1))
+}
+
 /// One site's readings, oldest first.
 pub async fn site(pool: &Db, tenant_id: &str, span: &Span) -> Result<Vec<(String, Site)>> {
     let rows = sqlx::query(&format!(

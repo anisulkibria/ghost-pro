@@ -10,6 +10,7 @@
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
+use pro_core::net::Range;
 use pro_core::secret_box::{site_secret, SecretBox};
 use pro_core::{ids, ProError, Result, StaffRole, Tenant, TenantStatus};
 use serde::{Deserialize, Serialize};
@@ -52,43 +53,6 @@ pub struct Redirect {
     pub from: String,
     pub to: String,
     pub for_now: bool,
-}
-
-/// One address or a range of them.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Range(IpAddr, u8);
-
-impl Range {
-    pub fn parse(text: &str) -> Option<Self> {
-        let (ip, bits) = match text.trim().split_once('/') {
-            Some((ip, bits)) => (ip, Some(bits.trim().parse::<u8>().ok()?)),
-            None => (text.trim(), None),
-        };
-        let ip = plain(ip.trim().parse().ok()?);
-        let most = if ip.is_ipv4() { 32 } else { 128 };
-        let bits = bits.unwrap_or(most);
-        (bits <= most).then_some(Range(ip, bits))
-    }
-
-    pub fn has(&self, ip: IpAddr) -> bool {
-        let same = |a: &[u8], b: &[u8]| {
-            let (whole, rest) = (self.1 as usize / 8, self.1 % 8);
-            a[..whole] == b[..whole] && (rest == 0 || (a[whole] ^ b[whole]) >> (8 - rest) == 0)
-        };
-        match (self.0, plain(ip)) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => same(&a.octets(), &b.octets()),
-            (IpAddr::V6(a), IpAddr::V6(b)) => same(&a.octets(), &b.octets()),
-            _ => false,
-        }
-    }
-}
-
-/// An IPv4 address that arrived over IPv6, as IPv4.
-fn plain(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
 }
 
 /// Rules made ready to be held against a request.
@@ -435,7 +399,7 @@ pub async fn part(state: &AppState, here: &Here, ip: Option<IpAddr>) -> Result<S
             Some("Changing it asks everybody again."), r#" maxlength="100" autocomplete="off" autocapitalize="none" spellcheck="false""#),
     ));
 
-    let yours = ip.map(|ip| plain(ip).to_string()).unwrap_or_default();
+    let yours = ip.map(|ip| pro_core::net::plain(ip).to_string()).unwrap_or_default();
     out.push_str(&view::section("Blocked visitors"));
     out.push_str(&format!(
         r#"<form method="post" action="{base}/security/blocked"><div class="card padded">{}<button class="btn" type="submit"{off}>Save</button></div></form>"#,

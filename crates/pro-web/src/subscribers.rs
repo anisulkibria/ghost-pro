@@ -132,7 +132,7 @@ impl Subscriber {
     }
 
     /// What they are to the business, in two words or so.
-    fn standing(&self) -> String {
+    pub fn standing(&self) -> String {
         let has = |f: &dyn Fn(&Subscription) -> bool| self.subscriptions.iter().any(f);
         let (label, kind) = if self.account.status == "closing" {
             ("Leaving", PillKind::Warn)
@@ -262,7 +262,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query
         let pages = found.len().div_ceil(SHOWN).max(1);
 
         let mut out = view::page_head(
-            "Subscribers",
+            "Customers",
             &format!("{} shown", view::number(found.len() as i64)),
             &format!(r#"<a class="btn outlined" href="/owner/customers.csv?{}">{} Download as CSV</a>"#, attr(&asked.query(asked.show)), view::svg("download")),
         );
@@ -303,9 +303,9 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query
             )
         }).collect();
         out.push_str(&if rows.is_empty() {
-            view::empty("Nobody here", "No subscriber matches this list.", None)
+            view::empty("Nobody here", "No customer matches this list.", None)
         } else {
-            view::table(&["Subscriber", "Standing", "Plan", "num:Sites", "num:Paid", "Closest limit", "Last visit", "Joined"], &rows)
+            view::table(&["Customer", "Standing", "Plan", "num:Sites", "num:Paid", "Closest limit", "Last visit", "Joined"], &rows)
         });
         if pages > 1 {
             let link = |n: usize, label: &str| format!(r#"<a class="btn outlined small" href="/owner/customers?{}&amp;page={n}">{label}</a>"#, attr(&asked.query(asked.show)));
@@ -319,7 +319,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query
                 attr(&now), view::field("name", "Save this list as", "text", "", None, true),
             ));
         }
-        Ok(shell(&state, chrome.theme, "Subscribers", Tab::Customers, &member, Flash::from_query(&query).as_ref(), &out))
+        Ok(shell(&state, chrome.theme, "Customers", Tab::Customers, &member, Flash::from_query(&query).as_ref(), &out))
     }.await)
 }
 
@@ -349,7 +349,7 @@ pub async fn csv(State(state): State<AppState>, headers: HeaderMap, Query(query)
             out.push_str("\r\n");
         }
         pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "account.list_downloaded", None, None, serde_json::json!({"rows": found.len()})).await;
-        Ok(file("subscribers.csv", "text/csv; charset=utf-8", out))
+        Ok(file("customers.csv", "text/csv; charset=utf-8", out))
     }.await)
 }
 
@@ -383,7 +383,7 @@ pub async fn remove_list(State(state): State<AppState>, headers: HeaderMap, Path
         auth::require_same_origin(&headers, &state.config.host())?;
         auth::staff_with(&state, &headers, StaffRole::Support).await?;
         kept::remove_filter(&state.db, &id).await?;
-        Ok(redirect_with("/owner/customers", Flash::ok("Removed. The subscribers in it are as they were.")))
+        Ok(redirect_with("/owner/customers", Flash::ok("Removed. The customers in it are as they were.")))
     }.await)
 }
 
@@ -404,7 +404,7 @@ enum Part {
 async fn customer(state: &AppState, id: &str) -> Result<Account> {
     let account = pro_db::accounts::get(&state.db, id).await?;
     if account.id == pro_db::accounts::house(&state.db).await?.id || account.status == "deleted" {
-        return Err(ProError::NotFound("No such subscriber.".into()));
+        return Err(ProError::NotFound("No such customer.".into()));
     }
     Ok(account)
 }
@@ -429,11 +429,23 @@ async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<St
         let account = customer(&state, &id).await?;
         let tenants = pro_db::tenants::list_for_account(&state.db, &account.id).await?;
         let base = format!("/owner/customers/{}", account.id);
-        let mut out = view::page_head(&account.email, &format!(
+        let shown = [("", "Overview", "speed", Part::Overview), ("/usage", "Usage", "chart", Part::Usage), ("/payments", "Payments", "billing", Part::Payments), ("/history", "History", "history", Part::History), ("/manage", "Manage", "settings", Part::Manage)];
+        let title = shown.iter().find(|(.., p)| *p == part).map_or("Overview", |(_, label, ..)| label);
+        let mut out = view::AppNav {
+            back: ("Customers", "/owner/customers"),
+            title: if account.name.is_empty() { &account.email } else { &account.name },
+            icon: "person",
+            tint: "purple",
+            home: &base,
+            visit: None,
+            items: shown.into_iter().filter(|(.., p)| *p != Part::Payments || member.sees(pro_core::Area::Money))
+                .map(|(path, label, icon, p)| (format!("{base}{path}"), label, icon, p == part)).collect(),
+        }.show();
+        out.push_str(&view::page_head(title, &format!(
             "{}{}",
-            esc(&account.name),
+            esc(&account.email),
             if account.is_verified() { String::new() } else { format!(" {}", view::status_pill("Email not confirmed", PillKind::Warn)) },
-        ), &format!(r#"<a class="btn outlined" href="mailto:{}">{} Write to them</a>"#, attr(&account.email), view::svg("mail")));
+        ), &format!(r#"<a class="btn outlined" href="mailto:{}">{} Write to them</a>"#, attr(&account.email), view::svg("mail"))));
         if account.status == "closing" {
             out.push_str(&view::banner(BannerKind::Warn, &format!(
                 "<strong>This account is being deleted.</strong> Their details go when the last site has gone, 30 days after it was asked for. {}",
@@ -441,8 +453,6 @@ async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<St
         } else if !account.is_active() {
             out.push_str(&view::banner(BannerKind::Error, "<strong>Blocked.</strong> They cannot sign in. Their sites keep running."));
         }
-        out.push_str(&view::seg_bar(&[("", "Overview", Part::Overview), ("/usage", "Usage", Part::Usage), ("/payments", "Payments", Part::Payments), ("/history", "History", Part::History), ("/manage", "Manage", Part::Manage)]
-            .into_iter().filter(|(_, _, p)| *p != Part::Payments || member.sees(pro_core::Area::Money)).collect::<Vec<_>>().iter().map(|(path, label, p)| (format!("{base}{path}"), label.to_string(), None, *p == part)).collect::<Vec<_>>()));
         out.push_str(&match part {
             Part::Overview => overview_part(&state, &member, &account, &tenants).await?,
             Part::Usage => crate::usage::body(&state, &tenants, Range::from_query(&query), &format!("{base}/usage"), "/owner/sites").await?,
@@ -709,7 +719,7 @@ async fn history_part(state: &AppState, member: &Staff, a: &Account) -> Result<S
     for e in pro_db::audit::for_account(&state.db, &a.id, 500).await? {
         let who = match e.actor.split_once(':') {
             Some(("staff", id)) => names.get(id).cloned().unwrap_or_else(|| "Staff".into()),
-            Some(("account", id)) => if id == a.id { "The subscriber" } else { "Somebody in their team" }.into(),
+            Some(("account", id)) => if id == a.id { "The customer" } else { "Somebody in their team" }.into(),
             Some(("key", _)) => "The API".into(),
             Some(("webhook", p)) => capital(p),
             _ => "Automatic".into(),
@@ -733,7 +743,7 @@ async fn history_part(state: &AppState, member: &Staff, a: &Account) -> Result<S
         lines.push((n.created_at, "Note".into(), n.body, names.get(&n.staff_id).cloned().unwrap_or_else(|| "Staff".into())));
     }
     if !lines.iter().any(|l| l.1 == "Signed up") {
-        lines.push((a.created_at.clone(), "Signed up".into(), String::new(), "The subscriber".into()));
+        lines.push((a.created_at.clone(), "Signed up".into(), String::new(), "The customer".into()));
     }
     lines.sort_by(|x, y| y.0.cmp(&x.0));
     lines.truncate(300);
@@ -794,7 +804,7 @@ async fn manage_part(state: &AppState, member: &Staff, a: &Account, tenants: &[T
         rows.push_str(&view::row(if active { "lock" } else { "check" }, if active { "red" } else { "green" }, if active { "Block" } else { "Unblock" },
             if active { "Signs them out and stops them signing in. Their sites keep running." } else { "They can sign in again." },
             &view::action_button(&format!("{base}/toggle"), if active { "Block" } else { "Unblock" }, if active { "danger small" } else { "small" },
-                Some(if active { "Block this subscriber?|They are signed out at once and cannot sign in until you unblock them." } else { "Unblock this subscriber?|They can sign in again." }))));
+                Some(if active { "Block this customer?|They are signed out at once and cannot sign in until you unblock them." } else { "Unblock this customer?|They can sign in again." }))));
         rows.push_str(&format!(
             r#"<div class="row"><span class="ic tint-red">{icon}</span><div class="body" style="flex:1"><span class="title">Delete the account</span><span class="detail">Their sites close now and are deleted after 30 days, then their name, address and notes go too. Payments stay in the books without a name. Until then you can undo it.</span>
 <form method="post" action="{base}/close"><div class="inline-form" style="margin-top:12px">{field}<button class="btn danger" type="submit">Delete</button></div></form></div></div>"#,
@@ -948,7 +958,7 @@ pub async fn export(State(state): State<AppState>, headers: HeaderMap, Path(id):
         let a = customer(&state, &id).await?;
         let body = crate::my_account::everything(&state, &a, true).await?;
         pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "account.exported", None, Some(&a.id), serde_json::json!({})).await;
-        Ok(file(&format!("subscriber-{}.json", a.id), "application/json", serde_json::to_string_pretty(&body).map_err(ProError::internal)?))
+        Ok(file(&format!("customer-{}.json", a.id), "application/json", serde_json::to_string_pretty(&body).map_err(ProError::internal)?))
     }.await)
 }
 

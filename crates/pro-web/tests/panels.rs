@@ -81,6 +81,7 @@ async fn platform() -> (pro_web::AppState, tempdir::Dir) {
         hosts,
         forwarder: pro_proxy::Forwarder::new(),
         throttle: Arc::new(pro_web::throttle::Throttle::default()),
+        proxies: Default::default(),
         certs: Arc::new(pro_certs::CertStore::default()),
         metering: Default::default(),
         tools: Default::default(),
@@ -287,6 +288,7 @@ async fn every_dashboard_page_renders() {
 
     for path in [
         "/dashboard",
+        "/dashboard/sites",
         "/dashboard/new",
         "/dashboard/billing",
         "/dashboard/account",
@@ -335,14 +337,20 @@ async fn the_sites_list_has_both_of_its_shapes() {
     let (state, _dir) = platform().await;
     let (account, cookie) = as_customer(&state).await;
 
-    let (status, empty) = get(&state, "/dashboard", Some(&cookie)).await;
+    let (_, home) = get(&state, "/dashboard", Some(&cookie)).await;
+    assert!(home.contains("Welcome, Ada") && home.contains("Install your first site"), "greeted by first name");
+    let (status, empty) = get(&state, "/dashboard/sites", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(empty.contains("Install your first site"), "the empty state");
-    assert!(empty.contains("Welcome, Ada"), "greeted by first name");
     assert!(!empty.contains("<table"), "nothing to tabulate yet");
 
     seed_site(&state, &account.id, "adas-journal").await;
-    let (status, filled) = get(&state, "/dashboard", Some(&cookie)).await;
+    let (_, home) = get(&state, "/dashboard", Some(&cookie)).await;
+    assert!(home.contains("Ada&#39;s Journal") && home.contains("Page views this week") && home.contains(r#"href="/dashboard/sites""#));
+    assert!(!home.contains(r#"class="tbl""#), "the list is a page of its own");
+    let (_, headers, _) = send(&state, "GET", "/sites", Some(&cookie), None).await;
+    assert_eq!(headers[header::LOCATION], "/dashboard/sites");
+    let (status, filled) = get(&state, "/dashboard/sites", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(filled.contains("Ada&#39;s Journal"), "the site's name, escaped");
     assert!(filled.contains("adas-journal.localhost"), "its address");
@@ -908,15 +916,15 @@ async fn the_two_panels_do_not_share_sessions() {
 // Public pages, appearance and the host gate
 // ---------------------------------------------------------------------------
 
-/// `/` is deliberately absent from these lists. It is the marketing landing
-/// page now, a hand-authored static document rather than something
-/// `view` builds, so it has its own palette, its own stylesheet and one
-/// script — none of which these assertions should hold for. What *should*
-/// hold for it is in `the_landing_page_is_served_at_the_root` below.
+/// `/`, `/features` and `/pricing` are deliberately absent from these lists.
+/// They are the pages for the public, hand-authored documents rather than
+/// something `view` builds, with their own palette, stylesheet and one script,
+/// so none of these assertions hold for them. What *should* hold is in
+/// `the_landing_page_is_served_at_the_root` below.
 #[tokio::test]
 async fn every_public_page_renders() {
     let (state, _dir) = platform().await;
-    for path in ["/pricing", "/signup", "/dashboard/signin", "/forgot", "/reset"] {
+    for path in ["/signup", "/dashboard/signin", "/forgot", "/reset"] {
         let (status, body) = get(&state, path, None).await;
         assert_eq!(status, StatusCode::OK, "{path} did not render");
         assert!(body.contains("--primary: #984059"), "{path}: no tonal palette");
@@ -928,7 +936,6 @@ async fn every_public_page_renders() {
     for plan in pro_core::plans::default_plans() {
         assert!(pricing.contains(&plan.name), "{} is not on the pricing page", plan.name);
     }
-    assert!(pricing.contains(r#"class="plans""#));
 
     // The password screens are the centred auth surface, not the rail.
     let (_, signin) = get(&state, "/dashboard/signin", None).await;
@@ -950,7 +957,7 @@ async fn the_landing_page_is_served_at_the_root() {
 
     let (status, body) = get(&state, "/", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Everything"), "the landing headline is missing");
+    assert!(body.contains("hosted and looked after"), "the landing headline is missing");
     assert!(body.contains(r#"href="/assets/landing.css""#), "no stylesheet link");
     assert!(body.contains(r#"href="/signup""#), "the landing page has to sell something");
     assert!(
@@ -980,30 +987,35 @@ async fn the_landing_page_is_served_at_the_root() {
 async fn yearly_pricing_defaults_to_monthly_equivalents_with_annual_billing() {
     let (state, _dir) = platform().await;
     let (_, home) = get(&state, "/", None).await;
-    assert!(home.contains(r#"id="bill-yearly" checked"#));
-    assert!(!home.contains(r#"id="bill-monthly" checked"#));
+    let (_, yearly) = get(&state, "/pricing", None).await;
     assert!(home.contains("$7 / month"));
+    for page in [&home, &yearly] {
+        assert!(page.contains(r#"id="bill-yearly" checked"#) && !page.contains(r#"id="bill-monthly" checked"#));
+    }
     for (slug, monthly, annual) in [("starter", "7", "84"), ("creator", "11", "132"), ("business", "33", "396")] {
-        assert!(home.contains(&format!(r#"{monthly}<span class="per">/month</span>"#)));
-        assert!(home.contains(&format!("${annual} billed yearly")));
-        assert!(home.contains(&format!("/signup?plan={slug}-yearly")));
+        assert!([&home, &yearly].iter().all(|p| p.contains(&format!(r#"{monthly}<span class="per">/month</span>"#))));
+        assert!([&home, &yearly].iter().all(|p| p.contains(&format!("${annual} billed yearly"))));
+        assert!([&home, &yearly].iter().all(|p| p.contains(&format!("/signup?plan={slug}-yearly"))));
     }
 
-    let (_, yearly) = get(&state, "/pricing", None).await;
-    for (slug, monthly, annual) in [("starter", "7", "84"), ("creator", "11", "132"), ("business", "33", "396")] {
-        assert!(yearly.contains(&format!(r#"${monthly}<span> / month</span>"#)));
-        assert!(yearly.contains(&format!("${annual} billed yearly")));
-        let encoded = pro_web::view::urlencode(&format!("{slug}-yearly"));
-        assert!(yearly.contains(&format!(r#"href="/signup?plan={encoded}""#)));
-        assert!(!yearly.contains(&format!(r#"href="/signup?plan={slug}""#)));
-    }
+    // Both prices are on the page; the address only says which is chosen.
     let (_, monthly) = get(&state, "/pricing?billing=month", None).await;
+    assert!(monthly.contains(r#"id="bill-monthly" checked"#));
     for (slug, price) in [("starter", "9"), ("creator", "15"), ("business", "49")] {
-        assert!(monthly.contains(&format!(r#"${price}<span> / month</span>"#)));
+        assert!(monthly.contains(&format!(r#"</span>{price}<span class="per">/month</span>"#)));
         assert!(monthly.contains(&format!(r#"href="/signup?plan={slug}""#)));
-        let encoded = pro_web::view::urlencode(&format!("{slug}-yearly"));
-        assert!(!monthly.contains(&format!(r#"href="/signup?plan={encoded}""#)));
     }
+    // Line by line, and without anything left to fill in.
+    assert!(monthly.contains("Backups kept") && monthly.contains("$9 a month, $84 a year"));
+    let (status, features) = get(&state, "/features", None).await;
+    assert_eq!(status, StatusCode::OK);
+    for page in [&home, &yearly, &features] {
+        assert!(!page.contains("{{") && !page.contains("style=\""));
+    }
+    let (status, headers, _) = send(&state, "GET", "/assets/shots/site.webp", None, None).await;
+    assert!(status == StatusCode::OK && headers[header::CONTENT_TYPE] == "image/webp");
+    assert_eq!(get(&state, "/assets/shots/no.webp", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&state, "/assets/designs/no-such", None).await.0, StatusCode::NOT_FOUND);
 }
 
 /// Being a customer does not take the front page away from you.
@@ -1021,7 +1033,7 @@ async fn a_signed_in_customer_still_gets_the_landing_page() {
 
     let (status, body) = get(&state, "/", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "the homepage redirected a signed-in customer away");
-    assert!(body.contains("Everything"), "signed in, but not the landing page");
+    assert!(body.contains("hosted and looked after"), "signed in, but not the landing page");
 
     // Signup and sign-in send them on to their sites instead.
     for path in ["/signup", "/dashboard/signin"] {
@@ -1059,6 +1071,7 @@ async fn the_appearance_choice_round_trips() {
         send(&state, "POST", "/appearance", None, Some("theme=system&next=/pricing")).await;
     let (_, body) = get(&state, "/pricing", Some(&session_from(&headers))).await;
     assert!(body.contains(r#"class="system""#));
+    let (_, body) = get(&state, "/signup", None).await;
     assert!(body.contains("prefers-color-scheme: dark"));
 }
 
@@ -1183,7 +1196,10 @@ async fn appearance_from(
 async fn a_signed_out_visitor_can_reach_the_switcher_everywhere() {
     let (state, _dir) = platform().await;
 
-    for path in ["/pricing", "/signup", "/dashboard/signin", "/owner/signin", "/forgot"] {
+        for path in ["/", "/features", "/pricing"] {
+        assert!(get(&state, path, None).await.1.contains(r#"class="px-look" method="post" action="/appearance""#), "{path}");
+    }
+    for path in ["/signup", "/dashboard/signin", "/owner/signin", "/forgot"] {
         let (status, body) = get(&state, path, None).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         assert!(
@@ -1543,7 +1559,6 @@ async fn plan_email_allowances_are_editable_and_update_public_content() {
     let (_, homepage) = get(&state, "/", None).await;
     assert!(homepage.contains("7,000 emails / month") && homepage.contains("8,000 emails / month"));
     assert!(!homepage.contains("no send quota") && !homepage.contains("{{email_"));
-    assert!(homepage.contains("Email sending included"));
     let said = change_plan(&state, &cookie, "starter", &[("emails", "-1")]).await;
     assert!(said.contains("err="), "{said}");
     assert_eq!(state.live().plan("starter").unwrap().email_allowance(), 7000);
@@ -2350,7 +2365,7 @@ async fn a_subscriber_can_be_found_and_known() {
     assert!(to.starts_with("/owner/customers?show=trial-ending") && !to.contains("evil"), "{to}");
     assert!(get(&state, "/owner/customers", Some(&owner)).await.1.contains(">Trials</a>"));
     let (status, headers, csv) = send(&state, "GET", "/owner/customers.csv?show=trial-ending", Some(&owner), None).await;
-    assert_eq!((status, headers[header::CONTENT_DISPOSITION].to_str().unwrap()), (StatusCode::OK, r#"attachment; filename="subscribers.csv""#));
+    assert_eq!((status, headers[header::CONTENT_DISPOSITION].to_str().unwrap()), (StatusCode::OK, r#"attachment; filename="customers.csv""#));
     assert!(csv.contains("\"owner@example.com\",\"Ada Lovelace\",\"agency, press\""), "{csv}");
 
     // More time goes on top of what is left.
@@ -2522,7 +2537,7 @@ async fn every_tool_renders_in_both_dashboards() {
         session_from(&h)
     };
     assert_eq!(get(&state, &database, Some(&admin)).await.0, StatusCode::FORBIDDEN);
-    for form in ["/dashboard/new", "/dashboard/new?start=theme", "/dashboard/new?start=bring", "/dashboard/new?start=upload", "/dashboard/new?start=copy"] {
+    for form in ["/dashboard/new?start=empty", "/dashboard/new?start=bring", "/dashboard/new?start=upload", "/dashboard/new?start=copy"] {
         let (status, body) = get(&state, form, Some(&customer)).await;
         assert_eq!(status, StatusCode::OK, "{form}");
         assert_eq!(body.contains("owner_password"), !form.contains("upload") && !form.contains("copy"), "{form}");
@@ -2642,8 +2657,9 @@ async fn a_staging_copy_is_not_a_second_site() {
     let copy = seed_site(&state, &account.id, "ada-staging").await;
     pro_db::tenants::make_staging(&state.db, &copy.id, &site, r#"{"content":{"copy_of":"x"},"had":{"members":1}}"#).await.unwrap();
 
-    let (_, list) = get(&state, "/dashboard", Some(&customer)).await;
-    assert!(!list.contains("ada-staging"));
+    for path in ["/dashboard", "/dashboard/sites"] {
+        assert!(!get(&state, path, Some(&customer)).await.1.contains("ada-staging"));
+    }
     let (_, list) = get(&state, "/owner/sites", Some(&owner)).await;
     assert!(!list.contains("ada-staging"));
     let (_, page) = get(&state, &format!("/dashboard/sites/{}/staging", site.id), Some(&customer)).await;

@@ -280,7 +280,7 @@ production deployment.
    secret for `POST /webhooks/polar`. Subscribe the
    endpoint to `subscription.created` and `subscription.updated`.
    Add `order.paid` and `order.refunded` as well: they are what the payments
-   and refunds on a subscriber's page come from.
+   and refunds on a customer's page come from.
 3. In **Owner → Settings → Billing**, select **Polar** as the active provider.
    For file or environment configuration use `billing.provider` and
    `billing.polar.{accessToken,webhookSecret,sandbox}`, or
@@ -500,7 +500,7 @@ background. **Domains → Certificates** in the owner dashboard lists them with
 their expiry date and the reason when one could not be had.
 
 - **Install SSL** appears wherever a certificate is missing or its renewal is
-  failing, for the owner and for the subscriber on their own domain. A failed
+  failing, for the owner and for the customer on their own domain. A failed
   order is tried again by itself after 5 minutes, then more and more slowly.
 - **Add your own certificate** takes a bought certificate, its chain and its
   key. It is used instead of the free one. Its owner is emailed three weeks
@@ -543,7 +543,7 @@ free of charge, and taken back.
 **Resources** in the owner's dashboard shows processor, memory, network and
 disk over time, the busiest sites, what is on the disk, when it will be full
 and how many more sites fit. Every site has the same under its **Resources**
-tab, in both dashboards, and subscribers see all their sites under **Usage**.
+tab, in both dashboards, and customers see all their sites under **Usage**.
 
 Figures are kept per minute for two days, per hour for 90 days and per day for
 two years, in the platform's own database. Counting never holds up a visitor:
@@ -556,11 +556,11 @@ without a backup, HTTPS about to end. They are on the overview, and new ones
 are emailed to the owners. The limits and addresses are under **Settings →
 Alerts**. An install on `localhost` never sends any.
 
-## Subscribers
+## Customers
 
-**Subscribers** lists who pays, whose trial ends this week, who is late, who is
+**Customers** lists who pays, whose trial ends this week, who is late, who is
 near a limit and who never finished. Any search can be saved for all staff or
-downloaded for a spreadsheet. A subscriber's page has their sites, usage,
+downloaded for a spreadsheet. A customer's page has their sites, usage,
 payments, every email they were sent, a history, and notes only staff see.
 
 Payments and refunds are written down as the payment provider reports them,
@@ -833,7 +833,7 @@ another address, they have to be made again; the authenticator app keeps
 working. So sign in with the app first after a move.
 
 Somebody who lost the phone and the recovery codes is let back in by another
-owner (Staff → Reset two steps), a customer by an administrator (Subscribers →
+owner (Staff → Reset two steps), a customer by an administrator (Customers →
 Manage). When no other owner is left:
 
 ```sh
@@ -858,7 +858,7 @@ customer's site says why, and the customer reads it on the site's Settings tab.
   there, and nothing about who they are. New requests are emailed to the address
   set there, or to where alerts go.
 - **Notices** are shown at the top of the dashboard of all customers or of one
-  list from the Subscribers screen, and can go out by email as well.
+  list from the Customers screen, and can go out by email as well.
 - **The status page** is at `/status`, with the same as JSON at `/status.json`.
   It says what you write under Notices → Status page. It runs on this server, so
   it cannot tell anybody that the whole server is down.

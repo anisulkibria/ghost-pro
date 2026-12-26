@@ -106,10 +106,10 @@ pub fn inside_line(inside: &Inside) -> String {
 // The customer's form
 // ---------------------------------------------------------------------------
 
-/// The ways to start, as links: with no script, a choice that changes which
-/// fields there are has to be a page of its own.
+/// The ways to start: with no script, a choice that changes which fields there
+/// are has to be a page of its own.
 pub const STARTS: [(&str, &str, &str); 5] = [
-    ("", "Empty", "A clean site, ready to write in."),
+    ("empty", "Empty", "A clean site, ready to write in."),
     ("theme", "A theme with its demo", "A free theme, filled the way its pictures show. Replace what you do not need."),
     ("bring", "My site from somewhere else", "Posts, pages, pictures and members from Ghost, WordPress, Substack or a feed."),
     ("upload", "A Vuuut backup", "The file from another Vuuut site, wherever it runs."),
@@ -132,22 +132,10 @@ pub async fn start_part(state: &AppState, account: &auth::Acting, query: &HashMa
     let key = if !get("backup").is_empty() { "backup" } else { get("start") };
     let start = |fields: String, whole: bool| Start { key: key.to_string(), fields, whole, upload_first: false };
     Ok(match key {
-        "theme" => {
-            let free: Vec<_> = crate::own::themes(state).await.into_iter().filter(|t| t.is_free() && t.has_demo).collect();
-            let grid: String = free
-                .iter()
-                .enumerate()
-                .map(|(n, t)| format!(
-                    r#"<label class="theme-pick"><input type="radio" name="theme" value="{slug}"{on}><span class="shot">{shot}</span><b>{name}</b><span>{kind}</span></label>"#,
-                    slug = attr(&t.slug),
-                    on = view::flag("checked", n == 0),
-                    shot = if t.screenshot(false).is_some() { format!(r#"<img src="/dashboard/themes/{}/shot" alt="" loading="lazy" width="320" height="200">"#, attr(&t.slug)) } else { String::new() },
-                    name = esc(&t.name),
-                    kind = esc(&t.kind),
-                ))
-                .collect();
-            start(if grid.is_empty() { view::banner(BannerKind::Info, "There are no free themes to choose from here yet.") } else { format!(r#"<div class="theme-grid">{grid}</div>"#) }, false)
-        }
+        "theme" => match crate::first_run::picked(state, query).await {
+            Some((_, html)) => start(html, false),
+            None => return Err(ProError::NotFound("That design is not there. Choose another one.".into())),
+        },
         "bring" => start(bring_fields(), false),
         "upload" if get("upload").is_empty() => Start { key: "upload".into(), fields: String::new(), whole: true, upload_first: true },
         "upload" => {
@@ -174,23 +162,8 @@ pub async fn start_part(state: &AppState, account: &auth::Acting, query: &HashMa
                 .collect();
             start(if options.is_empty() { view::banner(BannerKind::Info, "You have no site here to copy yet.") } else { view::select("copy_of", "Site to copy", &options, None, false) }, true)
         }
-        _ => Start { key: String::new(), fields: String::new(), whole: false, upload_first: false },
+        _ => Start { key: "empty".into(), fields: String::new(), whole: false, upload_first: false },
     })
-}
-
-/// The choices above the form.
-pub fn start_choices(now: &str) -> String {
-    let now = if now == "backup" { "upload" } else { now };
-    let links: String = STARTS
-        .iter()
-        .map(|(key, title, about)| format!(
-            r#"<a class="choice{}" href="/dashboard/new{}"{}><span><b>{title}</b><span>{about}</span></span></a>"#,
-            if *key == now { " on" } else { "" },
-            if key.is_empty() { String::new() } else { format!("?start={key}") },
-            if *key == now { r#" aria-current="true""# } else { "" },
-        ))
-        .collect();
-    format!(r#"<div class="choices starts">{links}</div>"#)
 }
 
 /// The page's part for choosing a file.
@@ -311,7 +284,7 @@ pub async fn forget_uploads(state: &AppState) {
 
 /// What a customer's form asks for. `None` for an empty site, which is made
 /// at once.
-pub async fn wanted(state: &AppState, account: &auth::Acting, form: &Fields) -> Result<Option<(Content, String, String)>> {
+pub async fn wanted(state: &AppState, account: &auth::Acting, form: &Fields, plan: &Plan) -> Result<Option<(Content, String, String)>> {
     let own_site = |id: String| async move {
         let source = auth::owned_tenant(state, account, &id).await?;
         if source.status != TenantStatus::Active {
@@ -322,10 +295,12 @@ pub async fn wanted(state: &AppState, account: &auth::Acting, form: &Fields) -> 
     Ok(Some(match form.get("start").as_str() {
         "theme" => {
             let theme = library::theme(&state.config, &state.supervisor.binary(), &form.get("theme")).await?;
-            if !theme.is_free() || !theme.has_demo {
-                return Err(ProError::BadRequest("Choose one of the themes shown.".into()));
+            let has = pro_db::theme_rights::for_account(&state.db, &account.account.id).await?;
+            if !crate::first_run::may_start_with(&theme, plan, &has) {
+                return Err(ProError::BadRequest(format!("{} is not in the {} plan. Choose a larger plan, or another design.", theme.name, plan.name)));
             }
-            (Content::ThemeDemo, theme.slug, String::new())
+            let content = if form.has("sample") && theme.has_demo { Content::ThemeDemo } else { Content::Empty };
+            (content, theme.slug, String::new())
         }
         "bring" => {
             let (content, key) = brought(form)?;
@@ -359,6 +334,7 @@ pub struct New<'a> {
     pub owner_email: String,
     pub password: String,
     pub pay_first: bool,
+    pub purpose: String,
 }
 
 /// Reserve the address and queue the building.
@@ -383,7 +359,9 @@ pub async fn start(state: &AppState, n: New<'_>) -> Result<Tenant> {
     pro_db::tenants::set_plan(&state.db, &tenant.id, &n.plan.slug, n.plan.version).await?;
     pro_db::domains::add(&state.db, &tenant.id, &host, DomainKind::Subdomain, true).await?;
     let whole = n.content.is_whole_site();
-    let mut setup = Setup { content: n.content, owner_name: n.owner_name, owner_email: n.owner_email, pay_first: n.pay_first, ..Default::default() };
+    let mut setup = Setup { content: n.content, owner_name: n.owner_name, owner_email: n.owner_email, pay_first: n.pay_first, purpose: n.purpose, ..Default::default() };
+    // It is built in steps, also when it starts with a design and nothing in it.
+    setup.theme_name = n.theme.clone();
     if !whole {
         setup.seal_password(&state.config, &tenant.id, &n.password)?;
     }
@@ -401,7 +379,10 @@ pub async fn start(state: &AppState, n: New<'_>) -> Result<Tenant> {
 /// Whether a site is being built in steps, or stopped on the way.
 pub fn is_building(tenant: &Tenant) -> bool {
     match tenant.status {
-        TenantStatus::Provisioning => tenant.is_own() || Setup::of(tenant).content != Content::Empty,
+        TenantStatus::Provisioning => {
+            let setup = Setup::of(tenant);
+            tenant.is_own() || setup.content != Content::Empty || !setup.theme_name.is_empty()
+        }
         TenantStatus::Failed => tenant.is_own() || never_finished(tenant),
         _ => false,
     }
@@ -610,7 +591,7 @@ pub async fn discard(side: Side, State(state): State<AppState>, headers: HeaderM
         pro_db::tenants::schedule_deletion(&state.db, &t.id, 0).await?;
         pro_db::jobs::enqueue_unique(&state.db, "delete_tenant", Some(&t.id), json!({})).await?;
         here.note(&state, "tenant.discarded", json!({"slug": t.slug})).await;
-        Ok(redirect_with(if side == Side::Owner { "/owner/sites" } else { "/dashboard" }, Flash::ok("The site is being removed.")))
+        Ok(redirect_with(if side == Side::Owner { "/owner/sites" } else { "/dashboard/sites" }, Flash::ok("The site is being removed.")))
     }.await)
 }
 

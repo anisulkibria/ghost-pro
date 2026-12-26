@@ -133,223 +133,6 @@ pub async fn appearance(
 // The sales page
 // ---------------------------------------------------------------------------
 
-/// The front page.
-///
-/// The marketing landing page.
-///
-/// This used to be the pricing page under another name, on the reasoning that
-/// a hosting platform's landing page and its pricing page want to say the
-/// same thing. They do not: a price list answers "which one", and somebody
-/// arriving at the domain for the first time is still asking "what is this
-/// and why you". `/pricing` still serves the list for people who came to
-/// compare.
-///
-/// The document itself is authored as a static page under `landing/`, not
-/// built by [`crate::view`], so it can be lifted into a Vuuut theme later
-/// with the markup intact.
-/// Served to everybody, signed in or not. The root used to bounce a signed-in
-/// visitor straight to `/dashboard`, which made the domain's homepage
-/// unreachable for the very people most likely to link to it. Signing in is
-/// not a reason to be unable to read the front page. The two doors that only
-/// make sense signed out — `/signup` and the sign-in form — do the bouncing
-/// instead, so a customer who clicks either still lands on their sites.
-pub async fn home(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    // The appearance choice is a cookie with no script to read it, so the
-    // scheme has to be rendered onto `<html>` here exactly as
-    // `view::document` does it for every other page — otherwise somebody who
-    // picked dark in the dashboard gets a white sheet at the front door.
-    let theme = auth::theme(&headers);
-    let live = state.live();
-    let mut html = LANDING_HTML.replace("{{theme}}", &format!("{} data-theme=\"{}\"", theme.html_class(), theme.as_str()));
-    let (cards, switch, meter) = landing_plans(&live);
-    html = html.replace("{{plans}}", &cards).replace("{{switch}}", &switch).replace("{{meter}}", &meter);
-    let least = live.plans().into_iter().filter(|p| !p.hidden).min_by_key(|p| p.per_month());
-    let (from, meta) = match &least {
-        Some(p) => {
-            let each = pro_core::plans::price_display(p.per_month(), &p.currency);
-            (format!(r#"{} / month<span class="billing-note">Billed {}ly</span>"#, esc(&each), esc(&p.interval)), format!("From {} a month, billed {}ly.", esc(&each), esc(&p.interval)))
-        }
-        None => Default::default(),
-    };
-    html = html.replace("{{from}}", &from).replace("{{from-meta}}", &meta);
-    reply::landing(html)
-}
-
-/// The plans on the front page: a card for each name, with its monthly and its
-/// yearly price. Also the switch between the two, when there are two, and one
-/// line about the middle plan's emails.
-fn landing_plans(live: &pro_core::Effective) -> (String, String, String) {
-    let mut plans = live.purchasable_plans();
-    if plans.is_empty() {
-        // Not sold yet, but no secret either.
-        plans = live.plans().into_iter().filter(|p| !p.hidden).collect();
-    }
-    let mut names: Vec<String> = Vec::new();
-    for p in &plans {
-        if !names.contains(&p.name) {
-            names.push(p.name.clone());
-        }
-    }
-    let money = pro_core::plans::price_display;
-    let mut most = 0;
-    let cards = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let of = |every: &str| plans.iter().find(|p| p.name == *name && p.interval == every);
-            let (month, year) = (of("month"), of("year"));
-            let mut faces = String::new();
-            let mut buttons = String::new();
-            // One sold only one way shows the same under both switches.
-            for (class, p) in [("p-month", month.or(year)), ("p-year", year.or(month))] {
-                let Some(p) = p else { continue };
-                let yearly = p.interval == "year";
-                let note = match (yearly, month) {
-                    (true, Some(m)) if m.price_cents * 12 > p.price_cents => {
-                        let kept = m.price_cents * 12 - p.price_cents;
-                        most = most.max(kept * 100 / (m.price_cents * 12));
-                        format!("{} billed yearly, you keep {}", p.price_display(), money(kept, &p.currency))
-                    }
-                    (true, _) => format!("{} billed yearly", p.price_display()),
-                    _ => format!("{} a year, billed monthly", money(p.price_cents * 12, &p.currency)),
-                };
-                let each = if yearly { (p.price_cents + 6) / 12 } else { p.price_cents };
-                let shown = money(each, &p.currency);
-                let shown = match shown.chars().next().filter(|c| !c.is_ascii_digit()) {
-                    Some(sign) => format!(r#"<span class="cur">{sign}</span>{}"#, esc(&shown[sign.len_utf8()..])),
-                    None => esc(&shown),
-                };
-                faces.push_str(&format!(r#"<p class="price {class}">{}<span class="per">/month</span></p><p class="price-note {class}">{}</p>"#, shown, esc(&note)));
-                buttons.push_str(&format!(r#"<a class="lp-btn{} {class}" href="/signup?plan={}">Choose {}</a>"#, if i == 1 { "" } else { " lp-btn-tonal" }, view::attr(&p.slug), esc(name)));
-            }
-            let first = month.or(year);
-            let (by_month, by_year) = (month.or(year).map(|p| p.features()).unwrap_or_default(), year.or(month).map(|p| p.features()).unwrap_or_default());
-            let mut items: String = by_month.iter().map(|f| format!("<li{}>{}</li>", if by_year.contains(f) { "" } else { r#" class="p-month""# }, esc(f))).collect();
-            items.extend(by_year.iter().filter(|f| !by_month.contains(f)).map(|f| format!(r#"<li class="p-year">{}</li>"#, esc(f))));
-            format!(
-                r#"<article class="pro-plan {}"><header><h3>{}</h3><p class="plan-desc">{}</p></header>{faces}<ul class="feat">{items}</ul><p class="trial">Cancel anytime</p>{buttons}</article>"#,
-                if i == 1 { "feature" } else { "lp-glass" }, esc(name), esc(first.map(|p| p.description.as_str()).unwrap_or("")),
-            )
-        })
-        .collect();
-    let save = if most > 0 { format!(r#"<span class="save">Save up to {most}%</span>"#) } else { String::new() };
-    let both = ["month", "year"].iter().all(|e| plans.iter().any(|p| p.interval == *e));
-    let switch = if both {
-        format!(r#"      <div class="pro-seg lp-glass" role="group" aria-label="Billing period"><label for="bill-monthly">Monthly</label><label for="bill-yearly">Yearly{save}</label></div>"#)
-    } else {
-        String::new()
-    };
-    let meter = names.get(1).or(names.first()).and_then(|n| plans.iter().find(|p| p.name == *n)).map(|p| format!("{} / month on {}", view::number(p.email_allowance()), esc(&p.name))).unwrap_or_default();
-    (cards, switch, meter)
-}
-
-const LANDING_HTML: &str = include_str!("../landing/index.html");
-const LANDING_CSS: &str = include_str!("../landing/landing.css");
-const LANDING_JS: &str = include_str!("../landing/landing.js");
-
-pub async fn landing_css() -> Response {
-    reply::landing_asset(LANDING_CSS, "text/css; charset=utf-8")
-}
-
-pub async fn landing_js() -> Response {
-    reply::landing_asset(LANDING_JS, "text/javascript; charset=utf-8")
-}
-
-pub async fn pricing(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let live = state.live();
-    let plans = live.purchasable_plans();
-    let interval = match query.get("billing").map(String::as_str) {
-        Some("month") => "month",
-        Some("year") => "year",
-        _ if plans.iter().any(|p| p.interval == "year") => "year",
-        _ => "month",
-    };
-    let billing_tabs = view::seg_bar(&[
-        ("/pricing?billing=month".into(), "Monthly billing".into(), None, interval == "month"),
-        ("/pricing?billing=year".into(), "Yearly billing".into(), None, interval == "year"),
-    ]);
-
-    let cards: String = plans
-        .iter()
-        .filter(|plan| plan.interval == interval)
-        .enumerate()
-        .map(|(i, plan)| {
-            let features: String =
-                plan.features().iter().map(|f| format!("<li>{}</li>", esc(f))).collect();
-            let trial = if plan.trial_days > 0 && !live.require_payment_up_front() {
-                format!(r#"<p class="trial">{} day free trial</p>"#, plan.trial_days)
-            } else {
-                String::new()
-            };
-            let mut display_plan = plan.clone();
-            let billing_note = if plan.interval == "year" {
-                display_plan.price_cents = plan.price_cents.saturating_add(6) / 12;
-                format!("{} billed yearly", plan.price_display())
-            } else {
-                "Billed monthly".into()
-            };
-            format!(
-                r#"<div class="plan rise" style="--i:{i}">
-<h3>{name}</h3>
-<div class="price">{price}<span> / month</span></div>
-<p class="hint">{billing_note}</p>
-<p class="desc">{description}</p>
-<ul>{features}</ul>
-<div class="spacer"></div>
-{trial}
-<a class="btn" href="/signup?plan={slug}">Get started</a></div>"#,
-                i = i,
-                name = esc(&plan.name),
-                price = esc(&display_plan.price_display()),
-                billing_note = esc(&billing_note),
-                description = esc(&plan.description),
-                features = features,
-                trial = trial,
-                slug = view::urlencode(&plan.slug),
-            )
-        })
-        .collect();
-
-    let body = format!(
-        r#"<div class="hero">
-<h1>Managed Vuuut hosting</h1>
-<p>A publication on your own domain, with HTTPS, backups and updates handled.
-Installed in seconds.</p>
-</div>
-{billing_tabs}
-<div class="plans">{cards}</div>
-<div class="feature-grid">
-<div class="feature"><span class="ic tint-blue">{globe}</span><div>
-<h3>Your own domain</h3><p>Point your DNS here and the certificate is issued and
-renewed automatically — nothing to install, nothing to remember.</p></div></div>
-<div class="feature"><span class="ic tint-green">{archive}</span><div>
-<h3>Automatic backups</h3><p>A full nightly snapshot of your database, uploads and
-theme, downloadable from your dashboard at any time.</p></div></div>
-<div class="feature"><span class="ic tint-purple">{shield}</span><div>
-<h3>Nothing to maintain</h3><p>No servers to patch, no Vuuut upgrades to run, no
-certificate renewals to miss.</p></div></div>
-</div>
-<p class="footnote" style="text-align:center">Already have an account?
-<a href="/dashboard/signin">Sign in</a>.</p>"#,
-        cards = cards,
-        globe = view::svg("globe"),
-        archive = view::svg("archive"),
-        shield = view::svg("shield"),
-    );
-
-    shell(
-        &state,
-        auth::theme(&headers),
-        "Pricing",
-        Flash::from_query(&query).as_ref(),
-        &body,
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Signup
 // ---------------------------------------------------------------------------
@@ -506,7 +289,7 @@ async fn signup_inner(
     // Sign them in straight away. The verification gate is on *provisioning*,
     // not on the dashboard: making somebody check their email before they can
     // even see where they landed is friction with nothing to show for it.
-    let ip = client.ip_string();
+    let ip = state.visitor_ip(&headers, client).map(|ip| ip.to_string());
     let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
     let token = sessions::create(
         &state.db,
@@ -572,7 +355,7 @@ async fn signup_inner(
     let destination = if let Some(next) = crate::two_step::next(headers) {
         next
     } else if form.plan.is_empty() {
-        "/dashboard".to_string()
+        "/dashboard/new".to_string()
     } else {
         format!("/dashboard/new?plan={}", view::urlencode(&form.plan))
     };
@@ -686,10 +469,14 @@ pub async fn verify(
         )
         .await;
 
-        Ok(redirect_with(
-            "/dashboard",
-            Flash::ok("Email confirmed. You can create your first site."),
-        ))
+        // To the first site, or back to the ones there are.
+        let none = pro_db::tenants::list_for_account(&state.db, &claim.subject_id).await?.is_empty();
+        let team = !pro_db::team::of_member(&state.db, &claim.subject_id).await?.is_empty();
+        Ok(if none && !team {
+            redirect_with("/dashboard/new", Flash::ok("Email confirmed. Make your first site."))
+        } else {
+            redirect_with("/dashboard", Flash::ok("Email confirmed."))
+        })
     }.await)
 }
 

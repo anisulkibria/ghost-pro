@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use crate::auth;
 use crate::reply::{self, redirect_with};
 use crate::state::AppState;
-use crate::view::{self, attr, esc, BannerKind, Flash};
+use crate::view::{self, attr, esc, Flash};
 
 /// An alert that is open is only over once the figure is this much better, or
 /// a disk at the limit would open and close it all day.
@@ -152,33 +152,13 @@ pub(crate) async fn addresses(state: &AppState) -> Result<Vec<String>> {
     Ok(pro_db::staff::list(&state.db).await?.into_iter().filter(|s| s.is_active() && s.role == StaffRole::Owner).map(|s| s.email).collect())
 }
 
-fn link(a: &Alert) -> &'static str {
+pub fn link(a: &Alert) -> &'static str {
     match a.kind.as_str() {
         "backup" => "/backups",
         "down" | "crashing" => "/logs",
         "errors" | "heavy" | "starved" => "/resources",
         _ => "",
     }
-}
-
-/// The open ones, for the top of the overview.
-pub async fn banners(state: &AppState, may_hide: bool) -> Result<String> {
-    let mut out = String::new();
-    for a in alerts::open(&state.db).await?.iter().filter(|a| !a.hidden) {
-        let (href, label) = match (a.kind.as_str(), a.tenant_id.as_str()) {
-            ("certificate", _) => ("/owner/certificates".to_string(), "Certificates"),
-            (_, "") => ("/owner/resources".into(), "Resources"),
-            (_, id) => (format!("/owner/sites/{id}{}", link(a)), "Open the site"),
-        };
-        out.push_str(&view::banner(BannerKind::Warn, &format!(
-            r#"{} <a href="{}">{label}</a> <span class="muted">Since {}.</span> {}"#,
-            esc(&a.message),
-            attr(&href),
-            esc(&view::when(Some(&a.opened_at))),
-            if may_hide { view::action_button(&format!("/owner/alerts/{}/hide", a.id), "Hide", "text small", None) } else { String::new() },
-        )));
-    }
-    Ok(out)
 }
 
 /// The last ones, over or not, for the Resources screen.

@@ -9,7 +9,7 @@
 //! its hostnames at boot. This serves every tenant subdomain and every custom
 //! domain a customer attaches, and that set changes while the process runs, so
 //! the certificate is looked up per connection (see `pro_certs::store`).
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
 use std::io;
 use std::sync::Arc;
@@ -202,6 +202,18 @@ where
     }
 }
 
+/// How long somebody may take to say what they want, and a connection stay
+/// open without a word. Without a limit a few thousand slow connections are
+/// enough to keep everybody else out.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn patient() -> ConnBuilder<TokioExecutor> {
+    let mut builder = ConnBuilder::new(TokioExecutor::new());
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(PATIENCE);
+    builder.http2().timer(TokioTimer::new()).keep_alive_interval(PATIENCE).keep_alive_timeout(PATIENCE).max_concurrent_streams(128);
+    builder
+}
+
 /// Serve one accepted connection, letting hyper negotiate HTTP/1.1 or HTTP/2
 /// from whatever ALPN settled on.
 async fn serve_connection<I, S>(stream: I, app: S, peer: Option<std::net::SocketAddr>, mut ending: Ending)
@@ -221,7 +233,7 @@ where
         app.clone().call(req.map(axum::body::Body::new))
     });
 
-    let builder = ConnBuilder::new(TokioExecutor::new());
+    let builder = patient();
     // Upgrades keep websockets working through the proxy, which Vuuut's
     // admin uses for live previews.
     let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
@@ -298,7 +310,7 @@ where
                     }
                 });
 
-            if let Err(e) = ConnBuilder::new(TokioExecutor::new())
+            if let Err(e) = patient()
                 .serve_connection(TokioIo::new(stream), service)
                 .await
             {

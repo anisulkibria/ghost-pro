@@ -14,14 +14,6 @@ use crate::reply::{self, redirect_with};
 use crate::state::AppState;
 use crate::view::{self, attr, esc, BannerKind, Flash, PillKind};
 
-fn tabs(now: usize) -> String {
-    view::seg_bar(&[
-        ("/owner/notices".into(), "Notices".into(), None, now == 0),
-        ("/owner/status".into(), "Status page".into(), None, now == 1),
-        ("/owner/notices/emails".into(), "Automatic emails".into(), None, now == 2),
-    ])
-}
-
 /// A time as a form sends it, meant as UTC.
 fn time(typed: &str) -> Result<Option<String>> {
     if typed.is_empty() {
@@ -83,7 +75,6 @@ pub async fn page(State(state): State<AppState>, headers: HeaderMap, Query(query
             crate::subscribers::groups().into_iter().map(|(k, l)| (k, l.to_string())).chain(saved.iter().map(|(_, n, q)| (q.clone(), n.clone()))).find(|(k, _)| k == q).map(|(_, l)| l).unwrap_or_else(|| "A list that is gone".into())
         };
         let mut body = view::page_head("Notices", "Tell your customers something, all of them or a part.", "");
-        body.push_str(&tabs(0));
         let mut lines = String::new();
         for n in rows::all(&state.db).await? {
             let now = pro_core::now_iso();
@@ -111,7 +102,7 @@ pub async fn page(State(state): State<AppState>, headers: HeaderMap, Query(query
                 r#"<form method="post" action="/owner/notices"><div class="card padded">{}{}{}</div><div class="card rows settings">{}</div><button class="btn" type="submit">Publish</button></form>"#,
                 view::field_full("title", "Title", "text", "", None, r#" required maxlength="200""#),
                 view::area("body", "Text", "", 5, "Plain text. An empty line begins a new paragraph."),
-                view::grid(&[view::select("audience", "For", &options, Some("Whoever is in the list now. Lists are saved on the Subscribers screen."), false),
+                view::grid(&[view::select("audience", "For", &options, Some("Whoever is in the list now. Lists are saved on the Customers screen."), false),
                 view::select("kind", "Kind", r#"<option value="info">News</option><option value="warning">Something to act on</option>"#, None, false),
                 view::field_full("starts", "From (UTC)", "datetime-local", "", Some("Empty is now."), ""),
                 view::field_full("ends", "Until (UTC)", "datetime-local", "", Some("Empty shows it until each customer puts it away."), "")]),
@@ -330,7 +321,6 @@ pub async fn owner_status(State(state): State<AppState>, headers: HeaderMap, Que
     reply::or_page_or_signin("/owner/signin", &chrome, async {
         let member = auth::staff(&state, &headers).await?;
         let mut body = view::page_head("Status page", "What everybody can see about how the platform is doing.", r#"<a class="btn outlined" href="/status" target="_blank" rel="noopener">See it</a>"#);
-        body.push_str(&tabs(1));
         let all = rows::incidents(&state.db, 90).await?;
         for i in all.iter().filter(|i| i.is_open()) {
             let options: String = STATES.iter().filter(|(_, _, k)| k.is_empty() || *k == i.kind).map(|(k, n, _)| format!(r#"<option value="{k}"{}>{n}</option>"#, view::flag("selected", *k == i.state))).collect();
@@ -433,10 +423,9 @@ pub async fn emails_page(State(state): State<AppState>, headers: HeaderMap, Quer
             r#"<div class="row"><div class="body"><span class="title">{name}</span><span class="detail">{when}. <a href="/owner/notices/emails/{key}">See it</a></span></div><div class="trailing">{}</div></div>"#,
             view::switch(key, live.sends_email(key), !can, name))).collect();
         let body = format!(
-            r#"{}{}{}<form method="post" action="/owner/notices/emails"><div class="card rows settings">{list}</div><button class="btn" type="submit"{}>Save</button></form>
+            r#"{}{}<form method="post" action="/owner/notices/emails"><div class="card rows settings">{list}</div><button class="btn" type="submit"{}>Save</button></form>
 <p class="hint">Confirmation links, password resets, invitations and failed payments always go out.</p>"#,
             view::page_head("Automatic emails", "What customers get by themselves.", ""),
-            tabs(2),
             if state.sends_notices() { String::new() } else { view::banner(BannerKind::Info, "An install on your own computer sends none of these.") },
             view::flag("disabled", !can),
         );

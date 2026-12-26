@@ -1194,6 +1194,13 @@ impl Effective {
         self.plans().into_iter().chain(self.old_plans()).chain(self.extras().iter().map(|e| e.as_plan())).collect()
     }
 
+    /// The extras somebody can buy; before a payment provider is chosen, the
+    /// ones there will be.
+    pub fn extras_on_sale(&self) -> Vec<crate::extras::Extra> {
+        let provider = self.billing_provider();
+        self.extras().into_iter().filter(|e| if provider == "none" { !e.hidden } else { e.is_purchasable(&provider) }).collect()
+    }
+
     /// What can be bought on top of a plan.
     pub fn extras(&self) -> Vec<crate::extras::Extra> {
         self.overrides

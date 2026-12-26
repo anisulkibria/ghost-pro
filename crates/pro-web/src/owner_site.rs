@@ -70,6 +70,23 @@ impl Part {
             Part::Activity => "Activity",
         }
     }
+    fn icon(self) -> &'static str {
+        match self {
+            Part::Overview => "speed",
+            Part::Resources => "chart",
+            Part::Domains => "globe",
+            Part::Backups => "archive",
+            Part::Staging => "sites",
+            Part::Themes => "palette",
+            Part::Logs => "menu",
+            Part::Schedule => "clock",
+            Part::Email => "mail",
+            Part::Security => "shield",
+            Part::Database => "dns",
+            Part::Settings => "settings",
+            Part::Activity => "history",
+        }
+    }
 }
 
 /// The tabs somebody on the staff has.
@@ -83,17 +100,30 @@ pub fn parts(member: &Staff) -> Vec<Part> {
     all
 }
 
-/// The tabs under a site's name. `base` is the site's page in this dashboard.
-pub fn tabs(base: &str, parts: &[Part], now: Part) -> String {
-    view::seg_bar(
-        &parts
+/// The bar over a site's page. `base` is that page in this dashboard.
+pub fn bar(side: Side, tenant: &Tenant, origin: &str, base: &str, parts: &[Part], now: Part) -> String {
+    let (back, icon, tint) = match side {
+        Side::Customer => (("Sites", "/dashboard/sites"), "sites", "blue"),
+        Side::Owner if tenant.is_own() => (("My sites", "/owner/mine"), "rocket", "pink"),
+        Side::Owner => (("Customer sites", "/owner/sites"), "sites", "green"),
+    };
+    view::AppNav {
+        back,
+        title: &tenant.name,
+        icon,
+        tint,
+        home: base,
+        visit: Some(match tenant.status {
+            TenantStatus::Active => Ok(origin),
+            TenantStatus::Suspended => Err("Closed"),
+            _ => Err("Not up"),
+        }),
+        items: parts
             .iter()
-            .map(|p| {
-                let href = if p.key().is_empty() { base.to_string() } else { format!("{base}/{}", p.key()) };
-                (href, p.label().to_string(), None, *p == now)
-            })
-            .collect::<Vec<_>>(),
-    )
+            .map(|p| (if p.key().is_empty() { base.to_string() } else { format!("{base}/{}", p.key()) }, p.label(), p.icon(), *p == now))
+            .collect(),
+    }
+    .show()
 }
 
 macro_rules! part {
@@ -124,7 +154,7 @@ async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<St
             return Ok(to);
         }
         if crate::building::is_building(&tenant) {
-            let mut body = head(&state, &member, &tenant).await?;
+            let mut body = head(&state, &member, &tenant, &tenant.name).await?;
             body.push_str(&crate::building::unfinished(&tenant, Side::Owner, member.can(StaffRole::Admin)));
             if tenant.is_own() && tenant.status == TenantStatus::Failed {
                 body.push_str(&delete_row(&tenant));
@@ -153,7 +183,7 @@ async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<St
     }.await)
 }
 
-pub async fn head(state: &AppState, member: &Staff, tenant: &Tenant) -> Result<String> {
+pub async fn head(state: &AppState, member: &Staff, tenant: &Tenant, title: &str) -> Result<String> {
     let host = own::host_of(state, tenant).await?;
     let origin = state.config.public_origin(&host);
     let whose = if tenant.is_own() {
@@ -163,7 +193,7 @@ pub async fn head(state: &AppState, member: &Staff, tenant: &Tenant) -> Result<S
         format!(r#"<br>Owned by <a href="/owner/customers/{}">{}</a>"#, attr(&account.id), esc(&account.email))
     };
     let mut out = view::page_head(
-        &tenant.name,
+        title,
         &format!(
             r#"<a class="mono" href="{origin}" target="_blank" rel="noopener">{address}</a>{whose} {pill}"#,
             origin = attr(&origin),
@@ -173,8 +203,7 @@ pub async fn head(state: &AppState, member: &Staff, tenant: &Tenant) -> Result<S
         &if tenant.status.is_routable() {
             let allowed = tenant.allows_support() && member.can(StaffRole::Support);
             format!(
-                r#"<a class="btn outlined" href="{origin}" target="_blank" rel="noopener">Visit</a><a class="btn" href="{admin}" target="_blank" rel="noopener">{icon} Open admin</a>"#,
-                origin = attr(&origin),
+                r#"<a class="btn" href="{admin}" target="_blank" rel="noopener">{icon} Open admin</a>"#,
                 admin = if allowed { format!("/owner/sites/{}/open", attr(&tenant.id)) } else { format!("{}/vuuut/", attr(&origin)) },
                 icon = view::svg("open"),
             )

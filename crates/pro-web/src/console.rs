@@ -51,35 +51,28 @@ pub(crate) enum Tab {
     Support,
     Notices,
     Api,
+    Modules,
     /// None of them: it is not a place.
     Search,
 }
 
-/// The rail, without what is closed for this person.
+/// The rail: what is opened every day, without what is closed for this
+/// person. The logo leads to the overview and the name at the foot to one's
+/// own account; the rest is under Modules.
 fn nav(active: Tab, member: &Staff) -> Vec<NavItem> {
     use pro_core::Area;
+    let module = active == Tab::Modules || crate::modules::is_module();
     let item = |area: Option<Area>, label, path: &str, icon, tint, tab: Tab| {
-        area.is_none_or(|a| member.sees(a)).then(|| NavItem::new(label, path, icon, tint, active == tab))
+        area.is_none_or(|a| member.sees(a)).then(|| NavItem::new(label, path, icon, tint, if module { tab == Tab::Modules } else { active == tab }))
     };
     [
-        item(None, "Overview", "/owner/dashboard", "chart", "blue", Tab::Overview),
-        item(None, "Resources", "/owner/resources", "speed", "teal", Tab::Resources),
         item(Some(Area::Sites), "My sites", "/owner/mine", "rocket", "pink", Tab::Mine),
         item(Some(Area::Sites), "Customer sites", "/owner/sites", "sites", "green", Tab::Sites),
-        item(Some(Area::People), "Subscribers", "/owner/customers", "people", "purple", Tab::Customers),
+        item(Some(Area::People), "Customers", "/owner/customers", "people", "purple", Tab::Customers),
         item(Some(Area::Help), "Support", "/owner/support", "help", "teal", Tab::Support),
-        item(Some(Area::Help), "Notices", "/owner/notices", "bell", "amber", Tab::Notices),
         item(Some(Area::Money), "Revenue", "/owner/revenue", "billing", "green", Tab::Money),
-        item(Some(Area::Domains), "Domains", "/owner/domains", "globe", "blue", Tab::Domains),
-        item(Some(Area::Backups), "Backups", "/owner/backups", "archive", "green", Tab::Backups),
-        item(Some(Area::Sites), "Themes", "/owner/themes", "palette", "amber", Tab::Themes),
+        item(None, "Modules", "/owner/modules", "grid", "blue", Tab::Modules),
         item(Some(Area::Settings), "Settings", "/owner/settings", "settings", "pink", Tab::Settings),
-        item(None, "Staff", "/owner/staff", "shield", "amber", Tab::Staff),
-        item(None, "Activity", "/owner/activity", "history", "slate", Tab::Activity),
-        // Its keys reach every site, so they are an owner's to make.
-        item(Some(Area::Settings), "API", "/owner/api", "code", "slate", Tab::Api).filter(|_| member.can(StaffRole::Owner)),
-        item(Some(Area::Settings), "Updates", "/owner/updates", "upload", "blue", Tab::Updates),
-        item(None, "Account", "/owner/account", "person", "purple", Tab::Account),
     ]
     .into_iter()
     .flatten()
@@ -115,7 +108,7 @@ pub(crate) fn shell(
         _ => None,
     };
     let frozen = area.filter(|a| member.level(*a) < pro_core::Level::Change).map(|_| view::freeze(body));
-    let body = frozen.as_deref().unwrap_or(body);
+    let body = crate::modules::bar(member) + frozen.as_deref().unwrap_or(body);
     reply::html(view::page(Page {
         title,
         platform: &platform,
@@ -126,7 +119,7 @@ pub(crate) fn shell(
         who: Some(&who),
         flash,
         theme,
-        body,
+        body: &body,
     }))
 }
 
@@ -206,221 +199,6 @@ pub async fn signout(State(state): State<AppState>, headers: HeaderMap) -> Respo
 // ---------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------
-
-pub async fn overview(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    reply::or_page_or_signin(
-        "/owner/signin",
-        &chrome,
-        overview_inner(&state, chrome.theme, &headers, &query).await,
-    )
-}
-
-async fn overview_inner(
-    state: &AppState,
-    theme: Theme,
-    headers: &HeaderMap,
-    query: &HashMap<String, String>,
-) -> Result<Response> {
-    let member = auth::staff(state, headers).await?;
-    let live = state.live();
-
-    let by_status = pro_db::tenants::customers_by_status(&state.db).await?;
-    let mine = pro_db::tenants::find(
-        &state.db,
-        pro_db::tenants::Filter { own: Some(true), status: Some(TenantStatus::Active), ..Default::default() },
-        10_000,
-        0,
-    )
-    .await?
-    .len();
-    let count = |name: &str| {
-        by_status.iter().find(|(s, _)| s == name).map(|(_, n)| *n).unwrap_or(0)
-    };
-    let accounts = pro_db::accounts::count(&state.db).await?;
-    let (members, posts, storage) = pro_db::usage::platform_totals(&state.db).await?;
-    let running = state.supervisor.running_count();
-    let subs = pro_db::subscriptions::count_by_status(&state.db).await?;
-    let sub_count =
-        |name: &str| subs.iter().find(|(s, _)| s == name).map(|(_, n)| *n).unwrap_or(0);
-
-    // The one number an operator checks first.
-    let monthly = crate::revenue::monthly(state).await?;
-    let money = member.sees(pro_core::Area::Money);
-
-    let jobs = pro_db::jobs::count_by_status(&state.db).await?;
-    let failed_jobs =
-        jobs.iter().find(|(s, _)| s == "failed").map(|(_, n)| *n).unwrap_or(0);
-    let failed_webhooks = pro_db::audit::failed_webhooks(&state.db, 1).await?.len();
-
-    let mut body = view::page_head(
-        "Overview",
-        &format!(
-            "Signed in as {} ({})",
-            esc(&member.name),
-            esc(member.role.label())
-        ),
-        "",
-    );
-
-    // Problems first, if any: an operator opening the console wants to know
-    // what needs attention before they want statistics.
-    let mut warnings = Vec::new();
-    if count("failed") > 0 {
-        warnings.push(format!(
-            r#"{} site{} failed to finish setting up. <a href="/owner/sites?status=failed">Review</a>"#,
-            count("failed"),
-            if count("failed") == 1 { "" } else { "s" }
-        ));
-    }
-    if failed_jobs > 0 {
-        warnings.push(format!(
-            r#"{failed_jobs} background job{} failed. <a href="/owner/activity">Review</a>"#,
-            if failed_jobs == 1 { "" } else { "s" }
-        ));
-    }
-    if failed_webhooks > 0 {
-        warnings.push(
-            r#"Some billing webhooks could not be processed. <a href="/owner/activity">Review</a>"#
-                .to_string(),
-        );
-    }
-    if live.billing_provider() == "none" {
-        warnings.push(
-            r#"No payment provider is configured, so nothing is being charged.
-<a href="/owner/settings/billing">Set one up</a>"#
-                .to_string(),
-        );
-    } else if !live.provider_is_configured(&live.billing_provider()) {
-        warnings.push(format!(
-            r#"The selected provider (<strong>{}</strong>) is missing credentials — new checkouts
-will fail. <a href="/owner/settings/billing">Fix</a>"#,
-            esc(&live.billing_provider())
-        ));
-    }
-    // A checkout that completes and never reopens the site. Worth its own
-    // warning because it is invisible from the checkout path — the operator
-    // sees a working button, and only a paying customer finds out otherwise.
-    if live.billing_provider() != "none" {
-        if let Some(reason) = state.config.webhook_unreachable_reason() {
-            warnings.push(format!(
-                r#"{reason}. Serve the platform on a public address, or open paid sites by hand
-from <a href="/owner/sites">Sites</a>."#,
-                reason = esc(&reason),
-            ));
-        } else if live.webhook_secret(&live.billing_provider()).is_none() {
-            warnings.push(format!(
-                r#"No webhook signing secret for <strong>{}</strong>, so every payment
-notification is refused and paid sites stay closed.
-<a href="/owner/settings/billing">Set one</a>"#,
-                esc(&live.billing_provider())
-            ));
-        }
-    }
-    // The mailer's own verdict, not a second guess at it: this warning used
-    // to check the transport alone, so a platform set to SMTP with no host or
-    // no from address showed an all-clear console while every message went to
-    // the log.
-    if let Some(reason) = pro_mail::Mailer::new(live.mail(), live.platform_name()).not_live_reason()
-    {
-        warnings.push(format!(
-            r#"{reason} — so customers receive no email.
-<a href="/owner/settings/email">Configure email</a>"#,
-            reason = esc(&reason),
-        ));
-    }
-    if member.sees(pro_core::Area::Help) {
-        let open = pro_db::help::counts(&state.db).await?.get("open").copied().unwrap_or(0);
-        if open > 0 {
-            warnings.push(format!(r#"{open} request{} from customers wait{} for an answer. <a href="/owner/support">Answer</a>"#, if open == 1 { "" } else { "s" }, if open == 1 { "s" } else { "" }));
-        }
-    }
-    if let Some(trouble) = crate::offsite::trouble(state).await? {
-        warnings.push(format!(r#"{} <a href="/owner/backups">Connect storage</a>"#, esc(&trouble)));
-    }
-    let bare = crate::certificates::without(state).await?;
-    if !bare.is_empty() {
-        warnings.push(format!(
-            r#"{} address{} no working certificate, so HTTPS fails there. <a href="/owner/certificates">Review</a>"#,
-            bare.len(),
-            if bare.len() == 1 { " has" } else { "es have" }
-        ));
-    }
-    body.push_str(&crate::alerts::banners(state, member.can(StaffRole::Support)).await?);
-    for warning in &warnings {
-        body.push_str(&view::banner(BannerKind::Warn, warning));
-    }
-
-    body.push_str(r#"<div class="tiles">"#);
-    body.push_str(&view::metric("Customer sites", &view::number(count("active")), Some(&format!("and {mine} of your own"))));
-    body.push_str(&view::metric(
-        "Running now",
-        &view::number(running as i64),
-        Some(&format!("of {} sites", view::number(count("active") + count("suspended") + mine as i64))),
-    ));
-    body.push_str(&view::metric("Subscribers", &view::number(accounts), None));
-    if money {
-        body.push_str(&view::metric(
-            "Every month",
-            &if monthly.is_empty() { "$0".to_string() } else { crate::subscribers::amounts(&monthly) },
-            Some("from paid subscriptions"),
-        ));
-    }
-    body.push_str("</div>");
-
-    body.push_str(&view::section("Across all sites"));
-    body.push_str(r#"<div class="tiles">"#);
-    body.push_str(&view::metric("Members", &view::number(members), None));
-    body.push_str(&view::metric("Posts", &view::number(posts), None));
-    body.push_str(&view::metric(
-        "Storage",
-        &pro_core::plans::bytes_display(storage),
-        None,
-    ));
-    body.push_str(&view::metric(
-        "Suspended",
-        &view::number(count("suspended")),
-        Some("closed for non-payment"),
-    ));
-    body.push_str("</div>");
-
-    if money {
-    body.push_str(&view::section("Billing"));
-    body.push_str(&view::rows(&view::row(
-        "billing",
-        "green",
-        &match live.billing_provider().as_str() {
-            "none" => "No payment provider".to_string(),
-            "stripe" => "Stripe".to_string(),
-            "paddle" => "Paddle".to_string(),
-            "polar" => "Polar".to_string(),
-            other => other.to_string(),
-        },
-        &format!(
-            "{trialing} trialing, {active} active, {past_due} past due, {cancelled} cancelled",
-            trialing = sub_count("trialing"),
-            active = sub_count("active"),
-            past_due = sub_count("past_due"),
-            cancelled = sub_count("canceled"),
-        ),
-        r#"<a class="btn outlined small" href="/owner/settings">Settings</a>"#,
-    )));
-    }
-
-    Ok(shell(
-        state,
-        theme,
-        "Overview",
-        Tab::Overview,
-        &member,
-        Flash::from_query(query).as_ref(),
-        &body,
-    ))
-}
 
 // ---------------------------------------------------------------------------
 // Sites
@@ -828,6 +606,28 @@ const SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection { slug: "updates", title: "Updates", group: "Updates", icon: "rocket", tint: "blue", summary: "Vuuut repository, branch, GitHub access token" },
 ];
 
+/// The directory's headings, and the pages under each. The bar over a page
+/// leads to the others of its group.
+const SETTINGS_GROUPS: &[(&str, &[&str])] = &[
+    ("Your platform", &["general", "email", "support"]),
+    ("Customers", &["signup", "limits"]),
+    ("Money", &["billing", "invoices", "themes"]),
+    ("Sites", &["demos", "ssl", "updates"]),
+    ("Safety", &["backups", "alerts"]),
+];
+
+/// The group a settings page is in: its name, a picture, its pages, and which
+/// of them this one is.
+#[allow(clippy::type_complexity)]
+pub(crate) fn settings_neighbours(slug: &str) -> Option<(&'static str, &'static str, &'static str, Vec<(&'static str, &'static str)>, usize)> {
+    let (name, slugs) = SETTINGS_GROUPS.iter().find(|(_, slugs)| slugs.contains(&slug))?;
+    let on = slugs.iter().position(|s| *s == slug)?;
+    let now = settings_section(slug).ok()?;
+    static PATHS: std::sync::LazyLock<HashMap<&'static str, String>> = std::sync::LazyLock::new(|| SETTINGS_SECTIONS.iter().map(|s| (s.slug, s.path())).collect());
+    let pages = slugs.iter().filter_map(|s| Some((settings_section(s).ok()?.title, PATHS.get(s)?.as_str()))).collect();
+    Some((name, now.icon, now.tint, pages, on))
+}
+
 fn settings_section(slug: &str) -> Result<&'static SettingsSection> {
     SETTINGS_SECTIONS.iter().find(|section| section.slug == slug)
         .ok_or_else(|| ProError::NotFound("Settings page not found".into()))
@@ -932,36 +732,48 @@ async fn settings_inner(
         let text = text.to_lowercase();
         words.iter().all(|word| text.contains(word))
     };
-    let mut rows = String::new();
-    for section in SETTINGS_SECTIONS {
-        if words.is_empty() || matches(&format!("{} {} {}", section.title, section.group, section.summary)) {
-            rows.push_str(&settings_link(&section.path(), section.title, section.summary, section.icon, section.tint));
+    let row = |path: &str, title: &str, detail: &str, icon: &str, tint: &str| {
+        let detail = esc(detail);
+        format!(
+            r#"<a class="set-row" href="{}"><span class="ic tint-{tint}">{}</span><span class="set-text"><b>{}</b><span title="{detail}">{detail}</span></span>{}</a>"#,
+            attr(path), view::svg(icon), esc(title), view::svg("chevron"),
+        )
+    };
+    let body = if words.is_empty() {
+        let mut groups = String::new();
+        for (name, slugs) in SETTINGS_GROUPS {
+            let mut rows: String = slugs.iter().filter_map(|slug| settings_section(slug).ok())
+                .map(|s| row(&s.path(), s.title, s.summary, s.icon, s.tint)).collect();
+            if *name == "Money" {
+                rows.push_str(&row("/owner/plans", "Plans", "Prices, limits, extras, coupons", "billing", "green"));
+            }
+            groups.push_str(&format!(r#"<section class="set-group"><h2>{name}</h2>{rows}</section>"#));
         }
-        if !words.is_empty() {
+        groups.push_str(&format!(r#"<section class="set-group"><h2>Team</h2>{}{}{}</section>"#,
+            row("/owner/staff", "Staff", "People, roles, console access", "shield", "purple"),
+            row("/owner/activity", "History", "Platform activity, audit log", "history", "slate"),
+            if member.can(StaffRole::Owner) { row("/owner/api", "API", "Keys and webhooks for your own programs", "code", "slate") } else { String::new() }));
+        format!(r#"<div class="set-groups">{groups}</div>"#)
+    } else {
+        let mut rows = String::new();
+        for section in SETTINGS_SECTIONS {
+            if matches(&format!("{} {} {}", section.title, section.group, section.summary)) {
+                rows.push_str(&row(&section.path(), section.title, section.summary, section.icon, section.tint));
+            }
             for h in settings_hits_in(section, &words) {
-                rows.push_str(&settings_link(&h.path, &h.title, &h.detail, h.icon, h.tint));
+                rows.push_str(&row(&h.path, &h.title, &h.detail, h.icon, h.tint));
             }
         }
-    }
-    for (path, title, detail, icon, tint) in [
-        ("/owner/staff", "Staff", "People, roles, console access", "people", "teal"),
-        ("/owner/plans", "Plans", "Prices, limits, extras, coupons", "billing", "green"),
-        ("/owner/activity", "History", "Platform activity, audit log", "history", "slate"),
-    ] {
-        if words.is_empty() || matches(&format!("{title} {detail}")) {
-            rows.push_str(&settings_link(path, title, detail, icon, tint));
+        if rows.is_empty() {
+            view::empty("Nothing matches", "Try another word, or clear the search to browse the pages.", None)
+        } else {
+            format!(r#"<section class="set-group found">{rows}</section>"#)
         }
-    }
-    if rows.is_empty() {
-        rows = view::row("search", "slate", "Nothing matches", "Try another word, or clear the search to browse the pages.", "");
-    }
-    let clear = if words.is_empty() { "" } else {
-        r#"<p class="settings-search-reset"><a href="/owner/settings">Clear search</a></p>"#
     };
     let body = format!(
-        r#"<div class="settings-directory"><header class="page-head"><div class="heading"><h1>Settings</h1><p class="sub">Platform configuration</p></div></header>
-{search}{clear}<div class="card rows" id="settings-groups">{rows}</div></div>"#,
-        search = view::search_form("/owner/settings", search, "Search all settings"),
+        "{}{}{body}",
+        view::page_head("Settings", "How this platform sells, sends, updates and looks after itself.", ""),
+        crate::modules::finder("/owner/settings", search, "Search all settings"),
     );
     Ok(shell(state, theme, "Settings", Tab::Settings, &member, Flash::from_query(query).as_ref(), &body))
 }

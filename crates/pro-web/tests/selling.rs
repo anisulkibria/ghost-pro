@@ -121,6 +121,7 @@ async fn shop(provider: &'static str) -> Shop {
         db, config, settings, supervisor,
         forwarder: pro_proxy::Forwarder::new(),
         throttle: Default::default(),
+        proxies: Default::default(),
         certs: Default::default(),
         metering: Default::default(),
         tools: Default::default(),
@@ -521,7 +522,7 @@ async fn one_more_site_costs_what_the_extra_costs() {
     s.sell(json!([s.extra("second", "site", 0)])).await;
     assert!(pro_web::selling::further_site(&s.state, &s.account).await.unwrap().is_empty(), "only for those who pay for a site");
     s.says(Say::Active, "sub1", &s.site.id, "creator").await;
-    let (_, _, page) = s.ask("GET", "/dashboard/new", "").await;
+    let (_, _, page) = s.ask("GET", "/dashboard/new?start=empty", "").await;
     assert!(page.contains("second (your Creator plan), $5 / month"));
 
     let other = s.new_site("beas-second").await;

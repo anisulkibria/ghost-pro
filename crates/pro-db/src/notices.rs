@@ -277,6 +277,11 @@ pub async fn first_time(pool: &Db, subject_id: &str, what: &str) -> Result<bool>
     }
 }
 
+pub async fn was_told(pool: &Db, subject_id: &str, what: &str) -> Result<bool> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM told WHERE subject_id = ? AND what = ?").bind(subject_id).bind(what).fetch_one(pool).await.db_err()?;
+    Ok(n > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

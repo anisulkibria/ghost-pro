@@ -185,12 +185,25 @@ impl Db {
     }
 }
 
-const PRIVATE: [&str; 6] = ["password", "secret", "token", "hash", "private", "api_key"];
+const PRIVATE: [&str; 8] = ["password", "secret", "token", "hash", "private", "api_key", "credential", "session_data"];
 
 /// Whether a column holds something nobody needs to see to help.
 fn is_private(name: &str) -> bool {
     let name = name.to_lowercase();
     PRIVATE.iter().any(|p| name.contains(p))
+}
+
+/// A stored document with a password or a key somewhere in it, such as the
+/// settings of a mail server.
+fn holds_private(text: &str) -> bool {
+    fn within(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Object(o) => o.iter().any(|(k, v)| (is_private(k) && !matches!(v.as_str(), Some("") | None)) || within(v)),
+            serde_json::Value::Array(a) => a.iter().any(within),
+            _ => false,
+        }
+    }
+    text.starts_with(['{', '[']) && serde_json::from_str(text).is_ok_and(|v| within(&v))
 }
 
 /// A row as it is shown. In a table of settings, the name of the setting says
@@ -201,7 +214,7 @@ fn shown(columns: &[(String, String)], row: Cells) -> Cells {
     row.into_iter()
         .zip(columns)
         .map(|(cell, (column, _))| match cell {
-            Some(text) if !text.is_empty() && (is_private(column) || (hide_value && column == "value")) => Some("(not shown)".into()),
+            Some(text) if !text.is_empty() && (is_private(column) || (hide_value && column == "value") || holds_private(&text)) => Some("(not shown)".into()),
             other => other,
         })
         .collect()
@@ -426,6 +439,10 @@ mod tests {
         assert_eq!(shown(&c(&["email", "password"]), r(&["a@b.c", "$2a$"])), r(&["a@b.c", "(not shown)"]));
         assert_eq!(shown(&c(&["key", "value"]), r(&["stripe_connect_secret_key", "sk_live"])), r(&["stripe_connect_secret_key", "(not shown)"]));
         assert_eq!(shown(&c(&["key", "value"]), r(&["title", "Hello"])), r(&["title", "Hello"]));
+        // In a document as well, and only when there is something in it.
+        assert_eq!(shown(&c(&["key", "value"]), r(&["mail", r#"{"host":"x","auth":{"password":"p"}}"#])), r(&["mail", "(not shown)"]));
+        assert_eq!(shown(&c(&["key", "value"]), r(&["mail", r#"{"host":"x","password":""}"#])), r(&["mail", r#"{"host":"x","password":""}"#]));
+        assert_eq!(shown(&c(&["id", "credentials"]), r(&["1", "abc"])), r(&["1", "(not shown)"]));
     }
 
     #[tokio::test]

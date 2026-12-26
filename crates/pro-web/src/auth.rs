@@ -300,7 +300,7 @@ pub async fn area_gate(
             }
         }
     }
-    next.run(request).await
+    crate::modules::PATH.scope(path, next.run(request)).await
 }
 
 /// A tenant this customer owns.
@@ -604,6 +604,7 @@ mod tests {
             )),
             forwarder: pro_proxy::Forwarder::new(),
             throttle: std::sync::Arc::new(crate::throttle::Throttle::default()),
+            proxies: Default::default(),
             certs: Default::default(),
             metering: Default::default(),
             tools: Default::default(),
