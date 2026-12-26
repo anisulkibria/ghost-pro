@@ -142,6 +142,12 @@ pub struct Plan {
     /// customers alone.
     #[serde(default)]
     pub hidden: bool,
+    /// Hours between automatic backups. `None` is once a day.
+    #[serde(default)]
+    pub backup_hours: Option<i64>,
+    /// How many automatic backups are kept. `None` is five.
+    #[serde(default)]
+    pub backups_kept: Option<i64>,
 }
 
 fn yes() -> bool {
@@ -362,6 +368,16 @@ impl Plan {
         }
     }
 
+    /// How often a site on this plan is backed up, in hours.
+    pub fn backup_every(&self) -> i64 {
+        self.backup_hours.unwrap_or(24).clamp(1, 24 * 7)
+    }
+
+    /// How many of those are kept.
+    pub fn backups_to_keep(&self) -> i64 {
+        self.backups_kept.unwrap_or(5).clamp(1, 90)
+    }
+
     /// Human-readable feature bullets for a pricing page.
     pub fn features(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -386,6 +402,10 @@ impl Plan {
         if let Some(bytes) = self.max_storage_bytes {
             out.push(format!("{} storage", bytes_display(bytes)));
         }
+        out.push(match self.backup_every() {
+            24 => format!("Daily backups, {} kept", self.backups_to_keep()),
+            n => format!("Backups every {n} hours, {} kept", self.backups_to_keep()),
+        });
         if self.paid_memberships {
             out.push("Paid memberships via Stripe".into());
         }
@@ -488,6 +508,8 @@ pub fn default_plans() -> Vec<Plan> {
             trial_days: 14,
             sort_order: 1,
             hidden: false,
+            backup_hours: None,
+            backups_kept: None,
         },
         Plan {
             slug: "creator".into(),
@@ -516,6 +538,8 @@ pub fn default_plans() -> Vec<Plan> {
             trial_days: 14,
             sort_order: 2,
             hidden: false,
+            backup_hours: None,
+            backups_kept: Some(10),
         },
         Plan {
             slug: "business".into(),
@@ -544,6 +568,8 @@ pub fn default_plans() -> Vec<Plan> {
             trial_days: 14,
             sort_order: 3,
             hidden: false,
+            backup_hours: Some(12),
+            backups_kept: Some(20),
         },
         Plan {
             slug: "starter-yearly".into(),
@@ -572,6 +598,8 @@ pub fn default_plans() -> Vec<Plan> {
             trial_days: 14,
             sort_order: 1,
             hidden: false,
+            backup_hours: None,
+            backups_kept: None,
         },
         Plan {
             slug: "creator-yearly".into(),
@@ -600,6 +628,8 @@ pub fn default_plans() -> Vec<Plan> {
             trial_days: 14,
             sort_order: 2,
             hidden: false,
+            backup_hours: None,
+            backups_kept: Some(10),
         },
         Plan {
             slug: "business-yearly".into(),
@@ -628,6 +658,8 @@ pub fn default_plans() -> Vec<Plan> {
             trial_days: 14,
             sort_order: 3,
             hidden: false,
+            backup_hours: Some(12),
+            backups_kept: Some(20),
         },
     ]
 }
@@ -665,6 +697,8 @@ pub fn internal_plan() -> Plan {
         trial_days: 0,
         sort_order: 0,
         hidden: true,
+        backup_hours: None,
+        backups_kept: None,
     }
 }
 
@@ -703,6 +737,8 @@ pub fn suspended_plan() -> Plan {
         trial_days: 0,
         sort_order: 99,
         hidden: true,
+        backup_hours: None,
+        backups_kept: None,
     }
 }
 

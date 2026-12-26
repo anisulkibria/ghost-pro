@@ -89,8 +89,22 @@ pub async fn check_server(store: &TenantStore) -> Result<()> {
                  account has DROP"
             ))
         });
+    // The CMS makes triggers. With its log of changes on, which is how MySQL 8
+    // comes, a server refuses those from anybody but an administrator, and a
+    // new site stops halfway through making its tables.
+    let trusts = sqlx::query_as::<_, (i64, i64)>("SELECT CAST(@@log_bin AS SIGNED), CAST(@@log_bin_trust_function_creators AS SIGNED)")
+        .fetch_one(&mut conn)
+        .await;
     let _ = conn.close().await;
     dropped?;
+    if let Ok((1, 0)) = trusts {
+        return Err(ProError::Config(
+            "this MySQL server does not let sites make their triggers, so no site could be created. \
+             Run SET PERSIST log_bin_trust_function_creators = 1; as an administrator \
+             (on MariaDB: put log_bin_trust_function_creators = 1 under [mysqld] and restart it)"
+                .into(),
+        ));
+    }
     Ok(())
 }
 

@@ -102,7 +102,7 @@ async fn run_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
             let id = job.tenant_id.as_deref().unwrap_or_default();
             let tenant = pro_db::tenants::get(&state.db, id).await?;
             match job.kind.as_str() {
-                "build_site" => crate::demos::build_job(state, &tenant).await,
+                "build_site" => crate::building::build_job(state, &tenant).await,
                 "reset_demo" => crate::demos::reset_job(state, &tenant).await,
                 "rebuild_demo" => crate::demos::rebuild_job(state, &tenant).await,
                 // A sleeping one reads everything afresh when it next starts.
@@ -110,6 +110,8 @@ async fn run_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
                 _ => Ok(()),
             }
         }
+        "put_back" => crate::restores::put_back_job(state, &tenant_of(state, job).await?, job.payload["restore_id"].as_str().unwrap_or_default()).await,
+        "export_site" => crate::restores::make(state, &tenant_of(state, job).await?, "export").await.map(|_| ()),
         "sync_demos" => crate::demos::sync_job(state).await,
         "backup_platform" => crate::offsite::platform_backup(state).await,
         "restore_tenant" => restore_job(state, job).await,
@@ -229,92 +231,14 @@ async fn verify_domain_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<
 }
 
 async fn backup_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
-    let Some(tenant_id) = job.tenant_id.as_deref() else {
-        return Err(pro_core::ProError::BadRequest("backup job has no tenant".into()));
-    };
-    let tenant = pro_db::tenants::get(&state.db, tenant_id).await?;
-    let dir = state.config.tenant_dir(&tenant.id);
-    if !dir.exists() {
-        return Ok(());
-    }
-
-    let reason = job.payload["reason"].as_str().unwrap_or("auto").to_string();
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let archive = state
-        .config
-        .backup_dir()
-        .join(&tenant.slug)
-        .join(format!("{}-{stamp}.zip", tenant.slug));
-
-    // Copied first, so the archive holds the database as it was at one moment
-    // and not as it was while being read.
-    let scratch = state.config.data_dir().join("tmp").join(format!("{}-{stamp}", tenant.id));
-    let snapshot = pro_provision::backup::copy_database(&dir, &state.config.tenants.env, &scratch).await?;
-
-    let made = async {
-        let size = pro_provision::pack(&dir, &archive, snapshot.clone()).await?;
-        // A backup nobody has read is a hope, not a backup.
-        pro_provision::backup::verify(&archive).await?;
-        Ok::<_, pro_core::ProError>(size)
-    }
-    .await;
-
-    if let Some(path) = snapshot {
-        let _ = tokio::fs::remove_file(path).await;
-    }
-
-    let size = match made {
-        Ok(size) => size,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&archive).await;
-            return Err(e);
-        }
-    };
-    let backup = pro_db::backups::record(
-        &state.db,
-        &tenant.id,
-        &archive.to_string_lossy(),
-        size as i64,
-        &reason,
-    )
-    .await?;
-
-    if state.live().offsite().is_some() {
-        pro_db::jobs::enqueue(&state.db, "copy_backup", Some(&tenant.id), serde_json::json!({"backup_id": backup.id})).await?;
-    }
-
-    tracing::info!(
-        tenant = %tenant.slug,
-        "backed up {} to {}",
-        pro_core::plans::bytes_display(size as i64),
-        archive.display()
-    );
-
-    // Keep the last few. Unbounded backups fill a disk, and the oldest copy of
-    // a site is rarely the one anybody wants.
-    prune_backups(state, &tenant.id, 5).await;
-    Ok(())
+    let tenant = tenant_of(state, job).await?;
+    let reason = job.payload["reason"].as_str().unwrap_or("auto");
+    crate::restores::make(state, &tenant, reason).await.map(|_| ())
 }
 
-async fn prune_backups(state: &AppState, tenant_id: &str, keep: i64) {
-    let old = match pro_db::backups::take_pruned(&state.db, tenant_id, keep).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!("could not list old backups: {e}");
-            return;
-        }
-    };
-
-    for (id, path) in old {
-        let _ = tokio::fs::remove_file(&path).await;
-        // The one with a copy elsewhere can still be restored from there.
-        let away = pro_db::backups::get(&state.db, &id).await.is_ok_and(|b| b.is_away());
-        let _ = if away {
-            pro_db::backups::forget_local(&state.db, &id).await
-        } else {
-            pro_db::backups::remove(&state.db, &id).await
-        };
-    }
+async fn tenant_of(state: &AppState, job: &pro_db::jobs::Job) -> Result<pro_core::Tenant> {
+    let id = job.tenant_id.as_deref().ok_or_else(|| pro_core::ProError::BadRequest("the job names no site".into()))?;
+    pro_db::tenants::get(&state.db, id).await
 }
 
 async fn delete_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
@@ -335,9 +259,14 @@ async fn delete_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
         return Ok(());
     }
 
+    crate::staging::remove(state, &tenant.id).await?;
     pro_provision::delete_site_files(&state.config, &state.supervisor, &tenant).await?;
     pro_db::tenants::mark_deleted(&state.db, &tenant.id).await?;
-    if tenant.is_own() {
+    // Another site may get this address one day, and must not find these.
+    crate::logs::remove(state, &tenant.slug).await;
+    pro_db::toolbox::forget(&state.db, &tenant.id).await?;
+    state.tools.rules.forget(&tenant.id);
+    if tenant.is_own() || tenant.is_staging() || crate::building::never_finished(&tenant) {
         pro_db::tenants::release_names(&state.db, &tenant.id).await?;
     }
     let _ = tokio::fs::remove_file(pro_provision::build::clean_copy(&state.config, &tenant.id)).await;
@@ -694,24 +623,26 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
         }
     }
 
-    // ---- nightly backups --------------------------------------------------
-    for tenant in &active {
+    // ---- backups, as often as each plan says -------------------------------
+    // A staging copy has nothing in it that its site has not.
+    for tenant in active.iter().filter(|t| !t.is_staging()) {
+        let every = state.live().plan_for(tenant).map(|p| p.backup_every()).unwrap_or(24);
         let last = pro_db::backups::last_backup_at(&state.db, &tenant.id).await?;
-
+        // Rounded down to the hour this pass runs at, or “every 24 hours”
+        // would slip an hour each day.
         let due = last
             .and_then(|at| pro_core::parse_iso(&at))
-            .map(|at| chrono::Utc::now().signed_duration_since(at).num_hours() >= 24)
+            .map(|at| chrono::Utc::now().signed_duration_since(at).num_minutes() >= every * 60 - 30)
             .unwrap_or(true);
         if due {
-            pro_db::jobs::enqueue_unique(
-                &state.db,
-                "backup_tenant",
-                Some(&tenant.id),
-                serde_json::json!({"reason": "auto"}),
-            )
-            .await?;
+            pro_db::jobs::enqueue_unique(&state.db, "backup_tenant", Some(&tenant.id), serde_json::json!({"reason": "auto"})).await?;
         }
     }
+
+    // ---- what nobody needs any more --------------------------------------
+    crate::building::forget_uploads(state).await;
+    let (tools, logs) = (state.tools.clone(), state.config.log_dir());
+    let _ = tokio::task::spawn_blocking(move || tools.visits.forget_old(&logs)).await;
 
     // ---- purges ----------------------------------------------------------
     //
@@ -723,6 +654,7 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
     let _ = pro_db::audit::purge_webhooks(&state.db, 60).await;
     let _ = pro_db::usage::purge(&state.db, 400).await;
     let _ = pro_db::metrics::purge(&state.db).await;
+    let _ = pro_db::toolbox::purge(&state.db).await;
     let _ = pro_db::subscribers::purge_emails(&state.db, 400).await;
     let _ = pro_db::alerts::purge(&state.db, 90).await;
     let _ = pro_db::audit::purge(&state.db, 400).await;

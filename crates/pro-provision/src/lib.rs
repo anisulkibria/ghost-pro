@@ -33,6 +33,7 @@ pub mod config_file;
 pub mod click;
 pub mod library;
 mod lifecycle;
+pub mod putback;
 pub mod storage;
 pub mod offsite;
 pub mod tenant_db;

@@ -39,6 +39,7 @@ fn map(row: &AnyRow) -> Tenant {
         support_until: row.get("support_until"),
         next_wake_at: row.get("next_wake_at"),
         storage_warned: row.get("storage_warned"),
+        staging_of: row.get("staging_of"),
         notes: row.get("notes"),
     }
 }
@@ -47,7 +48,7 @@ const COLS: &str = "id, slug, name, account_id, plan_slug, status, port, period_
                     created_at, updated_at, last_request_at, suspended_at, suspended_reason, \
                     delete_after, storage_bytes, notes, next_wake_at, storage_warned, \
                     billing_mode, purpose, complimentary_until, always_on, noindex, labels, theme, \
-                    setup, reset_at, support_until";
+                    setup, reset_at, support_until, staging_of";
 
 /// Create a tenant row, allocating its port.
 ///
@@ -155,10 +156,11 @@ pub async fn find_by_slug(pool: &Db, slug: &str) -> Result<Option<Tenant>> {
     Ok(row.as_ref().map(map))
 }
 
-/// Every tenant belonging to one customer, newest first.
+/// Every tenant belonging to one customer, newest first. Staging copies are
+/// not among them: they belong to a site, not to a person.
 pub async fn list_for_account(pool: &Db, account_id: &str) -> Result<Vec<Tenant>> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLS} FROM tenants WHERE account_id = ? AND status != 'deleted' \
+        "SELECT {COLS} FROM tenants WHERE account_id = ? AND status != 'deleted' AND staging_of IS NULL \
          ORDER BY created_at DESC"
     ))
     .bind(account_id)
@@ -193,8 +195,8 @@ pub async fn list(
 pub async fn find(pool: &Db, filter: Filter<'_>, limit: i64, offset: i64) -> Result<Vec<Tenant>> {
     let mut sql = format!("SELECT {COLS} FROM tenants WHERE 1=1");
     match filter.own {
-        Some(true) => sql.push_str(" AND billing_mode = 'internal'"),
-        Some(false) => sql.push_str(" AND billing_mode <> 'internal'"),
+        Some(true) => sql.push_str(" AND billing_mode = 'internal' AND staging_of IS NULL"),
+        Some(false) => sql.push_str(" AND billing_mode <> 'internal' AND staging_of IS NULL"),
         None => {}
     }
     let mut binds: Vec<String> = Vec::new();
@@ -221,10 +223,50 @@ pub async fn find(pool: &Db, filter: Filter<'_>, limit: i64, offset: i64) -> Res
 
 /// How many customers' sites are in each state.
 pub async fn customers_by_status(pool: &Db) -> Result<Vec<(String, i64)>> {
-    sqlx::query_as("SELECT status, COUNT(*) FROM tenants WHERE billing_mode <> 'internal' GROUP BY status")
+    sqlx::query_as("SELECT status, COUNT(*) FROM tenants WHERE billing_mode <> 'internal' AND staging_of IS NULL GROUP BY status")
         .fetch_all(pool)
         .await
         .db_err()
+}
+
+/// The staging copy of a site, if it has one.
+pub async fn staging_of(pool: &Db, id: &str) -> Result<Option<Tenant>> {
+    let row = sqlx::query(&format!("SELECT {COLS} FROM tenants WHERE staging_of = ? AND status <> 'deleted' ORDER BY created_at DESC LIMIT 1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .db_err()?;
+    Ok(row.as_ref().map(map))
+}
+
+/// Make a new site the staging copy of another. Nobody pays for it.
+pub async fn make_staging(pool: &Db, id: &str, of: &Tenant, setup: &str) -> Result<()> {
+    let mode = if of.is_own() { BillingMode::Internal } else { BillingMode::Complimentary };
+    sqlx::query("UPDATE tenants SET staging_of = ?, billing_mode = ?, noindex = 1, theme = ?, setup = ?, updated_at = ? WHERE id = ?")
+        .bind(&of.id)
+        .bind(mode.as_str())
+        .bind(&of.theme)
+        .bind(setup)
+        .bind(now_iso())
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
+}
+
+pub async fn set_theme(pool: &Db, id: &str, theme: &str) -> Result<()> {
+    sqlx::query("UPDATE tenants SET theme = ? WHERE id = ?").bind(theme).bind(id).execute(pool).await.db_err()?;
+    Ok(())
+}
+
+/// Keep the theme a site says it wears, when that is another one than noted.
+/// A demo keeps its own: it is what the demo is of.
+pub async fn set_theme_if_known(pool: &Db, tenant: &Tenant, theme: &str) -> Result<()> {
+    if theme.is_empty() || theme == tenant.theme || tenant.is_demo() {
+        return Ok(());
+    }
+    set_theme(pool, &tenant.id, theme).await
 }
 
 /// What makes a site the owner's own.
@@ -611,7 +653,7 @@ pub async fn rename(pool: &Db, id: &str, name: &str) -> Result<()> {
 /// site allowance.
 pub async fn count_for_account(pool: &Db, account_id: &str) -> Result<i64> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tenants WHERE account_id = ? AND status != 'deleted'",
+        "SELECT COUNT(*) FROM tenants WHERE account_id = ? AND status != 'deleted' AND staging_of IS NULL",
     )
     .bind(account_id)
     .fetch_one(pool)

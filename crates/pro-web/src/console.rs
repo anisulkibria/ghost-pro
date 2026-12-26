@@ -667,63 +667,6 @@ pub async fn stop(
     }.await)
 }
 
-/// The console's backups card: every kept archive, downloadable, and — for
-/// an operator — the button that resurrects a site from one.
-///
-/// Restore is offered on every row, including for live sites, because the
-/// check that matters (no site directory) belongs to the restore itself,
-/// where it cannot be raced out of date by a page rendered minutes ago.
-pub(crate) async fn backups_section(state: &AppState, tenant: &pro_core::Tenant) -> Result<String> {
-    let backups = pro_db::backups::list_for_tenant(&state.db, &tenant.id, 30).await?;
-
-    let rows = if backups.is_empty() {
-        view::empty_row(5, "No backups yet.")
-    } else {
-        backups
-            .iter()
-            .map(|b| {
-                format!(
-                    r#"<tr><td>{when}</td><td class="num">{size}</td><td>{reason}</td><td>{kept}</td>
-<td class="end"><a class="btn tonal small" href="/owner/sites/{tenant}/backups/{id}">{dl} Download</a>
-{restore}</td></tr>"#,
-                    when = esc(&view::when(Some(&b.created_at))),
-                    size = esc(&pro_core::plans::bytes_display(b.size_bytes)),
-                    reason = esc(pro_db::backups::reason_label(&b.reason)),
-                    kept = kept(b),
-                    tenant = attr(&tenant.id),
-                    id = attr(&b.id),
-                    dl = view::svg("download"),
-                    restore = view::action_button(
-                        &format!("/owner/sites/{}/backups/{}/restore", tenant.id, b.id),
-                        "Restore",
-                        "text small",
-                        Some(&format!(
-                            "Restore from the archive taken {}?|This only runs if the site \
-                             currently has no files — a live site is never overwritten.",
-                            view::when(Some(&b.created_at))
-                        ))
-                    ),
-                )
-            })
-            .collect()
-    };
-
-    Ok(format!(
-        "{table}",
-        table = view::table(&["Taken", "num:Size", "Type", "Kept", "end:"], &rows),
-    ))
-}
-
-/// Where a backup is, in words.
-fn kept(b: &pro_db::backups::Backup) -> String {
-    match (b.is_here(), b.is_away(), &b.remote_error) {
-        (true, true, _) => "Here and away".into(),
-        (false, true, _) => "Away only".into(),
-        (true, false, Some(e)) => format!(r#"Here only<span class="sub">{}</span>"#, esc(e)),
-        _ => "Here only".into(),
-    }
-}
-
 pub async fn backup(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -764,53 +707,6 @@ pub async fn download_backup(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("{}.zip", tenant.slug));
         Ok(reply::download(&filename, file).await)
-    }.await)
-}
-
-/// Restore a site from one of its archives.
-///
-/// Operator-initiated on purpose. Restoring replaces whatever the site's
-/// directory holds, so it is queued for the worker rather than run in the
-/// request, and the restore itself refuses to run while the directory still
-/// exists — the operator is told the constraint rather than the platform
-/// silently merging a live site with an old archive.
-pub async fn restore_backup(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((id, backup_id)): Path<(String, String)>,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    let back = format!("/owner/sites/{id}/backups");
-    reply::or_redirect(&back, &chrome, async {
-        auth::require_same_origin(&headers, &state.config.host())?;
-        auth::staff_with(&state, &headers, StaffRole::Admin).await?;
-        let tenant = pro_db::tenants::get(&state.db, &id).await?;
-
-        let backup = pro_db::backups::get(&state.db, &backup_id).await?;
-        if backup.tenant_id != tenant.id {
-            return Err(ProError::BadRequest("That archive belongs to a different site.".into()));
-        }
-
-        pro_db::jobs::enqueue_unique(
-            &state.db,
-            "restore_tenant",
-            Some(&tenant.id),
-            serde_json::json!({"backup_id": backup.id}),
-        )
-        .await?;
-        pro_db::audit::record(
-            &state.db,
-            "console",
-            "tenant.restore_scheduled",
-            Some(&tenant.id),
-            Some(&tenant.account_id),
-            serde_json::json!({"backup": backup.id}),
-        )
-        .await;
-        Ok(redirect_with(
-            &back,
-            Flash::ok("Restore queued. It only runs if the site has no files — a live site is never overwritten."),
-        ))
     }.await)
 }
 
@@ -1504,7 +1400,7 @@ async fn plans_inner(
     let mut body = view::page_head(
         "Plans",
         &format!(
-            "Monthly email allowances and payment product IDs. {}",
+            "Email allowances, backups and payment product ids. {}",
             match active.as_str() {
                 "none" => "No provider is selected, so nothing is being charged.".to_string(),
                 other => format!(
@@ -1596,7 +1492,10 @@ async fn plans_inner(
             interval = esc(&plan.interval),
             slug = esc(&plan.slug),
             status = status,
-            fields = format!(r#"<div>{email}<p class="hint">Newsletter recipients and transactional emails per month, including on yearly billing. 0 stops sending when auto-stop is enabled.</p></div>{fields}"#,
+            fields = format!(r#"<div>{email}<p class="hint">Newsletter recipients and transactional emails per month, including on yearly billing. 0 stops sending when auto-stop is enabled.</p></div>
+<div>{hours}</div><div>{kept}<p class="hint">Older ones are removed. Those made before a restore or an update are kept apart from these.</p></div>{fields}"#,
+                hours=view::select(&format!("hours.{}",plan.slug),"Backups",&backup_options(plan.backup_every()),None,!is_owner),
+                kept=view::field_full(&format!("kept.{}",plan.slug),"Backups kept","number",&plan.backups_to_keep().to_string(),None,&format!(r#" min="1" max="90" step="1"{}"#,view::flag("disabled",!is_owner))),
                 email=view::field_full(&format!("emails.{}",plan.slug),"Monthly email allowance","number",&plan.email_allowance().to_string(),None,&format!(r#" min="0" max="1000000000" step="1"{}"#,view::flag("disabled",!is_owner)))),
         ));
     }
@@ -1661,6 +1560,15 @@ async fn plans_inner(
         Flash::from_query(query).as_ref(),
         &body,
     ))
+}
+
+fn backup_options(now: i64) -> String {
+    let mut every = vec![(6, "Every 6 hours"), (12, "Twice a day"), (24, "Every day"), (72, "Every 3 days"), (168, "Every week")];
+    let other = format!("Every {now} hours");
+    if !every.iter().any(|(h, _)| *h == now) {
+        every.push((now, &other));
+    }
+    every.iter().map(|(h, l)| format!(r#"<option value="{h}"{}>{l}</option>"#, view::flag("selected", *h == now))).collect()
 }
 
 /// Which events each provider has to be told to send.
@@ -1762,6 +1670,17 @@ async fn save_plans_inner(
             email_limits.insert(slug.to_string(),serde_json::json!(amount));
         }
     }
+    let mut backup_rules = serde_json::Map::new();
+    for plan in live.plans() {
+        let number = |field: &str, now: i64, least: i64, most: i64| match submitted.get(&format!("{field}.{}", plan.slug)) {
+            None => Ok(now),
+            Some(v) => v.trim().parse::<i64>().ok().filter(|n| (least..=most).contains(n))
+                .ok_or_else(|| ProError::BadRequest(format!("The number of backups of {} is from {least} to {most}.", plan.name))),
+        };
+        let (hours, kept) = (number("hours", plan.backup_every(), 1, 168)?, number("kept", plan.backups_to_keep(), 1, 90)?);
+        touched += usize::from(hours != plan.backup_every()) + usize::from(kept != plan.backups_to_keep());
+        backup_rules.insert(plan.slug.clone(), serde_json::json!({"hours": hours, "kept": kept}));
+    }
     for (field, value) in &submitted {
         let Some(rest) = field.strip_prefix("id.") else { continue };
         // `id.<plan>.<provider>` — split from the right, because a plan slug
@@ -1802,7 +1721,8 @@ async fn save_plans_inner(
         .save(
             &state.db,
             &[("billing.priceIds".to_string(), Some(serde_json::Value::Object(map))),
-              ("billing.emailLimits".to_string(), Some(serde_json::Value::Object(email_limits)))],
+              ("billing.emailLimits".to_string(), Some(serde_json::Value::Object(email_limits))),
+              ("billing.backupRules".to_string(), Some(serde_json::Value::Object(backup_rules)))],
             member.role,
             &format!("staff:{}", member.id),
         )

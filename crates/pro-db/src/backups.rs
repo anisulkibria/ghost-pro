@@ -45,8 +45,12 @@ const COLS: &str =
 pub fn reason_label(reason: &str) -> &'static str {
     match reason {
         "manual" => "Manual",
-        "auto" => "Nightly",
+        "auto" => "Automatic",
         "pre_delete" => "Before deletion",
+        "pre_restore" => "Before a restore",
+        "pre_push" => "Before staging went live",
+        "pre_update" => "Before an update",
+        "export" => "To take away",
         _ => "Backup",
     }
 }
@@ -127,6 +131,11 @@ pub async fn last_per_site(pool: &Db) -> Result<std::collections::HashMap<String
     Ok(rows.into_iter().collect())
 }
 
+/// The ones made by themselves just before something changes. Counted apart
+/// from the nightly ones, or three restores in an afternoon would push out a
+/// week of backups.
+const SAFETY: &str = "('pre_restore', 'pre_push', 'pre_update', 'export')";
+
 /// Drop the rows past `keep`, returning their `(id, path)` so the caller can
 /// remove the files. The caller deletes the file *and* the row, or neither —
 /// a row for a deleted file is a download that 404s; a file with no row is
@@ -135,14 +144,16 @@ pub async fn take_pruned(
     pool: &Db,
     tenant_id: &str,
     keep: i64,
+    safety: bool,
 ) -> Result<Vec<(String, String)>> {
     // Ordered exactly as `list_for_tenant`, so "the rows past `keep`" means
     // the same thing in both — see the note there about the `id` tiebreak.
     // `skip_first` is "every row after the offset", which SQLite spells with a
     // negative limit and MySQL refuses.
     sqlx::query_as(&format!(
-        "SELECT id, path FROM backups WHERE tenant_id = ? AND path <> '' \
+        "SELECT id, path FROM backups WHERE tenant_id = ? AND path <> '' AND reason {} {SAFETY} \
          ORDER BY created_at DESC, id DESC {}",
+        if safety { "IN" } else { "NOT IN" },
         crate::dialect::skip_first()
     ))
     .bind(tenant_id)
@@ -312,6 +323,66 @@ pub async fn remove(pool: &Db, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A backup that was put back over its site, or a staging copy that went live.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Restore {
+    pub id: String,
+    pub tenant_id: String,
+    pub backup_id: String,
+    pub safety_id: Option<String>,
+    pub what: String,
+    pub kind: String,
+    pub status: String,
+    pub problem: String,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+}
+
+const RESTORE: &str = "id, tenant_id, backup_id, safety_id, what, kind, status, problem, created_at, finished_at";
+
+pub async fn begin_restore(pool: &Db, tenant_id: &str, backup_id: &str, what: &str, kind: &str) -> Result<String> {
+    let id = pro_core::ids::object_id();
+    db(sqlx::query("INSERT INTO restores (id, tenant_id, backup_id, what, kind, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(&id)
+        .bind(tenant_id)
+        .bind(backup_id)
+        .bind(what)
+        .bind(kind)
+        .bind(pro_core::now_iso())
+        .execute(pool)
+        .await)?;
+    Ok(id)
+}
+
+pub async fn set_safety(pool: &Db, id: &str, safety_id: &str) -> Result<()> {
+    db(sqlx::query("UPDATE restores SET safety_id = ? WHERE id = ?").bind(safety_id).bind(id).execute(pool).await)?;
+    Ok(())
+}
+
+pub async fn finish_restore(pool: &Db, id: &str, problem: Option<&str>) -> Result<()> {
+    db(sqlx::query("UPDATE restores SET status = ?, problem = ?, finished_at = ? WHERE id = ?")
+        .bind(if problem.is_some() { "failed" } else { "done" })
+        .bind(problem.unwrap_or("").chars().take(900).collect::<String>())
+        .bind(pro_core::now_iso())
+        .bind(id)
+        .execute(pool)
+        .await)?;
+    Ok(())
+}
+
+pub async fn get_restore(pool: &Db, id: &str) -> Result<Restore> {
+    db(sqlx::query_as(&format!("SELECT {RESTORE} FROM restores WHERE id = ?")).bind(id).fetch_optional(pool).await)?
+        .ok_or_else(|| ProError::NotFound("No such restore.".into()))
+}
+
+/// The last one, for the site's Backups tab.
+pub async fn last_restore(pool: &Db, tenant_id: &str) -> Result<Option<Restore>> {
+    db(sqlx::query_as(&format!("SELECT {RESTORE} FROM restores WHERE tenant_id = ? ORDER BY created_at DESC, id DESC LIMIT 1"))
+        .bind(tenant_id)
+        .fetch_optional(pool)
+        .await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,7 +447,7 @@ mod tests {
             seed(&pool, "t1", "auto", &format!("2026-01-0{day}T00:00:00Z")).await;
         }
 
-        let pruned = take_pruned(&pool, "t1", 5).await.unwrap();
+        let pruned = take_pruned(&pool, "t1", 5, false).await.unwrap();
         assert_eq!(pruned.len(), 1, "only the oldest falls out");
         assert!(pruned[0].1.ends_with("2026-01-01T00:00:00Z.zip"), "the oldest");
 
@@ -419,7 +490,7 @@ mod tests {
 
         // Once only the copy is left it is not pruned again as a local file.
         forget_local(&pool, &old.id).await.unwrap();
-        assert_eq!(take_pruned(&pool, "t1", 0).await.unwrap().len(), 1);
+        assert_eq!(take_pruned(&pool, "t1", 0, false).await.unwrap().len(), 1);
         assert!(!get(&pool, &old.id).await.unwrap().is_here());
     }
 

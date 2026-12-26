@@ -27,6 +27,7 @@ use pro_core::{ProError, Result};
 pub mod access;
 pub mod alerts;
 pub mod auth;
+pub mod building;
 pub mod charts;
 pub mod certificates;
 pub mod client_ip;
@@ -34,10 +35,14 @@ pub mod console;
 pub mod updates;
 pub mod usage;
 pub mod dashboard;
+pub mod database;
 pub mod demos;
 pub mod dashboard_billing;
 pub mod dns_providers;
 pub mod domains;
+pub mod health;
+pub mod here;
+pub mod logs;
 pub mod offsite;
 pub mod metering;
 pub mod own;
@@ -45,8 +50,12 @@ pub mod owner_site;
 pub mod public;
 pub mod reply;
 pub mod resources;
+pub mod restores;
+pub mod rules;
 pub mod site;
+pub mod site_themes;
 pub mod sleep;
+pub mod staging;
 pub mod state;
 pub mod subscribers;
 pub mod throttle;
@@ -72,7 +81,9 @@ pub fn platform_router(state: AppState) -> Router {
 /// host-gate middleware *and* the fallback before the state goes on — axum
 /// takes a `Router<S>` for those and a `Router<()>` afterwards.
 fn platform_routes() -> Router<AppState> {
-    Router::new()
+    tools("/dashboard/sites/{id}")
+        .merge(tools("/owner/sites/{id}"))
+        .route("/dashboard/sites/{id}/backups/{backup_id}/restore", get(restores::form).post(restores::restore))
         .route("/console", axum::routing::any(legacy_console))
         .route("/console/", axum::routing::any(legacy_console))
         .route("/console/{*path}", axum::routing::any(legacy_console))
@@ -107,6 +118,13 @@ fn platform_routes() -> Router<AppState> {
         .route("/dashboard/sites/{id}/measure", post(resources::customer_measure))
         .route("/dashboard/sites/{id}/backups", get(dashboard::site_backups))
         .route("/dashboard/sites/{id}/settings", get(dashboard::site_settings))
+        .route("/dashboard/upload", post(building::upload).layer(axum::extract::DefaultBodyLimit::disable()))
+        .route("/dashboard/themes/{slug}/shot", get(demos::shot))
+        .route("/dashboard/sites/{id}/staging", get(dashboard::site_staging))
+        .route("/dashboard/sites/{id}/themes", get(dashboard::site_themes))
+        .route("/dashboard/sites/{id}/logs", get(dashboard::site_logs))
+        .route("/dashboard/sites/{id}/schedule", get(dashboard::site_schedule))
+        .route("/dashboard/sites/{id}/discard", post(building::discard))
         .route("/dashboard/sites/{id}/open", get(access::customer_open))
         .route("/dashboard/sites/{id}/support", post(access::customer_support))
         .route("/dashboard/sites/{id}/restart", post(dashboard::restart_site))
@@ -199,7 +217,6 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/sites/{id}/activity", get(owner_site::activity))
         .route("/owner/sites/{id}/open", get(access::owner_open))
         .route("/owner/sites/{id}/hand-over", post(access::hand_over))
-        .route("/owner/sites/{id}/build", post(own::rebuild_failed))
         .route("/owner/sites/{id}/reset", post(own::reset))
         .route("/owner/sites/{id}/rebuild", post(own::rebuild))
         .route("/owner/sites/{id}/options", post(own::options))
@@ -219,7 +236,18 @@ fn platform_routes() -> Router<AppState> {
         )
         .route(
             "/owner/sites/{id}/backups/{backup_id}/restore",
-            post(console::restore_backup),
+            get(restores::form).post(restores::restore),
+        )
+        .route("/owner/sites/{id}/staging", get(owner_site::staging))
+        .route("/owner/sites/{id}/themes", get(owner_site::themes))
+        .route("/owner/sites/{id}/logs", get(owner_site::logs))
+        .route("/owner/sites/{id}/schedule", get(owner_site::schedule))
+        .route("/owner/sites/{id}/discard", post(building::discard))
+        .route("/owner/sites/{id}/database", get(database::page))
+        .route("/owner/sites/{id}/database/{table}", get(database::table).post(database::door))
+        .route(
+            "/owner/mine/upload",
+            get(building::owner_upload_form).post(building::upload).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(
             "/owner/webhooks/{provider}/{event_id}/replay",
@@ -278,6 +306,28 @@ fn platform_routes() -> Router<AppState> {
         // *is* the signature, which is why `pro_billing::signature` fails
         // closed when a secret is missing.
         .route("/webhooks/{provider}", post(webhooks::receive))
+}
+
+/// The tools on a site's page that are the same in both dashboards. The
+/// address says which one it is, see [`here::Side`].
+fn tools(site: &str) -> Router<AppState> {
+    let at = |rest: &str| format!("{site}{rest}");
+    Router::new()
+        .route(&at("/build"), post(building::again))
+        .route(&at("/export"), post(restores::export))
+        .route(&at("/backups/undo/{restore}"), post(restores::undo))
+        .route(&at("/staging/log"), get(staging::log))
+        .route(&at("/staging/{what}"), post(staging::act))
+        .route(
+            &at("/themes/upload"),
+            post(site_themes::upload).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(&at("/themes/{what}"), post(site_themes::act))
+        .route(&at("/logs/download"), get(logs::download))
+        .route(&at("/health"), post(health::check_now))
+        .route(&at("/security"), get(rules::page))
+        .route(&at("/security/{what}"), post(rules::change))
+        .route(&at("/look"), get(rules::look))
 }
 
 /// Preserve bookmarks and in-flight forms while all generated links use /owner.
@@ -426,7 +476,7 @@ async fn serve_tenant(
 ) -> Result<Response> {
     // The platform's own way into a site. It needs a secret as well, but
     // there is no reason for it to be reachable from outside at all.
-    if request.uri().path().starts_with(site::PRIVATE_PREFIX) {
+    if request.uri().path().starts_with(site::PRIVATE_PREFIX) && request.uri().path() != rules::UNLOCK {
         return Err(ProError::NotFound("No such page.".into()));
     }
     let route = state.hosts.resolve(&state.db, host).await;
@@ -456,7 +506,36 @@ async fn serve_tenant(
         return Ok(redirect);
     }
 
-    let answer = tenant_answer(state, target.tenant, host, client, request).await;
+    // A staging copy is only there while its site is.
+    if let Some(parent) = &target.tenant.staging_of {
+        let up = pro_db::tenants::get(&state.db, parent).await.is_ok_and(|p| p.status == pro_core::TenantStatus::Active);
+        if !up {
+            return Err(ProError::NotFound("No site is configured here.".into()));
+        }
+    }
+
+    let ip = pro_proxy::client_ip(request.headers(), client.0, state.config.ssl.behind_proxy);
+    let agent = request.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let only_path = request.uri().path().to_string();
+    let slug = target.tenant.slug.clone();
+    let started = std::time::Instant::now();
+    // Before waking anything as well: somebody who is blocked, or sees the
+    // maintenance page, does not start the site.
+    let answer = match rules::guard(state, &target.tenant, ip, request).await {
+        Ok(request) => tenant_answer(state, target.tenant, host, client, request).await,
+        Err(instead) => Ok(instead),
+    };
+    state.tools.visits.note(&slug, logs::Visit {
+        ip,
+        method: method.as_str(),
+        path: &only_path,
+        agent: &agent,
+        status: match &answer {
+            Ok(r) => r.status().as_u16(),
+            Err(e) => e.status(),
+        },
+        ms: started.elapsed().as_millis() as i64,
+    });
     if answer.is_err() {
         state.metering.site(&tenant_id, |s| {
             s.requests += 1;

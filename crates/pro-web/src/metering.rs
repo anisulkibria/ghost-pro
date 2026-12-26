@@ -196,6 +196,8 @@ pub async fn run(state: AppState) {
             return;
         };
         machine = back;
+        let (tools, logs) = (state.tools.clone(), state.config.log_dir());
+        let _ = tokio::task::spawn_blocking(move || tools.visits.write(&logs)).await;
         let secs = last.elapsed().as_secs_f64().round() as i64;
         last = Instant::now();
         for id in state.supervisor.take_crashes() {

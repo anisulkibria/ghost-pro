@@ -470,7 +470,7 @@ impl Supervisor {
             return Ok(());
         }
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it said nothing");
+        let last = said.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("note: ")).unwrap_or("it said nothing");
         Err(ProError::Unavailable(format!("`vuuut {}` failed: {}", args[0], plain(last))))
     }
 
@@ -612,6 +612,7 @@ mod tests {
             support_until: None,
             next_wake_at: None,
             storage_warned: 0,
+            staging_of: None,
         }
     }
 

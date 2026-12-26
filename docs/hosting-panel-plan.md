@@ -415,31 +415,68 @@ fill.
 
 ## Phase 3: The site toolbox
 
-- [ ] 3.1 **Logs:** the site log and a visitor log from the edge, live, with
+- [x] 3.1 **Logs:** the site log and a visitor log from the edge, live, with
   search, level filter and download.
-- [ ] 3.2 **Restore in place,** with a safety backup taken first so it can be
+- [x] 3.2 **Restore in place,** with a safety backup taken first so it can be
   undone. Restore everything, only the database or only the files. Restore
   into a new site.
-- [ ] 3.3 Backup schedule and retention per plan; always kept before an
+- [x] 3.3 Backup schedule and retention per plan; always kept before an
   update, a restore or a staging push.
-- [ ] 3.4 **Staging:** copy a site to a private address with email sending and
+- [x] 3.4 **Staging:** copy a site to a private address with email sending and
   payments switched off, then push back files, theme, or everything. Warn
   when the live site has new members or orders since the copy.
-- [ ] 3.5 **Database, for the owner only:** `vuuut-db` built in, read-only,
+- [x] 3.5 **Database, for the owner only:** `vuuut-db` built in, read-only,
   opened with a short-lived pass for that one site instead of a password.
   Opening a customer's database is written to the audit log.
-- [ ] 3.6 **Themes tab:** install, switch and update themes from the library,
+- [x] 3.6 **Themes tab:** install, switch and update themes from the library,
   or upload a theme zip.
-- [ ] 3.7 **Schedule tab** from the CMS contract.
-- [ ] 3.8 Health checks per site: home page answers, certificate valid, DNS
+- [x] 3.7 **Schedule tab** from the CMS contract.
+- [x] 3.8 Health checks per site: home page answers, certificate valid, DNS
   right, mail records right, broken theme, slow pages. Uptime history.
-- [ ] 3.9 Maintenance mode, password wall, blocked addresses and redirects at
+- [x] 3.9 Maintenance mode, password wall, blocked addresses and redirects at
   the edge, working even while the site is stopped.
-- [ ] 3.10 **Bring a site in:** from Ghost, WordPress, Substack or a feed (the
+- [x] 3.10 **Bring a site in:** from Ghost, WordPress, Substack or a feed (the
   CMS importer already does this), from a Vuuut backup, or from another Vuuut
   host. Offered in the new-site steps, not hidden in the admin.
-- [ ] 3.11 Take a site out: a full archive that runs on a self-hosted Vuuut,
+- [x] 3.11 Take a site out: a full archive that runs on a self-hosted Vuuut,
   with the exact commands.
+
+**What changed while building it:**
+
+- One set of handlers serves both dashboards. The address says which one it is
+  (`pro_web::here`), and a subscriber's request goes through the same check of
+  who owns the site as everywhere else.
+- A staging copy is a site with `staging_of` set. It is in no list, is not
+  billed, has no page of its own (its site's Staging tab is the page), and asks
+  visitors for a password. The CMS itself refuses to send email, take payments,
+  call webhooks or post to social media while it is one.
+- Restores and staging pushes are one job (`put_back`). It makes a safety
+  backup, swaps the files, starts the site and swaps back if it does not come
+  up. Undo is a restore of the safety backup. Three safety backups are kept
+  apart from the scheduled ones.
+- The database page is written for the panel instead of building `vuuut-db` in:
+  that tool can write and has a box for SQL, and this one must not. Passwords,
+  keys and tokens are masked. It is for the owner role only.
+- Redirects, blocked addresses, the maintenance page and the password are held
+  in memory at the edge (`pro_web::rules`) and answered before the site is
+  started. Payment messages get past a closed door.
+- The visitor log keeps paths without what follows the `?`, for 30 days.
+- A new site can start with a theme and its demo, a site from Ghost, WordPress,
+  Substack or a feed, an uploaded Vuuut backup, or a copy. Those are built in
+  steps with a progress page; an empty site is still made at once.
+- An update now makes a backup of each site before restarting it, and leaves a
+  site alone when that backup fails.
+- Found on the way, all on MySQL: with its default settings a server refuses
+  the CMS's triggers, so no site could be made (`vuuut-pro doctor` and
+  `vuuut-pro db` now say what to run); current versions of `mysqldump` failed
+  for want of a right; and a dump could not be loaded again at all, because of
+  one trigger's semicolon and the name of the user who made it. Dumps are put
+  right when they are made and again when they are loaded.
+- Also found: red text buttons could not be read in dark mode, and the owner's
+  copy of a site was given the theme that was selected in the form.
+
+**Done when:** a subscriber can change a theme on a copy, put it live, undo it,
+and see in the log who visited meanwhile, without asking anybody.
 
 ## Phase 4: Isolation and updates
 
@@ -577,3 +614,10 @@ followed unless the user says otherwise.
   tested with the providers' message formats, not with a real provider. Reading
   processor and memory was tried on a Mac only; Linux is next at the live
   update. Not live. Next: phase 3.
+- 2026-12-26: phase 3 built and tested, on SQLite and MySQL, and gone through
+  in a browser on both, in both dashboards: staging, restores and their undo,
+  taking a site away and bringing it back from the file, a site from a real
+  feed, the maintenance page, the password and the database page. Bringing a
+  site from Ghost, WordPress and Substack was not tried against a real one from
+  here; the importer has its own tests in the CMS. It needs the CMS of the same
+  day. Not live. Next: phase 4.

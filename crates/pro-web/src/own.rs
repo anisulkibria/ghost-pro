@@ -13,7 +13,7 @@ use crate::auth;
 use crate::console::{shell, Tab};
 use crate::reply::{self, redirect_with};
 use crate::state::AppState;
-use crate::view::{self, attr, esc, BannerKind, Flash, PillKind};
+use crate::view::{self, attr, esc, Flash, PillKind};
 
 pub async fn themes(state: &AppState) -> Vec<Theme> {
     library::themes(&state.config, state.supervisor.binary()).await
@@ -276,25 +276,41 @@ pub async fn new_form(State(state): State<AppState>, headers: HeaderMap, Query(q
         let zone = state.config.subdomain_base.trim_matches('.').to_string();
         let demo_zone = live.demo_zone();
 
+        let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
+        let ready = |kind: &str, id: &str, line: String| format!(
+            r#"<label class="choice"><input type="radio" name="content" value="{kind}" checked><span><b>{}</b><span>{line}</span></span></label><input type="hidden" name="{kind}" value="{}">"#,
+            if kind == "upload" { "The backup you uploaded" } else { "A backup" }, attr(id)
+        );
+        let file = if !get("upload").is_empty() {
+            ready("upload", get("upload"), esc(&crate::building::inside_line(&crate::building::uploaded(&state, "house", get("upload")).await?)))
+        } else if !get("backup").is_empty() {
+            let b = pro_db::backups::get(&state.db, get("backup")).await?;
+            let of = pro_db::tenants::get(&state.db, &b.tenant_id).await?;
+            ready("backup", &b.id, format!("Of {}, made {}.", esc(&of.name), esc(&view::when(Some(&b.created_at)))))
+        } else {
+            String::new()
+        };
+
         let body = format!(
             r#"{head}
 <form method="post" action="/owner/mine/new" class="build">
 {s1}<div class="card padded"><div class="choices">{purposes}</div></div>
 {s2}<div class="card padded">{title}{slug}
 <p class="hint">The address becomes <code>name.{zone}</code>{demo_note}. You can add a domain of your own afterwards.</p></div>
-{s3}<div class="card padded"><div class="theme-grid">{gallery}</div></div>
+{s3}<div class="card padded"><div class="theme-grid">{gallery}</div><p class="hint">A copy or a backup keeps the theme it has.</p></div>
 {s4}<div class="card padded"><div class="choices">
-<label class="choice"><input type="radio" name="content" value="demo" checked><span><b>The theme's own demo</b><span>Pages, posts, products and settings, as in its screenshots.</span></span></label>
+<label class="choice"><input type="radio" name="content" value="demo"{demo_on}><span><b>The theme's own demo</b><span>Pages, posts, products and settings, as in its screenshots.</span></span></label>
 <label class="choice"><input type="radio" name="content" value="empty"><span><b>Empty</b><span>A clean Vuuut with nothing but the theme.</span></span></label>
-{copy}</div>
-<details class="more"><summary>Add sample content for apps</summary><div class="ticks">{samples}</div></details></div>
+{copy}{bring}{file}</div>
+<details class="more"><summary>Add sample content for apps</summary><div class="tick-list">{samples}</div></details></div>
 {s5}<div class="card padded">{owner_name}{owner_email}{password}
 <p class="hint">Leave the password empty for a random one. You can always open the admin from here without it.</p></div>
 {s6}<div class="card"><div class="rows settings">{always}{noindex}</div></div>
 <div class="card padded">{labels}</div>
 <button class="btn" type="submit">{rocket} Create site</button>
 </form>"#,
-            head = view::page_head("New site", "For your own use. No customer, no plan and no payment.", r#"<a class="btn text" href="/owner/mine">My sites</a>"#),
+            demo_on = view::flag("checked", file.is_empty()),
+            head = view::page_head("New site", "For your own use. No customer, no plan and no payment.", r#"<a class="btn text" href="/owner/mine/upload">Upload a backup</a>"#),
             s1 = view::section("What it is for"),
             s2 = view::section("Name and address"),
             s3 = view::section("Theme"),
@@ -309,6 +325,9 @@ pub async fn new_form(State(state): State<AppState>, headers: HeaderMap, Query(q
             copy = if copies.is_empty() { String::new() } else { format!(
                 r#"<label class="choice"><input type="radio" name="content" value="copy"><span><b>A copy of another site</b><span>Everything it has, at a new address.</span><span class="under">{}</span></span></label>"#,
                 view::select("copy_of", "Site to copy", &copies, None, false)) },
+            bring = format!(
+                r#"<label class="choice"><input type="radio" name="content" value="bring"><span><b>A website from somewhere else</b><span>Posts, pages, pictures and members from Ghost, WordPress, Substack or a feed.</span><span class="under">{}</span></span></label>"#,
+                crate::building::bring_fields()),
             owner_name = view::field("owner_name", "Name", "text", &member.name, None, true),
             owner_email = view::field("owner_email", "Email", "email", &member.email, None, true),
             password = view::field_full("owner_password", "Password", "password", "", None, r#" minlength="10" autocomplete="new-password""#),
@@ -340,6 +359,8 @@ pub struct Wanted {
     pub owner_name: String,
     pub owner_email: String,
     pub password: String,
+    /// For the website that is brought across.
+    pub key: String,
     pub always_on: bool,
     pub noindex: bool,
     pub labels: String,
@@ -353,16 +374,29 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: Str
         let pairs: Vec<(String, String)> = form_urlencoded::parse(body.as_bytes()).into_owned().collect();
         let one = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
         let has = |k: &str| pairs.iter().any(|(a, _)| a == k);
+        let mut key = String::new();
+        let content = match one("content").as_str() {
+            "demo" => Content::ThemeDemo,
+            "copy" => Content::CopyOf(one("copy_of")),
+            "bring" => {
+                let (content, its) = crate::building::brought(&crate::here::Fields::parse(&body))?;
+                key = its;
+                content
+            }
+            "upload" => {
+                crate::building::uploaded(&state, "house", &one("upload")).await?;
+                Content::Upload(format!("house-{}", one("upload")))
+            }
+            "backup" => Content::Backup(pro_db::backups::get(&state.db, &one("backup")).await?.id),
+            _ => Content::Empty,
+        };
         let wanted = Wanted {
+            key,
             title: one("title"),
             slug: one("slug").to_lowercase(),
             purpose: Purpose::parse(&one("purpose")),
             theme: one("theme"),
-            content: match one("content").as_str() {
-                "demo" => Content::ThemeDemo,
-                "copy" => Content::CopyOf(one("copy_of")),
-                _ => Content::Empty,
-            },
+            content,
             samples: pairs.iter().filter(|(k, _)| k == "sample").map(|(_, v)| v.clone()).collect(),
             owner_name: one("owner_name"),
             owner_email: one("owner_email"),
@@ -382,14 +416,15 @@ pub async fn start(state: &AppState, w: Wanted, actor: &str) -> Result<Tenant> {
     if w.title.is_empty() {
         return Err(ProError::BadRequest("Give the site a name.".into()));
     }
-    let copying = matches!(w.content, Content::CopyOf(_));
+    // It comes with its own people, theme and settings.
+    let copying = w.content.is_whole_site();
     if let Content::CopyOf(id) = &w.content {
         let source = pro_db::tenants::get(&state.db, id).await?;
         if !source.is_own() {
             return Err(ProError::BadRequest("Only your own sites can be copied here.".into()));
         }
     }
-    let theme = if copying && w.theme.is_empty() {
+    let theme = if copying {
         None
     } else {
         Some(library::theme(&state.config, state.supervisor.binary(), &w.theme).await?)
@@ -444,6 +479,7 @@ pub async fn start(state: &AppState, w: Wanted, actor: &str) -> Result<Tenant> {
         let password = if w.password.is_empty() { pro_core::ids::secret_token() } else { w.password };
         setup.seal_password(&state.config, &tenant.id, &password)?;
     }
+    setup.seal_key(&state.config, &tenant.id, &w.key)?;
     pro_db::tenants::make_own(&state.db, &tenant.id, Own {
         purpose,
         theme: theme.as_ref().map(|t| t.slug.as_str()).unwrap_or(""),
@@ -472,41 +508,6 @@ pub async fn free_slug(state: &AppState, slug: &str) -> Result<String> {
     Ok(found)
 }
 
-/// How the building is going, for the site's page. Refreshes itself while
-/// there is something to wait for.
-pub fn progress(tenant: &Tenant) -> String {
-    let setup = Setup::of(tenant);
-    let failed = tenant.status == TenantStatus::Failed;
-    if !failed && tenant.status != TenantStatus::Provisioning {
-        return String::new();
-    }
-    let steps: String = setup
-        .steps()
-        .map(|(key, label)| {
-            let (icon, tint, detail) = if setup.is_done(key) {
-                ("check", "green", "Done".to_string())
-            } else if setup.now == *key && failed {
-                ("warn", "red", setup.error.clone())
-            } else if setup.now == *key {
-                ("clock", "amber", "Working on it".to_string())
-            } else {
-                ("clock", "slate", String::new())
-            };
-            view::row(icon, tint, label, &esc(&detail), "")
-        })
-        .collect();
-    let head = if failed {
-        view::banner(BannerKind::Error, &format!(
-            "<strong>Building stopped.</strong> Trying again carries on from the step that failed. {}",
-            view::action_button(&format!("/owner/sites/{}/build", tenant.id), "Try again", "small", None)
-        ))
-    } else {
-        // To the plain address, so that the message above does not stay on.
-        format!(r#"<meta http-equiv="refresh" content="3;url=/owner/sites/{}">"#, attr(&tenant.id))
-    };
-    format!("{head}{}{}", view::section(if failed { "What happened" } else { "Building the site" }), view::rows(&steps))
-}
-
 // ---------------------------------------------------------------------------
 // What the buttons on a site's page do
 // ---------------------------------------------------------------------------
@@ -519,20 +520,6 @@ async fn own_site(state: &AppState, headers: &HeaderMap, id: &str) -> Result<(Te
         return Err(ProError::BadRequest("This is a customer's site.".into()));
     }
     Ok((tenant, format!("staff:{}", member.id)))
-}
-
-pub async fn rebuild_failed(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    let back = format!("/owner/sites/{id}");
-    let chrome = state.chrome(&headers);
-    reply::or_redirect(&back, &chrome, async {
-        let (tenant, _) = own_site(&state, &headers, &id).await?;
-        if tenant.status != TenantStatus::Failed {
-            return Err(ProError::BadRequest("This site is not waiting to be built.".into()));
-        }
-        pro_db::tenants::set_status(&state.db, &tenant.id, TenantStatus::Provisioning).await?;
-        pro_db::jobs::enqueue_unique(&state.db, "build_site", Some(&tenant.id), serde_json::json!({})).await?;
-        Ok(redirect_with(&back, Flash::ok("Trying again.")))
-    }.await)
 }
 
 pub async fn reset(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {

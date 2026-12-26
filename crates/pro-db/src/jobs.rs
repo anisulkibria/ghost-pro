@@ -120,6 +120,19 @@ pub async fn enqueue_unique(
     enqueue(pool, kind, tenant_id, payload).await.map(Some)
 }
 
+/// Whether a job of this kind is waiting or running for a site.
+pub async fn is_queued(pool: &Db, kind: &str, tenant_id: &str) -> Result<bool> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE kind = ? AND tenant_id = ? AND status IN ('pending','running') LIMIT 1",
+    )
+    .bind(kind)
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await
+    .db_err()?;
+    Ok(found.is_some())
+}
+
 /// Drop every unfinished job of one kind. For a database that came back from a
 /// backup, where what was queued belongs to a server that is gone.
 pub async fn cancel(pool: &Db, kind: &str) -> Result<u64> {

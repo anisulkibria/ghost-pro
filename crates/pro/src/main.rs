@@ -163,6 +163,7 @@ async fn serve_platform() -> Result<()> {
         throttle: Arc::new(pro_web::throttle::Throttle::default()),
         certs: certs.clone(),
         metering: Default::default(),
+        tools: Default::default(),
     };
 
     // ---- background loops ------------------------------------------------
@@ -170,6 +171,7 @@ async fn serve_platform() -> Result<()> {
     tokio::spawn(pro_web::worker::run_click(state.clone()));
     tokio::spawn(pro_web::worker::run_hibernation(state.clone()));
     tokio::spawn(pro_web::metering::run(state.clone()));
+    tokio::spawn(pro_web::health::run(state.clone()));
     tokio::spawn(pro_web::worker::run_housekeeping(state.clone()));
     tokio::spawn(pro_web::updates::run_updates(state.clone()));
 

@@ -155,7 +155,23 @@ pub async fn staff_with(
 /// ownership check is the authorisation: without it, a site id in a URL is
 /// enough to act on somebody else's publication. It reports `404`, not `403`,
 /// so a customer cannot learn which ids exist.
+///
+/// A staging copy is not one: what a subscriber does with it is offered on its
+/// site's page, and as a site of its own it would be a second one for free.
 pub async fn owned_tenant(
+    state: &AppState,
+    account: &Account,
+    tenant_id: &str,
+) -> Result<pro_core::Tenant> {
+    let tenant = owned_any(state, account, tenant_id).await?;
+    if tenant.is_staging() {
+        return Err(ProError::NotFound("No such site.".into()));
+    }
+    Ok(tenant)
+}
+
+/// The same, staging copies included.
+pub async fn owned_any(
     state: &AppState,
     account: &Account,
     tenant_id: &str,
@@ -435,6 +451,7 @@ mod tests {
             throttle: std::sync::Arc::new(crate::throttle::Throttle::default()),
             certs: Default::default(),
             metering: Default::default(),
+            tools: Default::default(),
         };
 
         let err = owned_tenant(&state, &mine, &their_site.id).await.unwrap_err();

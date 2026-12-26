@@ -79,7 +79,47 @@ pub fn apply_host_settings(body: &mut Value, mut host: Value) {
     if let Some(demo) = body.pointer("/hostSettings/demo") {
         host["demo"] = demo.clone();
     }
+    if let Some(staging) = body.pointer("/hostSettings/staging") {
+        host["staging"] = staging.clone();
+    }
     body["hostSettings"] = host;
+}
+
+/// Tell a site that it is a staging copy, and of what. From then on it sends
+/// nothing and charges nobody.
+pub fn set_staging(body: &mut Value, of: Option<&str>) {
+    match of {
+        Some(of) => body["hostSettings"]["staging"] = json!({ "of": of }),
+        None => {
+            if let Some(host) = body.get_mut("hostSettings").and_then(Value::as_object_mut) {
+                host.remove("staging");
+            }
+        }
+    }
+}
+
+/// `body` with the database sign-in the file on disk has now.
+pub(crate) async fn with_database(mut body: Value, dir: &Path, env: &str) -> Value {
+    if let Ok(now) = read(dir, env).await {
+        body["database"] = now["database"].clone();
+    }
+    body
+}
+
+/// The config of a site that leaves this platform: what a server of one's own
+/// needs, and nothing of ours.
+pub fn for_own_server(url: &str) -> Value {
+    let mut body = json!({
+        "url": url,
+        "server": { "host": "0.0.0.0" },
+        "database": { "client": "sqlite3", "connection": { "filename": "content/data/vuuut.db" } },
+        "paths": { "contentPath": "content" },
+        "mail": { "transport": "Direct" },
+    });
+    if url.starts_with("https://") {
+        body["ssl"] = json!(true);
+    }
+    body
 }
 
 /// Make a site a demo, or stop it being one.

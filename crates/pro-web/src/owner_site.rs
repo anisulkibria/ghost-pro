@@ -11,7 +11,8 @@ use pro_provision::build::Setup;
 use std::collections::HashMap;
 
 use crate::auth;
-use crate::console::{self, shell, Tab};
+use crate::console::{shell, Tab};
+use crate::here::{Here, Side};
 use crate::own;
 use crate::reply;
 use crate::state::AppState;
@@ -23,20 +24,31 @@ pub enum Part {
     Resources,
     Domains,
     Backups,
+    Staging,
+    Themes,
+    Logs,
+    Schedule,
     Email,
+    Security,
+    Database,
     Settings,
     Activity,
 }
 
 impl Part {
-    pub const ALL: [Part; 7] = [Part::Overview, Part::Resources, Part::Domains, Part::Backups, Part::Email, Part::Settings, Part::Activity];
     pub fn key(self) -> &'static str {
         match self {
             Part::Overview => "",
             Part::Resources => "resources",
             Part::Domains => "domains",
             Part::Backups => "backups",
+            Part::Staging => "staging",
+            Part::Themes => "themes",
+            Part::Logs => "logs",
+            Part::Schedule => "schedule",
             Part::Email => "email",
+            Part::Security => "security",
+            Part::Database => "database",
             Part::Settings => "settings",
             Part::Activity => "activity",
         }
@@ -47,11 +59,28 @@ impl Part {
             Part::Resources => "Resources",
             Part::Domains => "Domains",
             Part::Backups => "Backups",
+            Part::Staging => "Staging",
+            Part::Themes => "Themes",
+            Part::Logs => "Logs",
+            Part::Schedule => "Schedule",
             Part::Email => "Email",
+            Part::Security => "Security",
+            Part::Database => "Database",
             Part::Settings => "Settings",
             Part::Activity => "Activity",
         }
     }
+}
+
+/// The tabs somebody on the staff has.
+pub fn parts(member: &Staff) -> Vec<Part> {
+    use Part::*;
+    let mut all = vec![Overview, Resources, Domains, Backups, Staging, Themes, Logs, Schedule, Email, Security];
+    if member.can(StaffRole::Owner) {
+        all.push(Database);
+    }
+    all.extend([Settings, Activity]);
+    all
 }
 
 /// The tabs under a site's name. `base` is the site's page in this dashboard.
@@ -78,6 +107,10 @@ part!(overview, Part::Overview);
 part!(resources, Part::Resources);
 part!(domains, Part::Domains);
 part!(backups, Part::Backups);
+part!(staging, Part::Staging);
+part!(themes, Part::Themes);
+part!(logs, Part::Logs);
+part!(schedule, Part::Schedule);
 part!(email, Part::Email);
 part!(settings, Part::Settings);
 part!(activity, Part::Activity);
@@ -87,31 +120,40 @@ async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<St
     reply::or_page_or_signin("/owner/signin", &chrome, async {
         let member = auth::staff(&state, &headers).await?;
         let tenant = pro_db::tenants::get(&state.db, &id).await?;
-        let mut body = head(&state, &member, &tenant).await?;
-        let building = matches!(tenant.status, TenantStatus::Provisioning) || (tenant.is_own() && tenant.status == TenantStatus::Failed);
-        if building && tenant.is_own() {
-            body.push_str(&own::progress(&tenant));
-            if tenant.status == TenantStatus::Failed {
+        if let Some(to) = crate::staging::to_parent(Side::Owner, &tenant) {
+            return Ok(to);
+        }
+        if crate::building::is_building(&tenant) {
+            let mut body = head(&state, &member, &tenant).await?;
+            body.push_str(&crate::building::unfinished(&tenant, Side::Owner, member.can(StaffRole::Admin)));
+            if tenant.is_own() && tenant.status == TenantStatus::Failed {
                 body.push_str(&delete_row(&tenant));
             }
-        } else {
-            body.push_str(&tabs(&format!("/owner/sites/{}", tenant.id), &Part::ALL, part));
-            body.push_str(&match part {
-                Part::Overview => overview_part(&state, &member, &tenant).await?,
-                Part::Resources => crate::resources::site_part(&state, &tenant, &query, &format!("/owner/sites/{}", tenant.id), member.can(StaffRole::Support)).await?,
-                Part::Domains => domains_part(&state, &tenant).await?,
-                Part::Backups => backups_part(&state, &member, &tenant).await?,
-                Part::Email => crate::email_usage::card(&state, &tenant, member.can(StaffRole::Admin)).await?,
-                Part::Settings => settings_part(&state, &member, &tenant).await?,
-                Part::Activity => activity_part(&state, &tenant).await?,
-            });
+            let tab = if tenant.is_own() { Tab::Mine } else { Tab::Sites };
+            return Ok(shell(&state, chrome.theme, &tenant.name, tab, &member, Flash::from_query(&query).as_ref(), &body));
         }
-        let tab = if tenant.is_own() { Tab::Mine } else { Tab::Sites };
-        Ok(shell(&state, chrome.theme, &tenant.name, tab, &member, Flash::from_query(&query).as_ref(), &body))
+        let here = Here::staff(Side::Owner, member, tenant);
+        let t = &here.tenant;
+        let inner = match part {
+            Part::Overview => overview_part(&state, &here).await?,
+            Part::Resources => crate::resources::site_part(&state, t, &query, &here.base(), here.can(StaffRole::Support)).await?,
+            Part::Domains => domains_part(&state, t).await?,
+            Part::Backups => crate::restores::part(&state, &here).await?,
+            Part::Staging => crate::staging::part(&state, &here).await?,
+            Part::Themes => crate::site_themes::part(&state, &here).await?,
+            Part::Logs => crate::logs::part(&state, t, &here.base(), &query).await?,
+            Part::Schedule => crate::site_themes::schedule_part(&state, &here).await?,
+            Part::Email => crate::email_usage::card(&state, t, here.can(StaffRole::Admin)).await?,
+            Part::Settings => settings_part(&state, here.can(StaffRole::Admin), t).await?,
+            Part::Activity => activity_part(&state, t).await?,
+            // These two have pages of their own.
+            Part::Security | Part::Database => String::new(),
+        };
+        here.page(&state, &headers, part, &query, &inner).await
     }.await)
 }
 
-async fn head(state: &AppState, member: &Staff, tenant: &Tenant) -> Result<String> {
+pub async fn head(state: &AppState, member: &Staff, tenant: &Tenant) -> Result<String> {
     let host = own::host_of(state, tenant).await?;
     let origin = state.config.public_origin(&host);
     let whose = if tenant.is_own() {
@@ -157,7 +199,8 @@ async fn head(state: &AppState, member: &Staff, tenant: &Tenant) -> Result<Strin
     Ok(out)
 }
 
-async fn overview_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<String> {
+async fn overview_part(state: &AppState, here: &Here) -> Result<String> {
+    let t = &here.tenant;
     let usage = pro_db::usage::latest(&state.db, &t.id).await.unwrap_or(None);
     let live = state.live();
     let plan = live.plan_for(t);
@@ -188,7 +231,7 @@ async fn overview_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<S
     }
     if !t.theme.is_empty() {
         let setup = Setup::of(t);
-        rows.push_str(&view::row("sites", "pink", &format!("{} theme", if setup.theme_name.is_empty() { t.theme.clone() } else { setup.theme_name.clone() }),
+        rows.push_str(&view::row("sites", "pink", &format!("{} theme", if setup.theme_name.is_empty() || !setup.theme_name.eq_ignore_ascii_case(&t.theme) { capital(&t.theme) } else { setup.theme_name.clone() }),
             &esc(&if setup.theme_version.is_empty() { String::new() } else { format!("Built with version {}", setup.theme_version) }), ""));
     }
     let next = if t.always_on {
@@ -198,7 +241,7 @@ async fn overview_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<S
     } else {
         format!("Asleep. It starts on a visit, or {} for its own work.", view::when(t.next_wake_at.as_deref()))
     };
-    let buttons = if member.can(StaffRole::Support) && t.status.is_routable() {
+    let buttons = if here.can(StaffRole::Support) && t.status.is_routable() {
         format!("{}{}",
             view::action_button(&format!("/owner/sites/{}/restart", t.id), "Restart", "outlined small", None),
             if state.supervisor.is_running(&t.id) { view::action_button(&format!("/owner/sites/{}/stop", t.id), "Stop", "text small", None) } else { String::new() })
@@ -207,7 +250,7 @@ async fn overview_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<S
     let last = pro_db::backups::list_for_tenant(&state.db, &t.id, 1).await?.into_iter().next();
     rows.push_str(&view::row("archive", "blue", "Last backup", &esc(&last.map(|b| view::when(Some(&b.created_at))).unwrap_or_else(|| "None yet".into())),
         &format!(r#"<a class="btn outlined small" href="/owner/sites/{}/backups">Backups</a>"#, attr(&t.id))));
-    if t.is_demo() && member.can(StaffRole::Admin) {
+    if t.is_demo() && here.can(StaffRole::Admin) {
         rows.push_str(&view::row("replay", "purple", "Clean copy",
             &esc(&format!("Last put back {}.", view::when(t.reset_at.as_deref()))),
             &format!("{}{}",
@@ -215,6 +258,7 @@ async fn overview_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<S
                 view::action_button(&format!("/owner/sites/{}/rebuild", t.id), "Rebuild", "text small", Some("Rebuild this demo?|It is made again from the theme and demo content in the library. It is away for a few seconds.")))));
     }
     out.push_str(&view::rows(&rows));
+    out.push_str(&crate::health::section(state, here).await?);
     Ok(out)
 }
 
@@ -235,6 +279,13 @@ pub fn deed(action: &str) -> String {
         "tenant.deletion_scheduled" => "Site set to be deleted".into(),
         "tenant.deletion_cancelled" => "Deletion called off".into(),
         "tenant.admin_opened" => "Staff opened the site’s admin".into(),
+        "tenant.database_opened" => "Database opened to look at".into(),
+        "tenant.restored" => "Backup put back".into(),
+        "tenant.staging_made" => "Staging copy made".into(),
+        "tenant.staging_pushed" => "Staging copy put live".into(),
+        "tenant.staging_deleted" => "Staging copy deleted".into(),
+        "tenant.security_changed" => "Security rules changed".into(),
+        "tenant.exported" => "File made to take the site away".into(),
         a => {
             let rest = ["tenant.", "account.", "subscription."].iter().find_map(|p| a.strip_prefix(p)).unwrap_or(a);
             capital(&rest.replace(['.', '_'], " "))
@@ -276,16 +327,6 @@ async fn domains_part(state: &AppState, t: &Tenant) -> Result<String> {
     Ok(out)
 }
 
-async fn backups_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<String> {
-    let mut out = String::new();
-    if member.can(StaffRole::Support) {
-        out.push_str(&view::rows(&view::row("archive", "blue", "Back up now", "The site's files and database, as they are at this moment. One is also taken every night.",
-            &view::action_button(&format!("/owner/sites/{}/backup", t.id), "Back up now", "outlined small", None))));
-    }
-    out.push_str(&console::backups_section(state, t).await?);
-    Ok(out)
-}
-
 async fn activity_part(state: &AppState, t: &Tenant) -> Result<String> {
     let events = pro_db::audit::list(&state.db, Some(&t.id), None, 100, 0).await?;
     let mut names: HashMap<String, String> = HashMap::new();
@@ -314,8 +355,7 @@ fn delete_row(t: &Tenant) -> String {
         &view::action_button(&format!("/owner/sites/{}/delete", t.id), "Delete site", "danger small", Some(if t.is_demo() { "Delete this demo?|It can be made again from its theme." } else { "Delete this site?|A site that has been up is kept for 30 days." })))))
 }
 
-async fn settings_part(state: &AppState, member: &Staff, t: &Tenant) -> Result<String> {
-    let can = member.can(StaffRole::Admin);
+async fn settings_part(state: &AppState, can: bool, t: &Tenant) -> Result<String> {
     let live = state.live();
     let mut out = String::new();
     let shown = t.is_own() && t.purpose != Some(Purpose::Website);

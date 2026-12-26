@@ -364,6 +364,8 @@ pub struct Tenant {
     pub next_wake_at: Option<String>,
     /// The storage level its owner was last told about, in percent.
     pub storage_warned: i64,
+    /// The site this one is a staging copy of.
+    pub staging_of: Option<String>,
 }
 
 impl Tenant {
@@ -371,7 +373,13 @@ impl Tenant {
     /// sweep, webhook, payment screen and revenue figure asks this first, so
     /// that nothing can suspend a site nobody is meant to pay for.
     pub fn is_billed(&self) -> bool {
-        self.billing_mode == BillingMode::Subscription
+        self.billing_mode == BillingMode::Subscription && self.staging_of.is_none()
+    }
+
+    /// A copy to try things out on. It belongs to its site and lives and dies
+    /// with it.
+    pub fn is_staging(&self) -> bool {
+        self.staging_of.is_some()
     }
 
     /// One of the owner's own.
@@ -617,6 +625,7 @@ mod tests {
             support_until: None,
             next_wake_at: None,
             storage_warned: 0,
+            staging_of: None,
         }
     }
 

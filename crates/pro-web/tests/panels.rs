@@ -81,6 +81,7 @@ async fn platform() -> (pro_web::AppState, tempdir::Dir) {
         throttle: Arc::new(pro_web::throttle::Throttle::default()),
         certs: Arc::new(pro_certs::CertStore::default()),
         metering: Default::default(),
+        tools: Default::default(),
     };
     (state, dir)
 }
@@ -315,7 +316,7 @@ async fn a_brand_new_site_page_renders() {
     assert!(body.contains("Usage is measured daily"), "says why the figures are empty");
     assert!(body.contains("no subscription"), "and that nothing is paying for it yet");
 
-    for (part, shows) in [("domains", "fresh.localhost"), ("backups", "Create backup"), ("settings", "Help from support")] {
+    for (part, shows) in [("domains", "fresh.localhost"), ("backups", "Back up now"), ("settings", "Help from support")] {
         let path = format!("/dashboard/sites/{}/{part}", tenant.id);
         let (status, body) = get(&state, &path, Some(&cookie)).await;
         assert_eq!(status, StatusCode::OK, "{path}");
@@ -2409,4 +2410,267 @@ async fn trouble_is_noticed_shown_and_forgotten() {
     let (_, body) = get(&state, "/owner/dashboard", Some(&owner)).await;
     assert!(!body.contains("The disk is 90% full"));
     assert!(get(&state, "/owner/resources", Some(&owner)).await.1.contains("The disk is 90% full"), "still in the list");
+}
+
+// ---------------------------------------------------------------------------
+// The tools on a site's page
+// ---------------------------------------------------------------------------
+
+/// One request to a site of the platform, as a visitor sends it.
+async fn visit(state: &pro_web::AppState, host: &str, method: &str, path: &str, cookie: Option<&str>, ip: &str, body: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut b = Request::builder().method(method).uri(path).header(header::HOST, format!("{host}:8080"));
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    let mut request = b.body(Body::from(body.to_string())).unwrap();
+    let addr: std::net::SocketAddr = format!("{ip}:5000").parse().unwrap();
+    request.extensions_mut().insert(axum::extract::ConnectInfo(addr));
+    let response = pro_web::entry(state.clone()).oneshot(request).await.unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[tokio::test]
+async fn every_tool_renders_in_both_dashboards() {
+    let (state, dir) = platform().await;
+    let (account, customer) = as_customer(&state).await;
+    let owner = as_operator(&state, StaffRole::Owner).await;
+    let tenant = seed_site(&state, &account.id, "ada").await;
+    std::fs::create_dir_all(state.config.log_dir()).unwrap();
+    std::fs::write(state.config.log_dir().join("ada.log"), "2026-12-26T10:00:00Z  WARN vuuut: <script>slow</script>\n2026-12-26T10:00:01Z  INFO vuuut: ready\n").unwrap();
+    let archive = dir.path().join("backups/ada/a.zip");
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    std::fs::write(&archive, "zip").unwrap();
+    let backup = pro_db::backups::record(&state.db, &tenant.id, archive.to_str().unwrap(), 3, "auto").await.unwrap();
+
+    for (base, cookie) in [("/dashboard/sites", &customer), ("/owner/sites", &owner)] {
+        for part in ["", "/backups", "/staging", "/logs", "/logs?log=visits", "/logs?q=ready&show=warn&live=1", "/security", "/resources", "/domains", "/settings"] {
+            let path = format!("{base}/{}{part}", tenant.id);
+            let (status, body) = get(&state, &path, Some(cookie)).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_m3_shell(&body, &path);
+            assert!(!body.contains("<script>slow"), "{path}");
+        }
+        let (_, log) = get(&state, &format!("{base}/{}/logs?show=warn", tenant.id), Some(cookie)).await;
+        assert!(log.contains("&lt;script&gt;slow") && !log.contains("vuuut: ready"));
+        let (status, page) = get(&state, &format!("{base}/{}/backups/{}/restore", tenant.id, backup.id), Some(cookie)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Only the database") && page.contains(&format!("new?backup={}", backup.id)));
+        let (status, headers, text) = send(&state, "GET", &format!("{base}/{}/logs/download", tenant.id), Some(cookie), None).await;
+        assert!(status == StatusCode::OK && text.contains("ready") && headers[header::CONTENT_TYPE] == "text/plain; charset=utf-8");
+    }
+    // The database is the owner's business, and only once it is opened.
+    let (_, page) = get(&state, &format!("/dashboard/sites/{}", tenant.id), Some(&customer)).await;
+    assert!(!page.contains("/database"));
+    let database = format!("/owner/sites/{}/database", tenant.id);
+    assert!(get(&state, &database, Some(&owner)).await.1.contains("personal details"));
+    let admin = {
+        pro_db::staff::create(&state.db, "admin@example.com", "Admin", "another-long-password", StaffRole::Admin).await.unwrap();
+        let (_, h, _) = send(&state, "POST", "/owner/signin", None, Some("email=admin@example.com&password=another-long-password")).await;
+        session_from(&h)
+    };
+    assert_eq!(get(&state, &database, Some(&admin)).await.0, StatusCode::FORBIDDEN);
+    for form in ["/dashboard/new", "/dashboard/new?start=theme", "/dashboard/new?start=bring", "/dashboard/new?start=upload", "/dashboard/new?start=copy"] {
+        let (status, body) = get(&state, form, Some(&customer)).await;
+        assert_eq!(status, StatusCode::OK, "{form}");
+        assert_eq!(body.contains("owner_password"), !form.contains("upload") && !form.contains("copy"), "{form}");
+    }
+    let (status, body) = get(&state, "/owner/mine/upload", Some(&owner)).await;
+    assert!(status == StatusCode::OK && body.contains("multipart/form-data"));
+}
+
+/// Somebody else's site, backup, log and rules stay somebody else's.
+#[tokio::test]
+async fn the_tools_are_only_for_ones_own_sites() {
+    let (state, _dir) = platform().await;
+    let (_, customer) = as_customer(&state).await;
+    let (other, theirs) = someone_else(&state).await;
+    let backup = pro_db::backups::record(&state.db, &theirs.id, "/x.zip", 3, "auto").await.unwrap();
+    let base = format!("/dashboard/sites/{}", theirs.id);
+    for part in ["/logs", "/logs/download", "/security", "/staging", "/themes", "/schedule", "/look"] {
+        let (_, headers, body) = send(&state, "GET", &format!("{base}{part}"), Some(&customer), None).await;
+        let said = format!("{}{body}", headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or(""));
+        assert!(said.contains("No such site") || said.contains("No%20such%20site") || said.contains("No+such+site"), "{part}: {said}");
+    }
+    for (path, form) in [
+        ("/security/closed", "closed=1"), ("/export", ""), ("/staging/create", ""), ("/themes/use?name=x", ""),
+        (&format!("/backups/{}/restore", backup.id) as &str, "what=everything"), ("/build", ""), ("/discard", ""), ("/health", ""),
+    ] {
+        send(&state, "POST", &format!("{base}{path}"), Some(&customer), Some(form)).await;
+    }
+    assert!(pro_db::toolbox::rules(&state.db, &theirs.id).await.unwrap().is_none());
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs").fetch_one(&state.db).await.unwrap();
+    assert_eq!(jobs, 0);
+    // Nor can a new site be made of their backup or their site.
+    for form in [format!("start=backup&backup={}", backup.id), format!("start=copy&copy_of={}", theirs.id), "start=upload&upload=abc".to_string()] {
+        send(&state, "POST", "/dashboard/new", Some(&customer), Some(&format!("title=X&slug=stolen&plan=starter&{form}"))).await;
+    }
+    assert!(pro_db::tenants::find_by_slug(&state.db, "stolen").await.unwrap().is_none());
+    assert_eq!(pro_db::tenants::list_for_account(&state.db, &other.id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_edge_holds_the_door_while_the_site_is_stopped() {
+    let (state, _dir) = platform().await;
+    let (account, customer) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "ada").await;
+    let base = format!("/dashboard/sites/{}/security", tenant.id);
+    let set = async |what: &str, form: &str| {
+        let (_, headers, _) = send(&state, "POST", &format!("{base}/{what}"), Some(&customer), Some(form)).await;
+        flash(&headers)
+    };
+    let ip = "198.51.100.7";
+    let ask = async |path: &str, cookie: Option<&str>| visit(&state, "ada.localhost", "GET", path, cookie, ip, "").await;
+
+    // The site cannot start here, so anything that reaches it fails: every
+    // answer below came from the edge.
+    assert!(set("redirect", "from=/old&to=/new&kind=good").await.contains("ok="));
+    let (status, headers, _) = ask("/old/?a=1", None).await;
+    assert_eq!((status, headers[header::LOCATION].to_str().unwrap()), (StatusCode::MOVED_PERMANENTLY, "/new?a=1"));
+
+    set("closed", "closed=1&title=Moving+house&text=<b>Soon</b>").await;
+    let (status, headers, page) = ask("/", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(page.contains("Moving house") && page.contains("&lt;b&gt;Soon") && headers.contains_key("retry-after"));
+    assert!(!page.contains(&state.platform_name()), "the page is the site's");
+    let (status, _, page) = ask("/vuuut/", None).await;
+    assert!(status != StatusCode::SERVICE_UNAVAILABLE || !page.contains("Moving house"), "the admin stays reachable");
+    set("closed", "title=Moving+house").await;
+
+    set("wall", "wall=1&password=open+sesame").await;
+    let (status, _, page) = ask("/secret/?x=1", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(page.contains(r#"value="/secret/?x=1""#) && !page.contains("open sesame"));
+    let unlock = async |body: &str| visit(&state, "ada.localhost", "POST", "/.vuuut/unlock", None, ip, body).await;
+    let (status, _, page) = unlock("password=wrong&to=/").await;
+    assert!(status == StatusCode::UNAUTHORIZED && page.contains("not right"));
+    let (status, headers, _) = unlock("password=open+sesame&to=//evil.example").await;
+    assert_eq!((status, headers[header::LOCATION].to_str().unwrap()), (StatusCode::SEE_OTHER, "/"), "never to another site");
+    let pass = session_from(&headers);
+    assert_ne!(ask("/", Some(&pass)).await.0, StatusCode::UNAUTHORIZED);
+    // A new password asks again.
+    set("wall", "wall=1&password=something+else").await;
+    assert_eq!(ask("/", Some(&pass)).await.0, StatusCode::UNAUTHORIZED);
+    // The private link gets past it without the password.
+    let (_, headers, _) = send(&state, "GET", &format!("/dashboard/sites/{}/look", tenant.id), Some(&customer), None).await;
+    let link = flash(&headers);
+    let (_, headers, _) = ask(link.strip_prefix("http://ada.localhost:8080").unwrap(), None).await;
+    assert_ne!(ask("/", Some(&session_from(&headers))).await.0, StatusCode::UNAUTHORIZED);
+    // Guessing is stopped.
+    for _ in 0..12 {
+        unlock("password=guess&to=/").await;
+    }
+    assert!(unlock("password=something+else&to=/").await.2.contains("Too many attempts"));
+
+    set("wall", "").await;
+    assert!(set("blocked", "list=198.51.100.0/24").await.contains("ok="));
+    let (status, _, _) = ask("/", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(set("blocked", "list=somewhere").await.contains("err="));
+    set("blocked", "list=").await;
+    set("admin", "list=203.0.113.9").await;
+    assert_eq!(ask("/vuuut/signin/", None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(ask("//VUUUT/", None).await.0, StatusCode::FORBIDDEN);
+
+    // Who was here is in the visitor log, without what was after the `?`.
+    let (_, log) = get(&state, &format!("/dashboard/sites/{}/logs?log=visits", tenant.id), Some(&customer)).await;
+    assert!(log.contains("198.51.100.7") && log.contains("/secret/") && !log.contains("x=1"));
+    // The rest of the platform's own way in stays shut.
+    assert_eq!(ask("/.vuuut/platform/status", None).await.0, StatusCode::NOT_FOUND);
+}
+
+/// A staging copy is part of its site: not a site of its own to a customer,
+/// not billed, and gone from the web when its site is closed.
+#[tokio::test]
+async fn a_staging_copy_is_not_a_second_site() {
+    let (state, _dir) = platform().await;
+    let (account, customer) = as_customer(&state).await;
+    let owner = as_operator(&state, StaffRole::Owner).await;
+    let site = seed_site(&state, &account.id, "ada").await;
+    let copy = seed_site(&state, &account.id, "ada-staging").await;
+    pro_db::tenants::make_staging(&state.db, &copy.id, &site, r#"{"content":{"copy_of":"x"},"had":{"members":1}}"#).await.unwrap();
+
+    let (_, list) = get(&state, "/dashboard", Some(&customer)).await;
+    assert!(!list.contains("ada-staging"));
+    let (_, list) = get(&state, "/owner/sites", Some(&owner)).await;
+    assert!(!list.contains("ada-staging"));
+    let (_, page) = get(&state, &format!("/dashboard/sites/{}/staging", site.id), Some(&customer)).await;
+    assert!(page.contains("ada-staging.localhost") && page.contains("Put it live"));
+    for base in ["/dashboard/sites", "/owner/sites"] {
+        let cookie = if base.starts_with("/owner") { &owner } else { &customer };
+        let (_, headers, _) = send(&state, "GET", &format!("{base}/{}", copy.id), Some(cookie), None).await;
+        assert!(flash(&headers).starts_with(&format!("{base}/{}/staging", site.id)));
+    }
+    // No domain, no wall taken down, no second copy.
+    send(&state, "POST", &format!("/dashboard/sites/{}/domains", copy.id), Some(&customer), Some("domain=www.example.com")).await;
+    assert_eq!(pro_db::domains::count_custom(&state.db, &copy.id).await.unwrap(), 0);
+    send(&state, "POST", &format!("/dashboard/sites/{}/security/wall", copy.id), Some(&customer), Some("")).await;
+    assert!(pro_db::toolbox::rules(&state.db, &copy.id).await.unwrap().is_none());
+    let (_, headers, _) = send(&state, "POST", &format!("/dashboard/sites/{}/staging/create", site.id), Some(&customer), Some("")).await;
+    assert!(flash(&headers).contains("err="));
+
+    // “Everything” replaces orders and members, so it has to be said twice.
+    let push = format!("/dashboard/sites/{}/staging/push", site.id);
+    let (_, headers, _) = send(&state, "POST", &push, Some(&customer), Some("what=everything")).await;
+    assert!(flash(&headers).contains("err="));
+    send(&state, "POST", &push, Some(&customer), Some("what=everything&sure=1")).await;
+    let job = pro_db::jobs::claim(&state.db, pro_db::jobs::Lane::Work).await.unwrap().unwrap();
+    assert_eq!((job.kind.as_str(), job.tenant_id.as_deref()), ("put_back", Some(site.id.as_str())));
+    let (_, headers, _) = send(&state, "POST", &push, Some(&customer), Some("what=files")).await;
+    assert!(flash(&headers).contains("already"), "one at a time");
+
+    pro_db::tenants::suspend(&state.db, &site.id, "x").await.unwrap();
+    state.hosts.invalidate_all();
+    assert_eq!(visit(&state, "ada-staging.localhost", "GET", "/", None, "198.51.100.7", "").await.0, StatusCode::NOT_FOUND);
+}
+
+/// A site that starts with something is a job with steps, and one that never
+/// came up can be tried again or thrown away with its address.
+#[tokio::test]
+async fn a_customers_site_is_built_in_steps_and_can_be_given_up() {
+    let (state, _dir) = platform().await;
+    let (_, customer) = as_customer(&state).await;
+    let form = "start=bring&source=ghost&source_url=https://old.example.com&source_key=1%3Aabc&title=New&slug=brought&plan=starter&owner_name=Ada&owner_email=ada@example.com&owner_password=a-long-enough-password";
+    let (_, headers, _) = send(&state, "POST", "/dashboard/new", Some(&customer), Some(form)).await;
+    let page = flash(&headers);
+    let site = pro_db::tenants::find_by_slug(&state.db, "brought").await.unwrap().unwrap();
+    assert_eq!(page, format!("/dashboard/sites/{}", site.id));
+    assert!(!site.setup.contains("1:abc") && !site.setup.contains("a-long-enough"), "sealed: {}", site.setup);
+    let (_, body) = get(&state, &page, Some(&customer)).await;
+    assert!(body.contains("Bringing your content across") && body.contains("http-equiv=\"refresh\""));
+
+    // It stops, as there is no CMS here.
+    let mut setup: serde_json::Value = serde_json::from_str(&site.setup).unwrap();
+    setup["now"] = "bring".into();
+    setup["error"] = "That key was not accepted.".into();
+    setup["done"] = serde_json::json!(["files", "start", "owner"]);
+    pro_db::tenants::set_setup(&state.db, &site.id, &setup.to_string()).await.unwrap();
+    pro_db::tenants::set_status(&state.db, &site.id, pro_core::TenantStatus::Failed).await.unwrap();
+    let (_, body) = get(&state, &page, Some(&customer)).await;
+    assert!(body.contains("That key was not accepted.") && body.contains("https://old.example.com") && body.contains("Start again"));
+    send(&state, "POST", &format!("{page}/build"), Some(&customer), Some("source_url=https://older.example.com&source_key=")).await;
+    let again = pro_db::tenants::get(&state.db, &site.id).await.unwrap();
+    assert_eq!(again.status, pro_core::TenantStatus::Provisioning);
+    assert!(again.setup.contains("older.example.com") && again.setup.contains("\"key\""), "the key is kept");
+
+    pro_db::tenants::set_status(&state.db, &site.id, pro_core::TenantStatus::Failed).await.unwrap();
+    send(&state, "POST", &format!("{page}/discard"), Some(&customer), Some("")).await;
+    assert_eq!(pro_db::tenants::get(&state.db, &site.id).await.unwrap().status, pro_core::TenantStatus::PendingDeletion);
+}
+
+/// How often sites are backed up is part of a plan, and set where plans are.
+#[tokio::test]
+async fn the_backups_of_a_plan_are_set_with_the_plan() {
+    let (state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Owner).await;
+    let (_, page) = get(&state, "/owner/plans", Some(&cookie)).await;
+    assert!(page.contains(r#"name="hours.starter""#) && page.contains(r#"name="kept.business""#));
+    send(&state, "POST", "/owner/plans", Some(&cookie), Some("hours.starter=6&kept.starter=30")).await;
+    let plan = state.live().plan("starter").unwrap();
+    assert_eq!((plan.backup_every(), plan.backups_to_keep()), (6, 30));
+    let business = state.live().plan("business").unwrap();
+    assert_eq!((business.backup_every(), business.backups_to_keep()), (12, 20), "the others keep theirs");
+    let (_, headers, _) = send(&state, "POST", "/owner/plans", Some(&cookie), Some("kept.starter=0")).await;
+    assert!(flash(&headers).contains("err="));
 }

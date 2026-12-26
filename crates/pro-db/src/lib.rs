@@ -48,6 +48,7 @@
 //! | [`payments`] | money received and given back |
 //! | [`subscribers`] | staff notes, sent emails and saved lists |
 //! | [`alerts`] | things the owner should know about |
+//! | [`toolbox`] | each site's rules at the edge, and its health |
 //! | [`backups`] | snapshot archives, kept a few per tenant |
 pub mod accounts;
 pub mod alerts;
@@ -70,6 +71,7 @@ pub mod subscribers;
 pub mod subscriptions;
 pub mod tenants;
 pub mod tokens;
+pub mod toolbox;
 pub mod unique;
 pub mod usage;
 pub mod email_usage;

@@ -100,6 +100,12 @@ pub static REGISTRY: &[SettingDef] = &[
         fallback: |_| Value::Object(Default::default()),
     },
     SettingDef {
+        key: "billing.backupRules", group: "Billing", label: "Backups per plan",
+        help: "How often sites are backed up and how many are kept, edited in Plans.",
+        kind: Kind::Managed, min_role: StaffRole::Owner,
+        fallback: |_| Value::Object(Default::default()),
+    },
+    SettingDef {
         key: "mail.autoStopAtLimit", group: "Mail", label: "Stop sending at the email allowance",
         help: "Stop tenant newsletter and transactional sends at their monthly plan allowance. Counts continue when this is off. Individual sites can override this in site details.",
         kind: Kind::Bool, min_role: StaffRole::Admin,
@@ -991,6 +997,9 @@ impl Effective {
                 let mut normalized = plan.clone();
                 normalized.max_emails_per_period = Some(self.overrides.get("billing.emailLimits")
                     .and_then(|v| v.get(&plan.slug)).and_then(Value::as_i64).unwrap_or_else(|| plan.email_allowance()));
+                let rule = |what: &str| self.overrides.get("billing.backupRules").and_then(|v| v[&plan.slug][what].as_i64());
+                normalized.backup_hours = rule("hours").or(plan.backup_hours);
+                normalized.backups_kept = rule("kept").or(plan.backups_kept);
                 normalized.price_ids.retain(|provider, _| BILLING_PROVIDERS.contains(&provider.as_str()));
                 if let Some(for_plan) = overrides
                     .and_then(|o| o.get(&plan.slug))
@@ -1026,6 +1035,10 @@ impl Effective {
     /// The plan one site runs on, with what its purpose changes about it.
     pub fn plan_for(&self, tenant: &crate::Tenant) -> Option<crate::plans::Plan> {
         let mut plan = self.plan(&tenant.plan_slug)?;
+        if tenant.is_staging() {
+            // It has the real site's members in it.
+            plan.max_emails_per_period = Some(0);
+        }
         if tenant.is_demo() {
             // Anybody may fill in a demo's forms, with anybody's address.
             plan.max_emails_per_period = Some(0);

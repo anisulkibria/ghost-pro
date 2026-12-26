@@ -153,7 +153,7 @@ pub(crate) async fn create_tree(dir: &Path) -> Result<()> {
 /// Only those the catalogue says are free. The library also holds the ones
 /// that are for sale, and a site is not a way round paying for them. With no
 /// free theme in the library, the CMS puts its built-in one in place itself.
-async fn install_themes(config: &Arc<Config>, supervisor: &Supervisor, dir: &Path) -> Result<()> {
+pub(crate) async fn install_themes(config: &Arc<Config>, supervisor: &Supervisor, dir: &Path) -> Result<()> {
     let free: Vec<_> = crate::library::themes(config, supervisor.binary())
         .await
         .into_iter()

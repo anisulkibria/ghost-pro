@@ -45,6 +45,9 @@ pub const MAIL_EMAIL: Rule = rule(4, 60);
 /// Reset links that did not work, from one place.
 pub const TOKEN_IP: Rule = rule(20, 60);
 
+/// Wrong passwords at the door of one site, from one place.
+pub const WALL_IP: Rule = rule(10, 15);
+
 /// Keys held before old ones are cleared out. A flood of made-up addresses
 /// must not become a flood of memory.
 const SWEEP_AT: usize = 20_000;

@@ -545,7 +545,8 @@ site also runs at least once a day. This needs a Vuuut that answers
 
 ## Backups
 
-Every site is backed up nightly to `data/backups`, and the last five are kept.
+Every site is backed up to `data/backups`, once a day and the last five kept
+unless its plan says otherwise.
 Those are on the same disk as the sites, so also set up **Settings → Backups**:
 each backup, and once a day the platform's own database, settings and keys, is
 encrypted and copied to a bucket at another company.
@@ -572,6 +573,41 @@ Check `pro.json` in between: `publicAddresses` and the paths may differ on the
 new server. Then point the DNS records at it.
 
 ---
+
+### Restoring, staging and taking a site away
+
+- **Restore** on a site's Backups tab puts everything, only the database or only
+  the files back over the running site. A backup of how it is now is made
+  first, so it can be undone for 7 days.
+- How often sites are backed up, and how many are kept, is set per plan under
+  **Plans**. Backups made before a restore, a staging push or an update are kept
+  apart from those: the last three of each site.
+- **Staging** copies a site to `<name>-staging.<your zone>`. The copy sends no
+  email, takes no payments and asks for a password. It needs a CMS from the same
+  day as this version.
+- **Take this site with you** makes one file with the site and a `README.txt`
+  that says how to run it on a server without this platform.
+- Backups people upload to make a site from wait in `data/uploads` for at most
+  three days, two for each account.
+
+## Logs
+
+`data/logs/<site>.log` is what the site writes. `data/logs/<site>.visits.log`
+has one line per request, written by the edge: time, address, method, status,
+milliseconds, path and browser. What follows the `?` is left out, and lines are
+dropped after 30 days. Both are put away at 10 MB, and go when the site goes.
+
+## Sites on MySQL
+
+With `database.tenantUrl` every site has a database of its own on that server.
+The CMS makes triggers, which MySQL refuses while its binary log is on, as it is
+unless you turn it off. Allow it once, as an administrator:
+
+    SET PERSIST log_bin_trust_function_creators = 1;
+
+On MariaDB put `log_bin_trust_function_creators = 1` under `[mysqld]` and restart
+it. `vuuut-pro db` tells you if this is missing. Backups and restores use the
+`mysqldump` and `mysql` programs, so both have to be on the server.
 
 ## Troubleshooting
 

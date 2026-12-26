@@ -17,6 +17,7 @@ use std::collections::HashMap;
 
 use crate::auth;
 use crate::reply::{self, redirect_with};
+use crate::here::{Fields, Here, Side};
 use crate::owner_site::Part;
 use crate::state::AppState;
 use crate::view::{self, attr, esc, BannerKind, Flash, NavItem, Page, PillKind, Theme, Who};
@@ -262,6 +263,7 @@ async fn new_site_form_inner(
         })
         .collect();
 
+    let start = crate::building::start_part(state, &account, query).await?;
     let suggested = pro_core::ids::slugify(&account.name);
     let zone = esc(state.config.subdomain_base.trim_matches('.'));
 
@@ -286,62 +288,53 @@ continue. The site stays closed to the public until the payment for
         ("This takes a few seconds.", "Create site", String::new())
     };
 
-    let body = format!(
-        r#"{head}
-<div class="card padded">{form}</div>
-<p class="footnote">Your site's own password is separate from your {platform} account
-password — it signs you in to the publication's admin.</p>"#,
-        head = view::page_head("New site", lede, ""),
-        platform = esc(&state.platform_name()),
-        form = view::form(
-            "/dashboard/new",
-            &format!(
-                r#"{title}
+    let head = view::page_head("New site", lede, "");
+    let choices = format!("{}{}", view::section("Start with"), crate::building::start_choices(&start.key));
+    let body = if start.upload_first {
+        format!("{head}{choices}{}{}", view::section("Your file"), crate::building::upload_form("/dashboard/upload"))
+    } else {
+        let people = if start.whole {
+            r#"<p class="hint" style="margin:0 0 16px">Everybody who could sign in to the site can sign in to the new one, with the same password.</p>"#.to_string()
+        } else {
+            format!(
+                r#"<p class="section" style="padding:12px 0 10px">Your site's login</p>{}{}{}"#,
+                view::field("owner_name", "Your name", "text", &account.name, None, true),
+                view::field("owner_email", "Email", "email", &account.email, Some("You will sign in to your site's admin with this."), true),
+                view::field_full("owner_password", "Site password", "password", "", Some("At least 10 characters."), r#" required minlength="10" autocomplete="new-password""#),
+            )
+        };
+        let its = if start.fields.is_empty() { String::new() } else {
+            format!(r#"<div class="card padded" style="margin-bottom:16px">{}</div>"#, start.fields)
+        };
+        format!(
+            r#"{head}{choices}
+<form method="post" action="/dashboard/new"><input type="hidden" name="start" value="{key}">{its}<div class="card padded">{title}
 {slug}
 <p class="hint" style="margin-top:-10px;margin-bottom:16px">Your address will be
 <code>{suggested_host}</code>. Lowercase letters, numbers and hyphens; you can add your own
 domain afterwards.</p>
 {plan}
-<p class="section" style="padding:12px 0 10px">Your site's login</p>
-{owner_name}
-{owner_email}
-{password}
+{people}
 {note}
-<button class="btn block" type="submit">{rocket} {action}</button>"#,
-                note = note,
-                action = action,
-                title = view::field("title", "Site title", "text", "", None, true),
-                slug = view::field_full(
-                    "slug",
-                    &format!("Address (.{zone})"),
-                    "text",
-                    &suggested,
-                    None,
-                    r#" required pattern="[a-z0-9-]+" maxlength="63" autocapitalize="none" spellcheck="false""#,
-                ),
-                suggested_host = esc(&format!("{suggested}.{zone}")),
-                plan = view::select("plan", "Plan", &plan_options, None, false),
-                owner_name = view::field("owner_name", "Your name", "text", &account.name, None, true),
-                owner_email = view::field(
-                    "owner_email",
-                    "Email",
-                    "email",
-                    &account.email,
-                    Some("You will sign in to your site's admin with this."),
-                    true
-                ),
-                password = view::field(
-                    "owner_password",
-                    "Site password",
-                    "password",
-                    "",
-                    Some("At least 10 characters."),
-                    true
-                ),
-                rocket = view::svg("rocket"),
-            )
-        ),
-    );
+<button class="btn block" type="submit">{rocket} {action}</button></div></form>
+<p class="footnote">Your site's own password is separate from your {platform} account
+password — it signs you in to the publication's admin.</p>"#,
+            key = attr(&start.key),
+            platform = esc(&state.platform_name()),
+            title = view::field("title", "Site title", "text", "", None, true),
+            slug = view::field_full(
+                "slug",
+                &format!("Address (.{zone})"),
+                "text",
+                &suggested,
+                None,
+                r#" required pattern="[a-z0-9-]+" maxlength="63" autocapitalize="none" spellcheck="false""#,
+            ),
+            suggested_host = esc(&format!("{suggested}.{zone}")),
+            plan = view::select("plan", "Plan", &plan_options, None, false),
+            rocket = view::svg("rocket"),
+        )
+    };
 
     Ok(shell(
         state,
@@ -354,33 +347,21 @@ domain afterwards.</p>
     ))
 }
 
-#[derive(Deserialize)]
-pub struct NewSiteForm {
-    pub title: String,
-    pub slug: String,
-    pub plan: String,
-    pub owner_name: String,
-    pub owner_email: String,
-    pub owner_password: String,
-}
-
-pub async fn create_site(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Form(form): Form<NewSiteForm>,
-) -> Response {
+pub async fn create_site(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+    let form = Fields::parse(&body);
+    // Back to the same form, with what the site starts with still chosen.
+    let mut back = "/dashboard/new".to_string();
+    for (n, key) in ["start", "upload", "backup"].into_iter().filter(|k| !form.get(k).is_empty()).enumerate() {
+        back.push_str(&format!("{}{key}={}", if n == 0 { '?' } else { '&' }, view::urlencode(&form.get(key))));
+    }
     let chrome = state.chrome(&headers);
-    reply::or_redirect(
-        "/dashboard/new",
-        &chrome,
-        create_site_inner(&state, &headers, form).await,
-    )
+    reply::or_redirect(&back, &chrome, create_site_inner(&state, &headers, form).await)
 }
 
 async fn create_site_inner(
     state: &AppState,
     headers: &HeaderMap,
-    form: NewSiteForm,
+    form: Fields,
 ) -> Result<Response> {
     auth::require_same_origin(headers, &state.config.host())?;
     let account = auth::account(state, headers).await?;
@@ -392,15 +373,16 @@ async fn create_site_inner(
         ));
     }
 
-    let plan = live.plan(form.plan.trim())
+    let plan = live.plan(&form.get("plan"))
         .ok_or_else(|| ProError::BadRequest("Choose a plan.".into()))?;
 
-    let title = form.title.trim();
+    let title = form.get("title");
+    let title = title.as_str();
     if title.is_empty() {
         return Err(ProError::BadRequest("Give your site a title.".into()));
     }
 
-    let slug = form.slug.trim().to_lowercase();
+    let slug = form.get("slug").to_lowercase();
     state.config.slug_available(&slug)?;
     // Checked before building anything, though the unique index is the real
     // authority — two signups can always race between here and the insert.
@@ -429,23 +411,47 @@ async fn create_site_inner(
     };
 
     let period_start = pro_core::now_iso();
-    let tenant = pro_provision::create_site(
-        &state.db,
-        &state.config,
-        &state.supervisor,
-        &live.mail(),
-        pro_provision::NewSite {
-            account_id: &account.id,
-            slug: &slug,
-            title,
-            plan: &plan,
-            owner_name: form.owner_name.trim(),
-            owner_email: form.owner_email.trim(),
-            owner_password: &form.owner_password,
-            period_start: &period_start,
-        },
-    )
-    .await?;
+    // An empty site is there in a second or two, so it is made right here.
+    // Anything else is a job with steps to look at.
+    let starts_with = crate::building::wanted(state, &account, &form).await?;
+    let in_steps = starts_with.is_some();
+    let tenant = match starts_with {
+        Some((content, theme, key)) => {
+            crate::building::start(state, crate::building::New {
+                account: &account,
+                plan: &plan,
+                slug: &slug,
+                title,
+                content,
+                theme,
+                key,
+                owner_name: form.get("owner_name"),
+                owner_email: form.get("owner_email"),
+                password: form.raw("owner_password"),
+                pay_first: payment_first,
+            })
+            .await?
+        }
+        None => {
+            pro_provision::create_site(
+                &state.db,
+                &state.config,
+                &state.supervisor,
+                &live.mail(),
+                pro_provision::NewSite {
+                    account_id: &account.id,
+                    slug: &slug,
+                    title,
+                    plan: &plan,
+                    owner_name: &form.get("owner_name"),
+                    owner_email: &form.get("owner_email"),
+                    owner_password: &form.raw("owner_password"),
+                    period_start: &period_start,
+                },
+            )
+            .await?
+        }
+    };
 
     // The edge caches hostname lookups, and this tenant's subdomain is new.
     state.hosts.invalidate_all();
@@ -463,6 +469,10 @@ async fn create_site_inner(
 
     // Payment first: the site stays closed and the customer goes straight to
     // the checkout, rather than getting a working site and a bill later.
+    if let (Some(provider), true) = (&provider, in_steps) {
+        // It is closed once it is built, unless the payment is quicker.
+        return to_checkout(state, provider.as_ref(), &account, &plan, &tenant, "site creation").await;
+    }
     if let Some(provider) = provider {
         return start_paid_site(state, provider, &account, &plan, &tenant).await;
     }
@@ -494,6 +504,10 @@ async fn create_site_inner(
             },
         )
         .await;
+    }
+
+    if in_steps {
+        return Ok(reply::redirect(&format!("/dashboard/sites/{}", tenant.id)));
     }
 
     let site_url = state.config.tenant_url(&tenant.slug);
@@ -693,45 +707,28 @@ part!(site, Part::Overview);
 part!(site_resources, Part::Resources);
 part!(site_domains, Part::Domains);
 part!(site_backups, Part::Backups);
+part!(site_staging, Part::Staging);
+part!(site_themes, Part::Themes);
+part!(site_logs, Part::Logs);
+part!(site_schedule, Part::Schedule);
 part!(site_settings, Part::Settings);
 
 /// The tabs a subscriber has: the owner's, in the same order, without the ones
 /// that are the owner's business.
-const PARTS: [Part; 5] = [Part::Overview, Part::Resources, Part::Domains, Part::Backups, Part::Settings];
+pub(crate) const PARTS: [Part; 10] = [
+    Part::Overview, Part::Resources, Part::Domains, Part::Backups, Part::Staging,
+    Part::Themes, Part::Logs, Part::Schedule, Part::Security, Part::Settings,
+];
 
-async fn site_inner(
-    state: &AppState,
-    theme: Theme,
-    headers: &HeaderMap,
-    id: &str,
-    query: &HashMap<String, String>,
-    part: Part,
-) -> Result<Response> {
-    let account = auth::account(state, headers).await?;
-    let tenant = auth::owned_tenant(state, &account, id).await?;
-    let live = state.live();
-
-    let plan = live.plan_for(&tenant).unwrap_or_else(|| {
-        // A plan removed from the catalogue while a site is on it: show what
-        // is known rather than failing the page.
-        let mut placeholder = pro_core::plans::suspended_plan();
-        placeholder.name = tenant.plan_slug.clone();
-        placeholder
-    });
-
-    let domains = pro_db::domains::list_for_tenant(&state.db, &tenant.id).await?;
-    let primary = domains.iter().find(|d| d.is_primary);
-    let host = primary
-        .map(|d| d.domain.clone())
-        .unwrap_or_else(|| state.config.tenant_host(&tenant.slug));
+/// The site's name, address and state, and whatever has to be said about it
+/// before anything else.
+pub(crate) async fn site_head(state: &AppState, tenant: &Tenant) -> Result<String> {
+    let host = crate::own::host_of(state, tenant).await?;
     // The address as the customer would type it, and the origin to link to —
     // both carry the edge's port, which in development is not 80.
     let address = state.config.public_authority(&host);
     let origin = state.config.public_origin(&host);
-    let usage = pro_db::usage::latest(&state.db, &tenant.id).await.unwrap_or(None);
     let running = state.supervisor.is_running(&tenant.id);
-    let subscription = pro_db::subscriptions::for_tenant(&state.db, &tenant.id).await?;
-
     // ---- header -----------------------------------------------------------
     let mut body = view::page_head(
         &tenant.name,
@@ -749,12 +746,12 @@ async fn site_inner(
                 view::status_pill("Sleeping", PillKind::Idle)
             },
         ),
-        &format!(
+        &if tenant.status.is_routable() { format!(
             r#"<a class="btn outlined" href="{origin}" rel="noopener" target="_blank">Visit</a><a class="btn" href="/dashboard/sites/{id}/open" rel="noopener" target="_blank">{open} Open admin</a>"#,
             origin = attr(&origin),
             id = attr(&tenant.id),
             open = view::svg("open"),
-        ),
+        ) } else { String::new() },
     );
 
     // A site that has never been paid for reads differently from one that
@@ -802,17 +799,54 @@ as this is resolved. <a href="/dashboard/billing">Go to billing</a>"#,
             ),
         ));
     }
-    if tenant.status == TenantStatus::Failed {
+    if tenant.status == TenantStatus::Failed && !crate::building::is_building(tenant) {
         body.push_str(&view::banner(
             BannerKind::Error,
             "<strong>Setup did not finish.</strong> Our team has been notified. Please contact \
              support — your site can usually be recovered without starting again.",
         ));
     }
+    Ok(body)
+}
+
+async fn site_inner(
+    state: &AppState,
+    theme: Theme,
+    headers: &HeaderMap,
+    id: &str,
+    query: &HashMap<String, String>,
+    part: Part,
+) -> Result<Response> {
+    let account = auth::account(state, headers).await?;
+    let tenant = auth::owned_any(state, &account, id).await?;
+    if let Some(to) = crate::staging::to_parent(Side::Customer, &tenant) {
+        return Ok(to);
+    }
+    if crate::building::is_building(&tenant) {
+        let body = format!("{}{}", site_head(state, &tenant).await?, crate::building::unfinished(&tenant, Side::Customer, true));
+        return Ok(shell(state, theme, &tenant.name, Tab::Sites, &account, Flash::from_query(query).as_ref(), &body));
+    }
+    let live = state.live();
+
+    let plan = live.plan_for(&tenant).unwrap_or_else(|| {
+        // A plan removed from the catalogue while a site is on it: show what
+        // is known rather than failing the page.
+        let mut placeholder = pro_core::plans::suspended_plan();
+        placeholder.name = tenant.plan_slug.clone();
+        placeholder
+    });
+
+    let domains = pro_db::domains::list_for_tenant(&state.db, &tenant.id).await?;
+    let primary = domains.iter().find(|d| d.is_primary);
+    let host = primary
+        .map(|d| d.domain.clone())
+        .unwrap_or_else(|| state.config.tenant_host(&tenant.slug));
+    let origin = state.config.public_origin(&host);
+    let usage = pro_db::usage::latest(&state.db, &tenant.id).await.unwrap_or(None);
+    let subscription = pro_db::subscriptions::for_tenant(&state.db, &tenant.id).await?;
+    let mut body = String::new();
 
     // ---- usage ------------------------------------------------------------
-    body.push_str(&crate::owner_site::tabs(&format!("/dashboard/sites/{}", tenant.id), &PARTS, part));
-
     if part == Part::Overview {
     let members = usage.as_ref().map(|u| u.members).unwrap_or(0);
     let posts = usage.as_ref().map(|u| u.posts).unwrap_or(0);
@@ -871,6 +905,7 @@ creating a site.</p>"#
                 Some(s) if s.status == "past_due" => "payment outstanding".to_string(),
                 Some(s) if s.cancel_at_period_end =>
                     format!("ends {}", view::when(s.current_period_end.as_deref())),
+                Some(s) if s.status == "active" && s.current_period_end.is_none() => "active".to_string(),
                 Some(s) if s.status == "active" =>
                     format!("renews {}", view::when(s.current_period_end.as_deref())),
                 Some(s) => s.status.clone(),
@@ -951,66 +986,17 @@ creating a site.</p>"#
         body.push_str(&format!(r#"<p><a href="{origin}/vuuut/analytics/click/" target="_blank" rel="noopener">Open native analytics in your site's Admin</a></p><form method="post" action="/dashboard/sites/{id}/click"><button class="btn outlined small" name="action" value="retry">Retry sync</button> <button class="btn outlined small" name="action" value="rotate">Rotate credential</button> <button class="btn outlined small" name="action" value="disconnect">Disconnect</button> <button class="btn outlined small" name="action" value="connect">Reconnect</button></form>"#,origin=attr(&origin),id=attr(&tenant.id)));
     }
     }
-    if part == Part::Backups {
-        body.push_str(&backups_section(state, &tenant).await?);
+    let here = Here::customer(account, tenant);
+    match part {
+        Part::Overview => body.push_str(&crate::health::section(state, &here).await?),
+        Part::Backups => body.push_str(&crate::restores::part(state, &here).await?),
+        Part::Staging => body.push_str(&crate::staging::part(state, &here).await?),
+        Part::Themes => body.push_str(&crate::site_themes::part(state, &here).await?),
+        Part::Logs => body.push_str(&crate::logs::part(state, &here.tenant, &here.base(), query).await?),
+        Part::Schedule => body.push_str(&crate::site_themes::schedule_part(state, &here).await?),
+        _ => {}
     }
-
-    Ok(shell(
-        state,
-        theme,
-        &tenant.name,
-        Tab::Sites,
-        &account,
-        Flash::from_query(query).as_ref(),
-        &body,
-    ))
-}
-
-/// The backups card: recent archives, each downloadable.
-///
-/// The marketing page promises backups "downloadable at any time"; this table
-/// is that promise being kept. A handful are kept, oldest pruned first, so
-/// "recent" here is all there is.
-async fn backups_section(state: &AppState, tenant: &Tenant) -> Result<String> {
-    let backups = pro_db::backups::list_for_tenant(&state.db, &tenant.id, 14).await?;
-
-    let rows = if backups.is_empty() {
-        view::empty_row(
-            4,
-            "No backups yet. The first nightly one is never more than a day away.",
-        )
-    } else {
-        backups
-            .iter()
-            .map(|b| {
-                format!(
-                    r#"<tr><td>{when}</td><td class="num">{size}</td><td>{reason}</td>
-<td class="end"><a class="btn tonal small" href="/dashboard/sites/{tenant}/backups/{id}">{dl} Download</a></td></tr>"#,
-                    when = esc(&view::when(Some(&b.created_at))),
-                    size = esc(&pro_core::plans::bytes_display(b.size_bytes)),
-                    reason = esc(pro_db::backups::reason_label(&b.reason)),
-                    tenant = attr(&tenant.id),
-                    id = attr(&b.id),
-                    dl = view::svg("download"),
-                )
-            })
-            .collect()
-    };
-
-    Ok(format!(
-        r#"{section}
-<p class="hint" style="margin:0 0 12px">A full snapshot of the database, uploads and themes.
-A few are kept; the oldest falls away. {create}</p>
-{table}"#,
-        section = view::section("Backups"),
-        create = view::action_button(
-            &format!("/dashboard/sites/{}/backup", tenant.id),
-            "Create backup",
-            "outlined small",
-            None
-        ),
-        table = view::table(&["Taken", "num:Size", "Type", "end:"], &rows),
-    ))
+    here.page(state, headers, part, query, &body).await
 }
 
 /// The domains card, including the DNS instructions for anything pending.

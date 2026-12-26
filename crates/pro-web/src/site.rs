@@ -28,6 +28,10 @@ pub struct Status {
     pub apps: Vec<String>,
     pub storage: Value,
     pub email_usage: Value,
+    /// Addresses its emails come from.
+    pub senders: Vec<String>,
+    /// Why its theme cannot be used, if it cannot.
+    pub theme_problem: Option<String>,
 }
 
 impl Status {
@@ -80,6 +84,31 @@ pub async fn sign_in_path(state: &AppState, tenant: &Tenant, email: Option<&str>
         }
     }
     ask(serde_json::json!({})).await
+}
+
+/// Read something else a site says about itself, starting it first.
+pub async fn read(state: &AppState, tenant: &Tenant, what: &str) -> Result<Value> {
+    crate::sleep::wake(state, tenant).await?;
+    answer(request(state, tenant, reqwest::Method::GET, what)?).await
+}
+
+/// Have a site do something, starting it first.
+pub async fn tell(state: &AppState, tenant: &Tenant, what: &str, body: Vec<u8>) -> Result<Value> {
+    crate::sleep::wake(state, tenant).await?;
+    // A theme of a hundred megabytes has to be unpacked and read.
+    answer(request(state, tenant, reqwest::Method::POST, what)?.timeout(Duration::from_secs(120)).body(body)).await
+}
+
+async fn answer(request: reqwest::RequestBuilder) -> Result<Value> {
+    let response = request.send().await.map_err(|_| ProError::Unavailable("The site did not answer.".into()))?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or_default();
+    match (status.as_u16(), body["error"].as_str()) {
+        (200..=299, _) => Ok(body),
+        (_, Some(why)) => Err(ProError::BadRequest(why.to_string())),
+        (404, _) => Err(ProError::NotFound("This site runs a version of Vuuut that is too old for this. Update it first.".into())),
+        _ => Err(ProError::Unavailable(format!("The site answered {status}."))),
+    }
 }
 
 fn request(

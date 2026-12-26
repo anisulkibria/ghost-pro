@@ -126,12 +126,18 @@ fn outdated(demo: &Tenant, version: &str) -> bool {
     demo.status == TenantStatus::Active && Setup::of(demo).theme_version != version
 }
 
-/// `GET /owner/themes/{slug}/shot`.
-pub async fn shot(State(state): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
+/// `GET /owner/themes/{slug}/shot`, and the same in the other dashboard for
+/// the themes a subscriber may choose.
+pub async fn shot(side: crate::here::Side, State(state): State<AppState>, headers: HeaderMap, Path(slug): Path<String>) -> Response {
     let chrome = state.chrome(&headers);
     match async {
-        auth::staff(&state, &headers).await?;
-        let theme = own::themes(&state).await.into_iter().find(|t| t.slug == slug);
+        let owner = side == crate::here::Side::Owner;
+        if owner {
+            auth::staff(&state, &headers).await?;
+        } else {
+            auth::account(&state, &headers).await?;
+        }
+        let theme = own::themes(&state).await.into_iter().find(|t| t.slug == slug && (owner || t.is_free()));
         let file = theme.and_then(|t| t.screenshot(false)).ok_or_else(|| ProError::NotFound("No picture.".into()))?;
         let kind = match file.extension().and_then(|e| e.to_str()) {
             Some("png") => "image/png",
@@ -234,32 +240,6 @@ pub async fn refresh(State(state): State<AppState>, headers: HeaderMap) -> Respo
 // The jobs behind it
 // ---------------------------------------------------------------------------
 
-fn builder<'a>(state: &'a AppState, tenant: &Tenant) -> Result<pro_provision::build::Builder<'a>> {
-    let live = state.live();
-    Ok(pro_provision::build::Builder {
-        db: &state.db,
-        config: &state.config,
-        supervisor: &state.supervisor,
-        mail: live.mail(),
-        plan: live.plan_for(tenant).ok_or_else(|| ProError::Config("this site's plan is not in the catalogue".into()))?,
-        demo: live.demo_block(tenant),
-    })
-}
-
-/// Build one of the owner's sites. Never tried again by itself: what went
-/// wrong is on the site's page, with a button.
-pub async fn build_job(state: &AppState, tenant: &Tenant) -> Result<()> {
-    if !matches!(tenant.status, TenantStatus::Provisioning) {
-        return Ok(());
-    }
-    let _ = builder(state, tenant)?.run(tenant).await;
-    pro_db::tenants::set_next_wake(&state.db, &tenant.id, None).await?;
-    state.hosts.invalidate_all();
-    state.certs.nudge.notify_one();
-    let _ = crate::site::measure(state, tenant).await;
-    Ok(())
-}
-
 pub async fn reset_job(state: &AppState, tenant: &Tenant) -> Result<()> {
     if !tenant.is_demo() || tenant.status != TenantStatus::Active {
         return Ok(());
@@ -286,7 +266,7 @@ pub async fn rebuild_job(state: &AppState, tenant: &Tenant) -> Result<()> {
     }
     pro_db::tenants::set_setup(&state.db, &tenant.id, &serde_json::to_string(&setup)?).await?;
     pro_db::tenants::set_status(&state.db, &tenant.id, TenantStatus::Provisioning).await?;
-    build_job(state, &pro_db::tenants::get(&state.db, &tenant.id).await?).await
+    crate::building::build_job(state, &pro_db::tenants::get(&state.db, &tenant.id).await?).await
 }
 
 /// Once a day: put back the demos somebody has been to since the last time.

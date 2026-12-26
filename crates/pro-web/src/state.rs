@@ -20,6 +20,20 @@ pub struct AppState {
     pub throttle: Arc<crate::throttle::Throttle>,
     /// What every site uses, counted since it was last written down.
     pub metering: Arc<crate::metering::Metering>,
+    /// What the tools on a site's page keep in memory.
+    pub tools: Arc<Tools>,
+}
+
+#[derive(Default)]
+pub struct Tools {
+    /// What the edge does before it asks a site.
+    pub rules: crate::rules::Book,
+    /// Visits on their way to the visitor logs.
+    pub visits: crate::logs::Visits,
+    /// Databases the owner has open.
+    pub passes: crate::database::Passes,
+    /// Sites that do not answer.
+    pub down: crate::health::Down,
 }
 
 impl AppState {

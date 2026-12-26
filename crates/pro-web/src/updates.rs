@@ -256,6 +256,16 @@ fn fail(state: &AppState, st: &mut Status, message: &str) -> Result<()> {
     save_status(state, st)
 }
 
+/// A backup made just now, unless there is one from the last hour.
+async fn backup_first(state: &AppState, tenant: &pro_core::Tenant) -> Result<()> {
+    let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let last = pro_db::backups::last_backup_at(&state.db, &tenant.id).await?;
+    if last.is_some_and(|at| at > hour_ago) || tenant.is_staging() || tenant.is_demo() {
+        return Ok(());
+    }
+    crate::restores::make(state, tenant, "pre_update").await.map(|_| ())
+}
+
 async fn roll_out(state: &AppState, st: &mut Status) -> Result<()> {
     st.state = "rolling_out".into();
     st.step = "Restarting each site on the new build".into();
@@ -268,6 +278,13 @@ async fn roll_out(state: &AppState, st: &mut Status) -> Result<()> {
         st.step = format!("Migrating {}", tenant.slug);
         st.updated_at = pro_core::now_iso();
         save_status(state, st)?;
+        // Its database is about to be changed for good. Without a backup of
+        // how it was, it is left alone until somebody has looked at why.
+        if let Err(e) = backup_first(state, tenant).await {
+            tracing::error!(tenant = %tenant.slug, "not updated, as no backup could be made: {e}");
+            st.sites.push(SiteResult { slug: tenant.slug.clone(), ok: false, detail: format!("not restarted, as no backup could be made first: {e}") });
+            continue;
+        }
         let was_running = state.supervisor.is_running(&tenant.id);
         let outcome = if was_running {
             state.supervisor.restart(tenant).await.map(|_| "restarted on the new version".to_string())

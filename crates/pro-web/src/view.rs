@@ -578,7 +578,7 @@ a.row:hover, .rows .row.hoverable:hover { background: var(--glass-hover); }
 .btn.text { background: transparent; color: var(--primary); padding: 0 14px; }
 .btn.text:hover { background: color-mix(in srgb, var(--primary) 10%, transparent); box-shadow: none; }
 .btn.danger { background: var(--error); color: var(--sc-lowest); }
-html.dark .btn.danger { color: var(--inverse-on-surface); }
+html.dark .btn.danger:not(.outlined, .text) { color: var(--inverse-on-surface); }
 .btn.outlined.danger, .btn.text.danger { background: transparent; color: var(--error); border-color: var(--error); }
 .btn.outlined.danger:hover, .btn.text.danger:hover { background: color-mix(in srgb, var(--error) 10%, transparent); }
 .btn.small { height: 34px; padding: 0 16px; font-size: 13px; }
@@ -982,7 +982,7 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
 .choices { display: grid; gap: 10px; }
 .choice { display: flex; gap: 14px; align-items: flex-start; padding: 14px 16px; border: 1px solid var(--outline-variant);
   border-radius: 16px; cursor: pointer; }
-.choice:has(input:checked) { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.choice:has(input[type=radio]:checked) { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
 .choice input { flex: none; margin: 2px 0 0; }
 .choice > span { flex: 1; min-width: 0; }
 .choice b { display: block; font-weight: 600; }
@@ -993,7 +993,7 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
 .build > .btn { margin-top: 20px; }
 .more { margin-top: 18px; }
 .more > summary { cursor: pointer; font-weight: 600; }
-.ticks { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 14px; }
+.tick-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 14px; }
 .tick { display: flex; gap: 10px; align-items: center; cursor: pointer; }
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 14px; max-height: 560px; overflow: auto; padding: 4px; }
 .theme-pick { display: block; padding: 8px 8px 12px; border: 1px solid var(--outline-variant); border-radius: 16px; cursor: pointer; }
@@ -1052,6 +1052,60 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
   .settings-editor .textbox { width: 100%; }
   .settings-editor .textbox input { max-width: none; }
 }
+
+/* The tools on a site's page. */
+.choice.on { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+a.choice { text-decoration: none; color: inherit; }
+a.choice:hover { background: color-mix(in srgb, var(--on-surface) 4%, transparent); }
+a.choice:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.field + .hint { margin: -8px 0 18px; }
+.card .hint + .btn, .card .hint + .btns { margin-top: 18px; }
+.field + .hint + .btn { margin-top: 0; }
+.card .tick-list + .hint { margin-top: 16px; }
+table.tbl td.end > .btn { vertical-align: middle; }
+.starts { margin-bottom: 18px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+.card .flat { margin: 0; font-size: 14.5px; line-height: 1.6; }
+.card-in { padding: 20px; border-top: 1px solid var(--outline-variant); }
+.lead-in h2 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+.lead-in p { margin: 0 0 14px; max-width: 64ch; line-height: 1.6; color: var(--on-surface-variant); }
+.lead-in .plain { margin: 0 0 22px; padding-left: 20px; line-height: 1.8; color: var(--on-surface-variant); }
+.btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+.tick.spaced { margin: 18px 0 4px; }
+code.long { overflow-wrap: anywhere; white-space: normal; }
+.file { display: block; }
+.file > span { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 600; }
+.file input { font-family: inherit; color: var(--on-surface-variant); max-width: 100%; }
+.file input::file-selector-button { font: inherit; font-size: 13px; font-weight: 600; color: var(--on-surface);
+  background: var(--sc-high); border: 0; border-radius: 100px; padding: 9px 18px; margin-right: 12px; cursor: pointer; }
+.sub.bad { color: var(--error) !important; }
+.log-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 0 0 16px; padding: 16px 18px; }
+.log-bar .field { margin: 0; flex: 1 1 240px; min-width: 0; }
+.log-bar .field.fixed { flex: 0 1 220px; }
+.log-do { display: flex; margin-left: auto; }
+pre.log { margin: 0; padding: 16px 18px; max-height: 640px; overflow: auto; font: 12.5px/1.7 var(--mono, ui-monospace, Menlo, monospace);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.log:focus-visible { outline: 2px solid var(--primary); outline-offset: -3px; }
+pre.log .error { color: var(--red-fg); }
+pre.log .warn { color: var(--amber-fg); }
+.uptime { margin-top: 12px; }
+.uptime-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; margin-bottom: 14px; }
+.uptime-head b { font-weight: 600; }
+.uptime-head span { font-size: 13.5px; }
+.uptime-bars { display: flex; gap: 3px; height: 34px; }
+.uptime-bars span { flex: 1; border-radius: 3px; background: var(--sc-high); }
+.uptime-bars .ok { background: var(--viz-3); }
+.uptime-bars .warn { background: var(--viz-4); }
+.uptime-bars .bad { background: var(--error); }
+table.tbl td.at { white-space: nowrap; }
+table.tbl td.path { min-width: 220px; }
+table.tbl.data td { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.tbl.data thead a { color: inherit; text-decoration: none; }
+table.tbl.data thead a:hover { color: var(--primary); }
+table.tbl td.whole { white-space: pre-wrap; }
+.pager { display: flex; gap: 14px; align-items: center; margin-top: 14px; }
+.crumb { margin: 0 0 4px; font-size: 14px; }
+.crumb a { color: var(--primary); }
+@media (max-width: 639px) { .card-in { padding: 16px; } .log-do { margin-left: 0; } }
 
 @media (prefers-reduced-transparency: reduce) {
   .shell, .rail, .auth { --glass-blur: none; }
@@ -1837,6 +1891,18 @@ pub fn field_full(
         help = help
             .map(|h| format!(r#"<p class="hint">{}</p>"#, esc(h)))
             .unwrap_or_default(),
+    )
+}
+
+/// Several lines of text, in the same outlined box.
+pub fn area(name: &str, label: &str, value: &str, rows: usize, help: &str) -> String {
+    format!(
+        r#"<label class="field" for="{id}"><textarea id="{id}" name="{id}" rows="{rows}" placeholder=" " spellcheck="false">{value}</textarea>
+<span>{label}</span></label><p class="hint">{help}</p>"#,
+        id = attr(name),
+        value = esc(value),
+        label = esc(label),
+        help = esc(help),
     )
 }
 

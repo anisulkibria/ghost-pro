@@ -13,7 +13,7 @@ use crate::view::Flash;
 /// Refuse when another website sent the browser here. Opening an admin is a
 /// GET, so that it can be a plain link in a new tab: a form would be stopped
 /// by this page's own policy when it is sent on to another address.
-fn from_here(headers: &HeaderMap) -> Result<()> {
+pub(crate) fn from_here(headers: &HeaderMap) -> Result<()> {
     match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         Some("cross-site" | "same-site") => Err(ProError::Forbidden("Open this from the dashboard.".into())),
         _ => Ok(()),
@@ -28,7 +28,9 @@ async fn open(state: &AppState, tenant: &Tenant, email: Option<&str>) -> Result<
     let origin = state.config.public_origin(&crate::own::host_of(state, tenant).await?);
     crate::sleep::wake(state, tenant).await?;
     match crate::site::sign_in_path(state, tenant, email).await {
-        Ok(path) => Ok(reply::redirect(&format!("{origin}{path}"))),
+        // Past the site's own maintenance page or password too, so that the
+        // admin's previews of the site work.
+        Ok(path) => Ok(reply::redirect(&crate::rules::way_in(state, tenant, &origin, &path).await?)),
         // An older CMS cannot do this; its own sign-in page still works.
         Err(ProError::NotFound(_)) => Ok(reply::redirect(&format!("{origin}/vuuut/"))),
         Err(e) => Err(e),
@@ -63,7 +65,7 @@ pub async fn customer_open(State(state): State<AppState>, headers: HeaderMap, Pa
     reply::or_redirect(&format!("/dashboard/sites/{id}"), &chrome, async {
         from_here(&headers)?;
         let account = auth::account(&state, &headers).await?;
-        let tenant = auth::owned_tenant(&state, &account, &id).await?;
+        let tenant = auth::owned_any(&state, &account, &id).await?;
         open(&state, &tenant, Some(&account.email)).await
     }.await)
 }
@@ -105,6 +107,8 @@ pub async fn hand_over(State(state): State<AppState>, headers: HeaderMap, Path(i
             return Err(ProError::BadRequest("Only a site that is up can change hands.".into()));
         }
         let field = |k: &str| form.get(k).map(|v| v.trim()).unwrap_or("");
+        // The copy belongs to whoever had the site.
+        crate::staging::remove(&state, &tenant.id).await?;
         let message = match field("to") {
             "customer" => to_customer(&state, &tenant, field("email"), field("name"), field("plan"), field("terms"), field("days")).await?,
             "me" => to_owner(&state, &tenant).await?,

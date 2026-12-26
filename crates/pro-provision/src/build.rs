@@ -3,6 +3,7 @@
 //! Each step is recorded as it finishes, in the site's own row, so the screen
 //! can show how far it is and a second attempt starts at the step that
 //! failed. Every step can be run twice without harm.
+use crate::tenant_db::Credentials;
 use crate::{config_file, library};
 use pro_core::secret_box::SecretBox;
 use pro_core::{Config, Plan, ProError, Result, Tenant, TenantStatus};
@@ -24,6 +25,30 @@ pub enum Content {
     ThemeDemo,
     /// A copy of another site here, by its id.
     CopyOf(String),
+    /// One of this platform's backups, by its id.
+    Backup(String),
+    /// A backup somebody uploaded, by its name in the uploads folder.
+    Upload(String),
+    /// A website somewhere else, read by the CMS's own importer.
+    Bring(Bring),
+}
+
+/// Where to bring a site from. Its keys are kept apart, sealed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Bring {
+    /// ghost | wordpress | substack | feed
+    pub source: String,
+    pub url: String,
+    pub username: String,
+    pub members: bool,
+    pub images: bool,
+}
+
+impl Content {
+    /// A whole site, with its own people: there is no admin account to make.
+    pub fn is_whole_site(&self) -> bool {
+        matches!(self, Content::CopyOf(_) | Content::Backup(_) | Content::Upload(_))
+    }
 }
 
 /// Sample content an app can be filled with: `(key, label, command)`.
@@ -57,6 +82,18 @@ pub struct Setup {
     /// Sealed, and gone once the site has it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// The key to bring a site across with: sealed, and gone afterwards.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// What the running step says about itself.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// Closed until it is paid for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pay_first: bool,
+    /// On a staging copy: what its site had when it was copied.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub had: Value,
     /// For the strip on a demo.
     pub theme_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +116,7 @@ pub const STEPS: &[(&str, &str)] = &[
     ("start", "Starting the site and making its database"),
     ("owner", "Creating the admin account"),
     ("content", "Adding the content"),
+    ("bring", "Bringing your content across"),
     ("clean", "Keeping a clean copy"),
     ("open", "Opening the site"),
 ];
@@ -91,7 +129,9 @@ impl Setup {
     /// The steps this site goes through.
     pub fn steps(&self) -> impl Iterator<Item = &'static (&'static str, &'static str)> + '_ {
         STEPS.iter().filter(|(key, _)| match *key {
-            "content" => self.content != Content::Empty || !self.samples.is_empty(),
+            "owner" => !self.content.is_whole_site(),
+            "content" => self.content == Content::ThemeDemo || !self.samples.is_empty(),
+            "bring" => matches!(self.content, Content::Bring(_)),
             "clean" => self.keep_clean,
             _ => true,
         })
@@ -105,6 +145,21 @@ impl Setup {
     pub fn seal_password(&mut self, config: &Config, tenant_id: &str, password: &str) -> Result<()> {
         self.password = Some(SecretBox::load_or_create(&config.data_dir())?.seal(password, &format!("setup:{tenant_id}"))?);
         Ok(())
+    }
+
+    /// The same for the key of the site that is brought across.
+    pub fn seal_key(&mut self, config: &Config, tenant_id: &str, key: &str) -> Result<()> {
+        if !key.is_empty() {
+            self.key = Some(SecretBox::load_or_create(&config.data_dir())?.seal(key, &format!("bring:{tenant_id}"))?);
+        }
+        Ok(())
+    }
+
+    fn open_key(&self, config: &Config, tenant_id: &str) -> String {
+        self.key
+            .as_deref()
+            .and_then(|k| SecretBox::load_or_create(&config.data_dir()).ok()?.open(k, &format!("bring:{tenant_id}")))
+            .unwrap_or_default()
     }
 
     fn open_password(&self, config: &Config, tenant_id: &str) -> Result<String> {
@@ -124,6 +179,15 @@ pub struct Builder<'a> {
     pub plan: Plan,
     /// What a demo is told about being one.
     pub demo: Option<Value>,
+    /// The address of the site this is a staging copy of.
+    pub staging_of: Option<String>,
+    /// The backup or upload to build from, wherever it had to come from.
+    pub archive: Option<PathBuf>,
+}
+
+/// Where uploaded backups wait until a site is made of them.
+pub fn uploads(config: &Config) -> PathBuf {
+    config.data_dir().join("uploads")
 }
 
 /// Where a demo's clean copy is.
@@ -155,6 +219,7 @@ impl Builder<'_> {
                 pro_db::tenants::set_status(self.db, &tenant.id, TenantStatus::Failed).await?;
                 return Err(e);
             }
+            setup.note.clear();
             setup.done.push(key.into());
         }
         setup.now.clear();
@@ -173,18 +238,9 @@ impl Builder<'_> {
             "start" => self.supervisor.ensure_running(tenant).await.map(|_| ()),
             "owner" => {
                 self.supervisor.ensure_running(tenant).await?;
-                // A copied site has its own people already.
-                if !matches!(setup.content, Content::CopyOf(_)) {
-                    let password = setup.open_password(self.config, &tenant.id)?;
-                    crate::lifecycle::complete_setup(
-                        tenant.port,
-                        &setup.owner_name,
-                        &setup.owner_email,
-                        &password,
-                        &tenant.name,
-                    )
+                let password = setup.open_password(self.config, &tenant.id)?;
+                crate::lifecycle::complete_setup(tenant.port, &setup.owner_name, &setup.owner_email, &password, &tenant.name)
                     .await?;
-                }
                 setup.password = None;
                 Ok(())
             }
@@ -203,6 +259,7 @@ impl Builder<'_> {
                 }
                 Ok(())
             }
+            "bring" => self.bring(tenant, setup).await,
             "clean" => {
                 self.supervisor.stop(&tenant.id).await?;
                 let scratch = self.config.data_dir().join("tmp").join(format!("clean-{}", tenant.id));
@@ -229,16 +286,32 @@ impl Builder<'_> {
         self.supervisor.stop(&tenant.id).await?;
         let creds = match self.config.tenant_store()? {
             pro_core::TenantStore::SqliteFile => None,
-            store => Some(crate::tenant_db::create(&store, &tenant.id).await?),
+            store => {
+                // From the beginning: an attempt that stopped halfway leaves
+                // half its tables, and a copy made again has the old ones.
+                crate::tenant_db::drop(&store, &tenant.id).await?;
+                Some(crate::tenant_db::create(&store, &tenant.id).await?)
+            }
         };
 
-        if let Content::CopyOf(source_id) = &setup.content {
-            self.copy_site(source_id, tenant, creds.as_ref()).await?;
-        } else {
-            crate::lifecycle::create_tree(&dir).await?;
+        // A site that came as a file database stays one, wherever this
+        // platform keeps the others.
+        let mut creds = creds;
+        match &setup.content {
+            Content::CopyOf(source_id) => creds = self.copy_site(source_id, tenant, creds).await?,
+            Content::Backup(_) | Content::Upload(_) => {
+                let archive = self.archive.clone().ok_or_else(|| ProError::NotFound("The backup to build from is gone.".into()))?;
+                creds = self.fill_from(&archive, tenant, creds).await?;
+            }
+            _ => {
+                crate::lifecycle::create_tree(&dir).await?;
+                if !tenant.is_own() {
+                    crate::lifecycle::install_themes(self.config, self.supervisor, &dir).await?;
+                }
+            }
         }
 
-        if !tenant.theme.is_empty() {
+        if !tenant.theme.is_empty() && !tenant.is_staging() {
             let theme = library::theme(self.config, self.supervisor.binary(), &tenant.theme).await?;
             library::install(&theme, &dir).await?;
             setup.theme_version = theme.version;
@@ -257,8 +330,11 @@ impl Builder<'_> {
             &self.mail,
             &config_file::database_block(creds.as_ref()),
         );
+        let mut body = body;
+        config_file::set_staging(&mut body, self.staging_of.as_deref());
         config_file::write(&dir, &self.config.tenants.env, &body).await?;
-        if !tenant.theme.is_empty() {
+        // A staging copy wears what its site wears; that is in the database.
+        if !tenant.theme.is_empty() && !tenant.is_staging() {
             // Also makes the database, so a fault in it shows up here with
             // the command's own words and not as a site that will not start.
             self.command(tenant, &["use-theme", "--theme", &tenant.theme]).await?;
@@ -267,35 +343,18 @@ impl Builder<'_> {
     }
 
     /// Fill a new site with everything another one has.
-    async fn copy_site(
-        &self,
-        source_id: &str,
-        tenant: &Tenant,
-        creds: Option<&crate::tenant_db::Credentials>,
-    ) -> Result<()> {
+    async fn copy_site(&self, source_id: &str, tenant: &Tenant, creds: Option<Credentials>) -> Result<Option<Credentials>> {
         let source = pro_db::tenants::get(self.db, source_id).await?;
         let from = self.config.tenant_dir(&source.id);
         if !from.exists() {
             return Err(ProError::NotFound(format!("{} has no files to copy.", source.name)));
         }
-        let to = self.config.tenant_dir(&tenant.id);
         let scratch = self.config.data_dir().join("tmp").join(format!("copy-{}", tenant.id));
         let archive = scratch.with_extension("zip");
         let database = crate::backup::copy_database(&from, &self.config.tenants.env, &scratch).await?;
-        let copied: Result<()> = async {
+        let copied = async {
             crate::pack(&from, &archive, database.clone()).await?;
-            if to.exists() {
-                tokio::fs::remove_dir_all(&to).await?;
-            }
-            crate::unpack(&archive, &to).await?;
-            let dump = to.join(crate::backup::SQL_DUMP);
-            if let (true, Some(creds)) = (dump.exists(), creds) {
-                crate::backup::load_mysql(creds, &dump).await?;
-                tokio::fs::remove_file(&dump).await?;
-            }
-            // Its own backups are the other site's past, not this one's.
-            let _ = tokio::fs::remove_dir_all(to.join("content/backups")).await;
-            Ok(())
+            self.fill_from(&archive, tenant, creds).await
         }
         .await;
         let _ = tokio::fs::remove_file(&archive).await;
@@ -303,6 +362,86 @@ impl Builder<'_> {
             let _ = tokio::fs::remove_file(path).await;
         }
         copied
+    }
+
+    /// Fill a new site from an archive. Answers with the database sign-in it
+    /// uses, which is none for a site that is one file.
+    async fn fill_from(&self, archive: &std::path::Path, tenant: &Tenant, creds: Option<Credentials>) -> Result<Option<Credentials>> {
+        let to = self.config.tenant_dir(&tenant.id);
+        if to.exists() {
+            tokio::fs::remove_dir_all(&to).await?;
+        }
+        crate::lifecycle::create_tree(&to).await?;
+        // Room for a site as large as the plan allows, or a very large one.
+        let most = self.plan.max_storage_bytes.filter(|m| *m > 0).unwrap_or(1 << 40) as u64;
+        crate::backup::unpack_content(archive, &to, most).await?;
+        // Its own backups are the other site's past, not this one's.
+        let _ = tokio::fs::remove_dir_all(to.join("content/backups")).await;
+        let dump = to.join(crate::backup::SQL_DUMP);
+        if dump.exists() {
+            let Some(creds) = creds else {
+                return Err(ProError::BadRequest("That site kept its database on a MySQL server, and sites here are kept in files. It cannot be moved here this way.".into()));
+            };
+            crate::backup::load_mysql(&creds, &dump).await?;
+            tokio::fs::remove_file(&dump).await?;
+            return Ok(Some(creds));
+        }
+        // The file had another name before the CMS was renamed.
+        let found = to.join(crate::backup::db_path(&to));
+        let expected = to.join("content/data/vuuut.db");
+        if found != expected && found.exists() {
+            tokio::fs::rename(&found, &expected).await?;
+        }
+        Ok(None)
+    }
+
+    /// Have the new site fetch another website's content, and wait for it.
+    async fn bring(&self, tenant: &Tenant, setup: &mut Setup) -> Result<()> {
+        let Content::Bring(from) = setup.content.clone() else { return Ok(()) };
+        self.supervisor.ensure_running(tenant).await?;
+        let secret = pro_core::secret_box::site_secret(&self.config.data_dir(), &tenant.id)?;
+        let address = format!("http://127.0.0.1:{}/.vuuut/platform/import", tenant.port);
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(ProError::internal)?;
+        let ask = |request: reqwest::RequestBuilder| {
+            let request = request.header("x-vuuut-platform", &secret);
+            async move {
+                let response = request.send().await.map_err(|_| ProError::Unavailable("The new site did not answer.".into()))?;
+                let ok = response.status().is_success();
+                let body: Value = response.json().await.unwrap_or_default();
+                match (ok, body["error"].as_str()) {
+                    (true, _) => Ok(body),
+                    (false, Some(why)) => Err(ProError::BadRequest(why.to_string())),
+                    _ => Err(ProError::Unavailable("The new site could not bring anything across.".into())),
+                }
+            }
+        };
+        let key = setup.open_key(self.config, &tenant.id);
+        ask(client.post(&address).json(&serde_json::json!({
+            "source": from.source, "url": from.url, "username": from.username,
+            "key": key, "password": key, "members": from.members, "images": from.images,
+        })))
+        .await?;
+        let began = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let now = ask(client.get(&address)).await?["import"].clone();
+            if now["running"].as_bool() == Some(false) {
+                if now["ok"].as_bool() != Some(true) {
+                    return Err(ProError::BadRequest(now["summary"].as_str().unwrap_or("It stopped without saying why.").to_string()));
+                }
+                tracing::info!(tenant = %tenant.slug, "{}", now["summary"].as_str().unwrap_or(""));
+                setup.key = None;
+                return Ok(());
+            }
+            let step: String = now["step"].as_str().unwrap_or("").chars().take(200).collect();
+            if step != setup.note {
+                setup.note = step;
+                self.save(tenant, setup).await?;
+            }
+            if began.elapsed() > Duration::from_secs(3 * 3600) {
+                return Err(ProError::Unavailable("It took longer than three hours, so it was stopped.".into()));
+            }
+        }
     }
 
     async fn command(&self, tenant: &Tenant, args: &[&str]) -> Result<()> {
@@ -357,6 +496,18 @@ pub async fn reset(db: &Db, config: &Arc<Config>, supervisor: &Supervisor, tenan
 }
 
 #[cfg(test)]
+pub(crate) fn tests_tenant() -> Tenant {
+    serde_json::from_value(serde_json::json!({
+        "id": "t1", "slug": "t1", "name": "T", "account_id": "a", "plan_slug": "starter", "status": "active", "port": 1,
+        "period_start": "", "created_at": "", "updated_at": "", "last_request_at": null, "suspended_at": null, "suspended_reason": null,
+        "delete_after": null, "storage_bytes": 0, "notes": null, "billing_mode": "subscription", "purpose": null,
+        "complimentary_until": null, "always_on": false, "noindex": false, "labels": "", "theme": "", "setup": "{}",
+        "reset_at": null, "support_until": null, "next_wake_at": null, "storage_warned": 0, "staging_of": null
+    }))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -366,6 +517,10 @@ mod tests {
         assert_eq!(keys(&Setup::default()), ["files", "start", "owner", "open"]);
         let demo = Setup { content: Content::ThemeDemo, keep_clean: true, ..Default::default() };
         assert_eq!(keys(&demo), ["files", "start", "owner", "content", "clean", "open"]);
+        let copy = Setup { content: Content::Upload("x".into()), ..Default::default() };
+        assert_eq!(keys(&copy), ["files", "start", "open"], "its own people are in it");
+        let brought = Setup { content: Content::Bring(Bring::default()), ..Default::default() };
+        assert_eq!(keys(&brought), ["files", "start", "owner", "bring", "open"]);
     }
 
     #[test]

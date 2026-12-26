@@ -377,12 +377,49 @@ mysql_test!(backup_pruning_skips_the_newest, |pool| {
         .unwrap();
     }
 
-    let pruned = pro_db::backups::take_pruned(&pool, &tenant.id, 2).await.unwrap();
+    let pruned = pro_db::backups::take_pruned(&pool, &tenant.id, 2, false).await.unwrap();
     assert_eq!(pruned.len(), 1, "keeping 2 of 3 should prune exactly 1");
     assert!(pruned[0].1.ends_with("b0.zip"), "the oldest should be pruned, got {:?}", pruned[0]);
 
     // And "keep more than exist" must prune nothing rather than erroring.
-    assert!(pro_db::backups::take_pruned(&pool, &tenant.id, 10).await.unwrap().is_empty());
+    assert!(pro_db::backups::take_pruned(&pool, &tenant.id, 10, false).await.unwrap().is_empty());
+});
+
+// What the tools on a site's page write down: rules, health, uptime, restores
+// and staging copies.
+mysql_test!(the_tools_of_a_site_keep_their_records, |pool| {
+    let account = seed_account(&pool).await;
+    let make = async |slug: &str| {
+        pro_db::tenants::create(&pool, &account, slug, "Site", "starter", "2026-01-01T00:00:00Z", 21000, 21010).await.unwrap()
+    };
+    let (site, copy) = (make("site").await, make("site-staging").await);
+    use pro_db::toolbox as tools;
+    for text in ["first", "Zwölf 🎉"] {
+        tools::save_rules(&pool, &site.id, &serde_json::json!({"closed_text": text})).await.unwrap();
+        tools::save_health(&pool, &site.id, &serde_json::json!([text])).await.unwrap();
+    }
+    assert_eq!(tools::rules(&pool, &site.id).await.unwrap().unwrap()["closed_text"], "Zwölf 🎉");
+    assert_eq!(tools::health(&pool, &site.id).await.unwrap().unwrap().0[0], "Zwölf 🎉");
+    for ok in [true, true, false] {
+        tools::count_check(&pool, &site.id, ok).await.unwrap();
+    }
+    assert_eq!(tools::uptime(&pool, &site.id, 30).await.unwrap().values().next(), Some(&(3, 1)));
+
+    let id = pro_db::backups::begin_restore(&pool, &site.id, "b1", "theme:halogen:source", "push").await.unwrap();
+    pro_db::backups::set_safety(&pool, &id, "b2").await.unwrap();
+    pro_db::backups::finish_restore(&pool, &id, Some("It did not start.")).await.unwrap();
+    let last = pro_db::backups::last_restore(&pool, &site.id).await.unwrap().unwrap();
+    assert_eq!((last.status.as_str(), last.safety_id.as_deref(), last.problem.as_str()), ("failed", Some("b2"), "It did not start."));
+
+    pro_db::tenants::make_staging(&pool, &copy.id, &site, "{}").await.unwrap();
+    assert_eq!(pro_db::tenants::staging_of(&pool, &site.id).await.unwrap().unwrap().id, copy.id);
+    assert_eq!(pro_db::tenants::list_for_account(&pool, &account).await.unwrap().len(), 1);
+
+    pro_db::jobs::enqueue(&pool, "export_site", Some(&site.id), serde_json::json!({})).await.unwrap();
+    assert!(pro_db::jobs::is_queued(&pool, "export_site", &site.id).await.unwrap());
+    tools::forget(&pool, &site.id).await.unwrap();
+    assert!(tools::rules(&pool, &site.id).await.unwrap().is_none());
+    tools::purge(&pool).await.unwrap();
 });
 
 // ---------------------------------------------------------------------------

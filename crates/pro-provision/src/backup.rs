@@ -67,6 +67,60 @@ fn is_excluded(rel: &Path) -> bool {
 /// [`snapshot_database`]; it replaces whatever is on disk at
 /// the tenant's database path (see [`db_path`]) inside the archive.
 pub async fn pack(tenant_dir: &Path, dest: &Path, db_snapshot: Option<PathBuf>) -> Result<u64> {
+    pack_with(tenant_dir, dest, db_snapshot, None).await
+}
+
+/// A site to take away: its content, a config for a server of one's own, and
+/// a page that says what to do with it.
+pub async fn pack_to_take_away(tenant_dir: &Path, dest: &Path, db_snapshot: Option<PathBuf>, url: &str) -> Result<u64> {
+    let config = serde_json::to_vec_pretty(&crate::config_file::for_own_server(url))?;
+    let on_mysql = db_snapshot.as_ref().is_some_and(|p| p.extension().is_some_and(|x| x == "sql"));
+    let readme = read_me(url, on_mysql).into_bytes();
+    pack_with(tenant_dir, dest, db_snapshot, Some(vec![("config.production.json", config), ("README.txt", readme)])).await
+}
+
+fn read_me(url: &str, on_mysql: bool) -> String {
+    let name = url.split("://").nth(1).unwrap_or(url).split(['/', ':']).next().unwrap_or("example.com");
+    let database = if on_mysql {
+        "\nThe database is in database.sql, as this site kept it on a MySQL server. Make an\n\
+         empty database, load the file into it, and put its address into\n\
+         config.production.json:\n\n  \
+         mysql -u USER -p DATABASE < database.sql\n\n  \
+         \"database\": { \"client\": \"mysql\", \"connection\": { \"host\": \"127.0.0.1\",\n  \
+         \"user\": \"USER\", \"password\": \"...\", \"database\": \"DATABASE\" } }\n"
+    } else {
+        ""
+    };
+    format!(
+        "This is all of {url}: posts, members, settings, uploads and themes.\n\
+         It runs on any server with Vuuut.\n\n\
+         1. Install the vuuut program on the server. The guide is at\n   \
+         https://vuuut.com/docs/\n\n\
+         2. Unpack this archive into a folder of its own, and give it to the account\n   \
+         that will run the site:\n\n     \
+         sudo mkdir -p /var/www/{name}\n     \
+         sudo unzip site.zip -d /var/www/{name}\n     \
+         sudo useradd --system --shell /usr/sbin/nologin vuuut\n     \
+         sudo chown -R vuuut:vuuut /var/www/{name}\n\n\
+         3. Point the domain {name} at the server.\n\n\
+         4. Check, install the service and start it:\n\n     \
+         cd /var/www/{name}\n     \
+         sudo -u vuuut VUUUT_ENV=production vuuut doctor\n     \
+         sudo VUUUT_ENV=production vuuut systemd --user vuuut --write\n     \
+         sudo systemctl enable --now vuuut\n\n\
+         Everybody signs in with the email and password they have now, at\n\
+         {url}/vuuut/\n{database}\n\
+         To try it on your own computer first, change \"url\" in config.production.json to\n\
+         http://localhost:1971, remove \"ssl\", and run in this folder:\n\n  \
+         VUUUT_ENV=production vuuut\n\n\
+         Email is set to send directly. Add your own mail server in the site's admin under\n\
+         Settings, Email.\n"
+    )
+}
+
+type Extra = Vec<(&'static str, Vec<u8>)>;
+
+async fn pack_with(tenant_dir: &Path, dest: &Path, db_snapshot: Option<PathBuf>, instead: Option<Extra>) -> Result<u64> {
     let tenant_dir = tenant_dir.to_path_buf();
     let dest = dest.to_path_buf();
     if let Some(parent) = dest.parent() {
@@ -75,12 +129,12 @@ pub async fn pack(tenant_dir: &Path, dest: &Path, db_snapshot: Option<PathBuf>) 
 
     // Zipping a directory tree is blocking, CPU-bound work; on the async
     // runtime it would stall every other task on its thread.
-    tokio::task::spawn_blocking(move || pack_blocking(&tenant_dir, &dest, db_snapshot.as_deref()))
+    tokio::task::spawn_blocking(move || pack_blocking(&tenant_dir, &dest, db_snapshot.as_deref(), instead.as_ref()))
         .await
         .map_err(|e| ProError::internal(format!("backup task failed: {e}")))?
 }
 
-fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> Result<u64> {
+fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>, instead: Option<&Extra>) -> Result<u64> {
     let file = std::fs::File::create(dest)?;
     let mut zip = zip::ZipWriter::new(file);
     let options: zip::write::FileOptions<'_, ()> =
@@ -98,6 +152,11 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
             continue;
         }
         let name = rel.to_string_lossy().replace('\\', "/");
+        // To take away: only the content, and none of the site's own backups,
+        // which are older copies of the same.
+        if instead.is_some() && (!name.starts_with("content") || name.starts_with("content/backups")) {
+            continue;
+        }
 
         if entry.file_type().is_dir() {
             zip.add_directory(format!("{name}/"), options).zip_err()?;
@@ -132,6 +191,11 @@ fn pack_blocking(tenant_dir: &Path, dest: &Path, db_snapshot: Option<&Path>) -> 
             zip.start_file(name, options.large_file(true)).zip_err()?;
             std::io::copy(&mut std::fs::File::open(snapshot)?, &mut zip)?;
         }
+    }
+
+    for (name, bytes) in instead.into_iter().flatten() {
+        zip.start_file(*name, options).zip_err()?;
+        zip.write_all(bytes)?;
     }
 
     let out = zip.finish().zip_err()?;
@@ -225,6 +289,9 @@ pub async fn dump_mysql(connection: &serde_json::Value, into: &Path) -> Result<P
     }
     let out = tokio::process::Command::new("mysqldump")
         .args(["--single-transaction", "--skip-lock-tables", "--no-tablespaces", "--routines", "--triggers"])
+        // About the server's own replication, and asking for it needs rights a
+        // site does not have. “loose” as MariaDB's mysqldump does not know it.
+        .arg("--loose-set-gtid-purged=OFF")
         .arg(format!("--host={}", text("host")))
         .arg(format!("--port={}", connection["port"].as_u64().unwrap_or(3306)))
         .arg(format!("--user={}", text("user")))
@@ -242,12 +309,78 @@ pub async fn dump_mysql(connection: &serde_json::Value, into: &Path) -> Result<P
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
+    let raw = into.with_extension("raw.sql");
+    tokio::fs::rename(into, &raw).await?;
+    let made = make_loadable(&raw, into).await;
+    let _ = tokio::fs::remove_file(&raw).await;
+    made?;
     Ok(into.to_path_buf())
+}
+
+/// A line of a dump, made so that it loads.
+///
+/// Two things in it do not. It names the user each trigger was made by, who is
+/// the site the dump came from, and a server refuses to make something in
+/// another user's name. And a trigger that is a single statement is written
+/// with the semicolon it was made with, which the server that wrote it then
+/// calls a mistake.
+///
+/// Only lines that start as such a statement are looked at: whatever somebody
+/// wrote in a post is inside an INSERT.
+fn loadable(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let statement = [&b"/*!50003 CREATE"[..], b"/*!50013 DEFINER", b"/*!50020 CREATE", b"CREATE DEFINER"];
+    if !statement.iter().any(|s| line.starts_with(s)) {
+        return line.into();
+    }
+    let mut out = line.to_vec();
+    if let Some(start) = out.windows(9).position(|w| w == b"DEFINER=`") {
+        // `user`@`host`: up to and including the fourth backtick.
+        if let Some(end) = out.iter().enumerate().skip(start).filter(|(_, b)| **b == b'`').map(|(n, _)| n).nth(3) {
+            out.drain(start..=end);
+        }
+    }
+    let mistake = b"; */;;";
+    let ends = out.trim_ascii_end().len();
+    if out[..ends].ends_with(mistake) {
+        out.remove(ends - mistake.len());
+    }
+    out.into()
+}
+
+/// Write a dump again with [`loadable`] done to every line.
+async fn make_loadable(dump: &Path, to: &Path) -> Result<()> {
+    let (dump, to) = (dump.to_path_buf(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, Write};
+        let mut from = std::io::BufReader::new(std::fs::File::open(dump)?);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(to)?);
+        let mut line = Vec::new();
+        while from.read_until(b'\n', &mut line)? > 0 {
+            out.write_all(&loadable(&line))?;
+            line.clear();
+        }
+        out.flush()?;
+        Ok(())
+    })
+    .await
+    .map_err(ProError::internal)?
 }
 
 /// Put a dump back into a site's database.
 pub async fn load_mysql(creds: &crate::tenant_db::Credentials, dump: &Path) -> Result<()> {
+    // Dumps made before they were put right on the way out are still around.
+    let ready = dump.with_extension("load.sql");
+    make_loadable(dump, &ready).await?;
+    let loaded = run_mysql(creds, &ready).await;
+    let _ = tokio::fs::remove_file(&ready).await;
+    loaded
+}
+
+async fn run_mysql(creds: &crate::tenant_db::Credentials, dump: &Path) -> Result<()> {
     let out = tokio::process::Command::new("mysql")
+        // Without this the client obeys commands of its own inside the file,
+        // and one of them runs a program on this server.
+        .arg("--binary-mode")
         .arg(format!("--host={}", creds.host))
         .arg(format!("--port={}", creds.port))
         .arg(format!("--user={}", creds.user))
@@ -296,6 +429,90 @@ pub async fn snapshot_database(tenant_dir: &Path, into: &Path) -> Result<Option<
 
     vacuum_into(&db, into).await?;
     Ok(Some(into.to_path_buf()))
+}
+
+/// What an archive somebody uploaded turns out to be.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Inside {
+    /// Unpacked.
+    pub bytes: u64,
+    pub files: usize,
+    /// Its database is SQL for a MySQL server.
+    pub is_sql: bool,
+    /// The address it had.
+    pub url: String,
+}
+
+/// The most files an uploaded archive may have.
+const MOST_FILES: usize = 200_000;
+
+/// Look into an archive before believing it. It came from a stranger.
+pub async fn look_inside(archive: &Path) -> Result<Inside> {
+    let archive = archive.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let not = |why: &str| ProError::BadRequest(format!("This is not a backup of a Vuuut site: {why}."));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?).map_err(|_| not("it is not a zip file"))?;
+        if zip.len() > MOST_FILES {
+            return Err(not("it has too many files"));
+        }
+        let mut inside = Inside { files: zip.len(), ..Default::default() };
+        let mut has_database = false;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).map_err(|_| not("a part of it cannot be read"))?;
+            let name = entry.name().to_string();
+            if entry.enclosed_name().is_none() {
+                return Err(not("it has a file with an unsafe path"));
+            }
+            inside.bytes = inside.bytes.saturating_add(entry.size());
+            if name.starts_with("content/data/") && name.ends_with(".db") {
+                let mut head = [0u8; 16];
+                use std::io::Read;
+                has_database = entry.read_exact(&mut head).is_ok() && &head == b"SQLite format 3\0";
+            } else if name == SQL_DUMP {
+                (has_database, inside.is_sql) = (true, true);
+            } else if name.starts_with("config.") && name.ends_with(".json") && entry.size() < 1_000_000 {
+                let config: serde_json::Value = serde_json::from_reader(&mut entry).unwrap_or_default();
+                inside.url = config["url"].as_str().unwrap_or("").chars().take(200).collect();
+            }
+        }
+        if has_database { Ok(inside) } else { Err(not("there is no database in it")) }
+    })
+    .await
+    .map_err(ProError::internal)?
+}
+
+/// Unpack an archive of a site, but only the site: its content and its
+/// database. Whatever else is in it stays there, and so does everything past
+/// `most` bytes, however small the archive claimed to be.
+pub async fn unpack_content(archive: &Path, dest: &Path, most: u64) -> Result<()> {
+    let (archive, dest) = (archive.to_path_buf(), dest.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?)
+            .map_err(|e| ProError::BadRequest(format!("not a readable archive: {e}")))?;
+        let mut left = most;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).zip_err()?;
+            let Some(rel) = entry.enclosed_name() else {
+                return Err(ProError::BadRequest("The archive has a file with an unsafe path.".into()));
+            };
+            if entry.is_dir() || !(rel.starts_with("content") || rel == Path::new(SQL_DUMP)) {
+                continue;
+            }
+            let target = dest.join(&rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            use std::io::Read;
+            let written = std::io::copy(&mut (&mut entry).take(left + 1), &mut std::fs::File::create(&target)?)?;
+            if written > left {
+                return Err(ProError::BadRequest("The site in this archive is larger than the plan allows.".into()));
+            }
+            left -= written;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(ProError::internal)?
 }
 
 /// Extract an archive into `dest`.
@@ -350,6 +567,22 @@ fn unpack_blocking(archive: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dump_loads_whoever_made_its_triggers() {
+        let said = |l: &str| String::from_utf8(loadable(l.as_bytes()).into_owned()).unwrap();
+        assert_eq!(
+            said("/*!50003 CREATE*/ /*!50017 DEFINER=`vuuut_a`@`%`*/ /*!50003 TRIGGER `t` BEFORE INSERT ON `x` FOR EACH ROW BEGIN\n"),
+            "/*!50003 CREATE*/ /*!50017 */ /*!50003 TRIGGER `t` BEFORE INSERT ON `x` FOR EACH ROW BEGIN\n"
+        );
+        assert_eq!(said("CREATE DEFINER=`a`@`%` PROCEDURE `p`()\n"), "CREATE  PROCEDURE `p`()\n");
+        assert_eq!(
+            said("/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`%`*/ /*!50003 TRIGGER `s` BEFORE INSERT ON `l` FOR EACH ROW SET NEW.s = 1; */;;\n"),
+            "/*!50003 CREATE*/ /*!50017 */ /*!50003 TRIGGER `s` BEFORE INSERT ON `l` FOR EACH ROW SET NEW.s = 1 */;;\n"
+        );
+        let post = "INSERT INTO `posts` VALUES ('CREATE DEFINER=`a`@`%`');\n";
+        assert_eq!(said(post), post, "what people wrote is left alone");
+    }
 
     async fn sample_tenant() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pro-bk-{}", pro_core::ids::object_id()));
@@ -567,6 +800,53 @@ mod tests {
         tokio::fs::remove_file(archive).await.unwrap();
     }
 
+
+    #[tokio::test]
+    async fn a_site_to_take_away_has_nothing_of_ours_in_it() {
+        let dir = sample_tenant().await;
+        tokio::fs::write(dir.join("config.production.json"), r#"{"url":"https://a.example","mail":{"options":{"auth":{"pass":"ours"}}},"hostSettings":{"limits":{}}}"#).await.unwrap();
+        tokio::fs::create_dir_all(dir.join("content/backups")).await.unwrap();
+        tokio::fs::write(dir.join("content/backups/old.zip"), "old").await.unwrap();
+        tokio::fs::write(dir.join(".vuuut.pid"), "1").await.unwrap();
+        let archive = dir.with_extension("away.zip");
+        pack_to_take_away(&dir, &archive, None, "https://a.example").await.unwrap();
+        let mut entries = names(&archive);
+        entries.sort();
+        assert_eq!(entries, ["README.txt", "config.production.json", "content/data/vuuut.db", "content/images/2026/01/pic.jpg"]);
+        let out = dir.with_extension("out");
+        unpack(&archive, &out).await.unwrap();
+        let config = tokio::fs::read_to_string(out.join("config.production.json")).await.unwrap();
+        assert!(config.contains("https://a.example") && !config.contains("ours") && !config.contains("hostSettings"), "{config}");
+        assert!(tokio::fs::read_to_string(out.join("README.txt")).await.unwrap().contains("sudo mkdir -p /var/www/a.example"));
+        for d in [&dir, &out] { tokio::fs::remove_dir_all(d).await.unwrap(); }
+        tokio::fs::remove_file(&archive).await.unwrap();
+    }
+
+    /// An uploaded archive is looked at first, and only the site comes out.
+    #[tokio::test]
+    async fn an_upload_is_checked_and_kept_to_its_size() {
+        let dir = sample_tenant().await;
+        let archive = dir.with_extension("up.zip");
+        pack(&dir, &archive, None).await.unwrap();
+        assert!(look_inside(&archive).await.unwrap_err().to_string().contains("no database"), "bytes that are not SQLite");
+        let mut db = b"SQLite format 3\0".to_vec();
+        db.extend([0u8; 100]);
+        tokio::fs::write(dir.join("content/data/vuuut.db"), db).await.unwrap();
+        pack(&dir, &archive, None).await.unwrap();
+        let inside = look_inside(&archive).await.unwrap();
+        assert_eq!((inside.url.as_str(), inside.is_sql), ("https://a.example", false));
+        assert!(inside.bytes > 600);
+
+        let out = dir.with_extension("out");
+        assert!(unpack_content(&archive, &out, 300).await.is_err(), "larger than allowed");
+        unpack_content(&archive, &out, 10_000).await.unwrap();
+        assert!(out.join("content/images/2026/01/pic.jpg").exists());
+        assert!(!out.join("config.production.json").exists(), "the platform writes that itself");
+        tokio::fs::write(&archive, "hello").await.unwrap();
+        assert!(look_inside(&archive).await.is_err());
+        for d in [&dir, &out] { let _ = tokio::fs::remove_dir_all(d).await; }
+        let _ = tokio::fs::remove_file(&archive).await;
+    }
 
     #[tokio::test]
     async fn an_older_tenant_is_backed_up_from_its_ghost_db() {

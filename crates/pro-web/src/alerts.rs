@@ -73,12 +73,16 @@ pub async fn trouble(state: &AppState) -> Result<Vec<Trouble>> {
         if unusual_errors(q, d) {
             add("errors", &t.id, format!("{} failed to answer {} of its last {} requests.", t.name, q.errors, view::number(q.requests)));
         }
+        let missed = state.tools.down.times(&t.id);
+        if missed >= 2 {
+            add("down", &t.id, format!("{} is running and does not answer. It was asked {missed} times in the last {} minutes.", t.name, missed * 5));
+        }
         let share = h.cpu_ms as f64 / (3_600_000.0 * cores) * 100.0;
         if share >= limit("heavy", 50) {
             add("heavy", &t.id, format!("{} used {share:.0}% of the server’s processor in the last hour, so other sites may be slow.", t.name));
         }
         // Backups are made every night, so two days without one is a fault.
-        if t.created_at < keeping && backups.get(&t.id).is_none_or(|at| *at < keeping) {
+        if t.created_at < keeping && !t.is_staging() && backups.get(&t.id).is_none_or(|at| *at < keeping) {
             add("backup", &t.id, match backups.get(&t.id) {
                 Some(at) => format!("{} was last backed up {}.", t.name, view::when(Some(at))),
                 None => format!("{} has never been backed up.", t.name),
@@ -141,7 +145,8 @@ pub async fn check(state: &AppState) -> Result<()> {
 fn link(a: &Alert) -> &'static str {
     match a.kind.as_str() {
         "backup" => "/backups",
-        "crashing" | "errors" | "heavy" => "/resources",
+        "down" | "crashing" => "/logs",
+        "errors" | "heavy" => "/resources",
         _ => "",
     }
 }

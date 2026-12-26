@@ -198,6 +198,27 @@ pub async fn wait_for_txt(host: &str, value: &str, limit: std::time::Duration) -
     false
 }
 
+/// Every TXT record at a name. `None` when the lookup itself did not work, so
+/// that a nameserver having a bad minute is not read as a missing record.
+pub async fn txt(name: &str) -> Option<Vec<String>> {
+    use hickory_resolver::proto::rr::{RData, RecordType};
+    let resolver = resolver().ok()?;
+    match resolver.lookup(format!("{}.", normalize_host(name)), RecordType::TXT).await {
+        Ok(found) => Some(
+            found
+                .answers()
+                .iter()
+                .filter_map(|r| match &r.data {
+                    RData::TXT(t) => Some(t.txt_data.iter().map(|b| String::from_utf8_lossy(b)).collect::<String>()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        Err(e) if e.is_no_records_found() => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
 pub(crate) fn resolver() -> Result<hickory_resolver::TokioResolver> {
     use hickory_resolver::config::{ResolverConfig, CLOUDFLARE};
     use hickory_resolver::net::runtime::TokioRuntimeProvider;
