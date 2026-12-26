@@ -312,7 +312,7 @@ impl Builder<'_> {
         }
 
         if !tenant.theme.is_empty() && !tenant.is_staging() {
-            let theme = library::theme(self.config, self.supervisor.binary(), &tenant.theme).await?;
+            let theme = library::theme(self.config, &self.supervisor.binary(), &tenant.theme).await?;
             library::install(&theme, &dir).await?;
             setup.theme_version = theme.version;
         }
@@ -460,6 +460,7 @@ pub async fn reset(db: &Db, config: &Arc<Config>, supervisor: &Supervisor, tenan
     let dir = config.tenant_dir(&tenant.id);
     // Its address and settings may have changed since the copy was made.
     let current = config_file::read(&dir, &config.tenants.env).await?;
+    let _hold = supervisor.hold(&tenant.id).await;
     supervisor.stop(&tenant.id).await?;
 
     let aside = config.tenants_dir().join(format!(".resetting-{}", tenant.id));

@@ -109,6 +109,10 @@ fn create_key(path: &PathBuf) -> Result<Vec<u8>> {
         std::fs::create_dir_all(dir).map_err(|e| ProError::internal(format!("{}: {e}", dir.display())))?;
     }
     write_private(path, &key).map_err(|e| ProError::internal(format!("{}: {e}", path.display())))?;
+    // Beside the data, and read by the panel as well as by the agent.
+    if let Some((dir, data)) = path.parent().and_then(|d| Some((d, d.parent()?))) {
+        crate::owner::settle(dir, data);
+    }
     tracing::info!("created the credential key at {}", path.display());
     Ok(key)
 }

@@ -87,8 +87,9 @@ pub async fn put_to_sleep(state: &AppState, tenant: &Tenant, insist: bool) -> Re
 
 /// Start a site, and note that its next wake is unknown again.
 pub async fn wake(state: &AppState, tenant: &Tenant) -> Result<bool> {
-    let started = state.supervisor.ensure_running(tenant).await? == pro_supervisor::StartOutcome::Started;
-    if started {
+    let started = state.supervisor.visit(tenant).await? == pro_supervisor::StartOutcome::Started;
+    // Whoever started it notes this.
+    if started && state.role.has_the_sites() {
         pro_db::tenants::set_next_wake(&state.db, &tenant.id, None).await?;
     }
     Ok(started)

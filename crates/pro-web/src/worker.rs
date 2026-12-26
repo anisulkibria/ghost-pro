@@ -111,6 +111,13 @@ async fn run_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
             }
         }
         "put_back" => crate::restores::put_back_job(state, &tenant_of(state, job).await?, job.payload["restore_id"].as_str().unwrap_or_default()).await,
+        "renew_shares" => {
+            state.set_shares();
+            for t in pro_db::tenants::list(&state.db, None, None, 100_000, 0).await? {
+                state.supervisor.renew_share(&t).await?;
+            }
+            Ok(())
+        }
         "export_site" => crate::restores::make(state, &tenant_of(state, job).await?, "export").await.map(|_| ()),
         "sync_demos" => crate::demos::sync_job(state).await,
         "backup_platform" => crate::offsite::platform_backup(state).await,
@@ -265,12 +272,12 @@ async fn delete_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
     // Another site may get this address one day, and must not find these.
     crate::logs::remove(state, &tenant.slug).await;
     pro_db::toolbox::forget(&state.db, &tenant.id).await?;
-    state.tools.rules.forget(&tenant.id);
+    state.tell(crate::state::News::Rules);
     if tenant.is_own() || tenant.is_staging() || crate::building::never_finished(&tenant) {
         pro_db::tenants::release_names(&state.db, &tenant.id).await?;
     }
     let _ = tokio::fs::remove_file(pro_provision::build::clean_copy(&state.config, &tenant.id)).await;
-    state.hosts.invalidate_all();
+    state.tell(crate::state::News::Hosts);
 
     pro_db::audit::record(
         &state.db,
@@ -338,20 +345,20 @@ async fn restore_job(state: &AppState, job: &pro_db::jobs::Job) -> Result<()> {
     // Closed for non-payment before the restore, closed after it.
     if tenant.status == TenantStatus::Suspended {
         let reason = tenant.suspended_reason.clone().unwrap_or_default();
-        return pro_provision::suspend_site(&state.db, &state.config, &state.supervisor, &tenant, &reason).await;
+        return crate::agent::suspend_site(state, &tenant, &reason).await;
     }
 
     // A restored site comes back active: whatever scheduled its deletion or
     // suspension is a fact about the lost directory, not about this one.
     pro_db::tenants::clear_deletion(&state.db, &tenant.id).await?;
-    state.hosts.invalidate_all();
+    state.tell(crate::state::News::Hosts);
 
     // Re-apply the plan's host settings, so a site restored from before a
     // plan change does not keep serving with the old limits.
     // The plan as the console has it, not as pro.json was written.
     if let Some(plan) = state.live().plan_for(&tenant) {
         let tenant = pro_db::tenants::get(&state.db, tenant_id).await?;
-        pro_provision::apply_plan(&state.db, &state.config, &state.supervisor, &tenant, &plan)
+        crate::agent::apply_plan(state, &tenant, &plan)
             .await?;
     }
 
@@ -450,11 +457,7 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
             "suspending: payment outstanding for more than {grace} days"
         );
 
-        if let Err(e) = pro_provision::suspend_site(
-            &state.db,
-            &state.config,
-            &state.supervisor,
-            &tenant,
+        if let Err(e) = crate::agent::suspend_site(state, &tenant,
             pro_core::suspension::PAYMENT_OUTSTANDING,
         )
         .await

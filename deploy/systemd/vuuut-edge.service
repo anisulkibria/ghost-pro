@@ -1,0 +1,27 @@
+# The public ports. They are held by vuuut-edge.socket, so nobody is turned
+# away while this restarts.
+[Unit]
+Description=Vuuut Pro edge
+After=vuuut-agent.service vuuut-edge.socket
+Requires=vuuut-edge.socket
+Wants=vuuut-agent.service
+
+[Service]
+ExecStart=@RUN@/data/platform/vuuut-pro edge
+WorkingDirectory=@RUN@
+Environment=PRO_ENV=production
+User=@USER@
+Group=@USER@
+Restart=always
+RestartSec=1
+TimeoutStopSec=20
+LimitNOFILE=262144
+OOMScoreAdjust=-500
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=@RUN@/data
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

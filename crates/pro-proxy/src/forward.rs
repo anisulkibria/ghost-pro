@@ -93,31 +93,7 @@ impl Forwarder {
             .map(|p| p.as_str().to_string())
             .unwrap_or_else(|| "/".into());
 
-        let headers = request.headers_mut();
-
-        for name in HOP_BY_HOP.iter().chain(CLIENT_CONTROLLED) {
-            headers.remove(*name);
-        }
-
-        // The tenant's Vuuut builds absolute URLs from its configured `url`,
-        // not from this header, so `Host` is mostly informational — but it is
-        // what a `Host`-based check inside the site would see, so it carries
-        // the hostname the visitor actually used.
-        use axum::http::HeaderValue;
-        if let Ok(value) = HeaderValue::from_str(public_host) {
-            headers.insert(axum::http::header::HOST, value.clone());
-            headers.insert("x-forwarded-host", value);
-        }
-        if let Some(ip) = client_ip {
-            if let Ok(value) = HeaderValue::from_str(&ip.to_string()) {
-                headers.insert("x-forwarded-for", value.clone());
-                headers.insert("x-real-ip", value);
-            }
-        }
-        if let Ok(value) = HeaderValue::from_str(client_scheme) {
-            headers.insert("x-forwarded-proto", value);
-        }
-
+        prepare(&mut request, client_ip, public_host, client_scheme);
         *request.uri_mut() = format!("http://127.0.0.1:{port}{path_and_query}")
             .parse()
             .map_err(|e| ProError::internal(format!("could not build tenant uri: {e}")))?;
@@ -142,6 +118,69 @@ impl Forwarder {
             axum::body::Body::new(body),
         ))
     }
+}
+
+/// Take off what the visitor may not say, and put on what was seen.
+fn prepare(request: &mut axum::extract::Request, client_ip: Option<std::net::IpAddr>, public_host: &str, client_scheme: &str) {
+    let headers = request.headers_mut();
+
+    for name in HOP_BY_HOP.iter().chain(CLIENT_CONTROLLED) {
+        headers.remove(*name);
+    }
+
+    // The tenant's Vuuut builds absolute URLs from its configured `url`,
+    // not from this header, so `Host` is mostly informational — but it is
+    // what a `Host`-based check inside the site would see, so it carries
+    // the hostname the visitor actually used.
+    use axum::http::HeaderValue;
+    if let Ok(value) = HeaderValue::from_str(public_host) {
+        headers.insert(axum::http::header::HOST, value.clone());
+        headers.insert("x-forwarded-host", value);
+    }
+    if let Some(ip) = client_ip {
+        if let Ok(value) = HeaderValue::from_str(&ip.to_string()) {
+            headers.insert("x-forwarded-for", value.clone());
+            headers.insert("x-real-ip", value);
+        }
+    }
+    if let Ok(value) = HeaderValue::from_str(client_scheme) {
+        headers.insert("x-forwarded-proto", value);
+    }
+}
+
+/// Hand a request to the panel, which is another program on this machine. It
+/// listens on a socket in a folder that sites cannot see.
+pub async fn to_panel(
+    socket: &std::path::Path,
+    mut request: axum::extract::Request,
+    client_ip: Option<std::net::IpAddr>,
+    public_host: &str,
+    client_scheme: &str,
+) -> Result<axum::response::Response> {
+    let away = |e: &dyn std::fmt::Display| {
+        tracing::warn!("the panel at {}: {e}", socket.display());
+        ProError::Unavailable("The dashboard is restarting. Please try again in a moment.".into())
+    };
+    let path = request.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+    prepare(&mut request, client_ip, public_host, client_scheme);
+    *request.uri_mut() = path.parse().map_err(|e| ProError::internal(format!("could not build the panel's uri: {e}")))?;
+    *request.version_mut() = axum::http::Version::HTTP_11;
+    let stream = tokio::net::UnixStream::connect(socket).await.map_err(|e| away(&e))?;
+    // A connection for each request: these are a person's clicks, not a
+    // page's forty pictures.
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.map_err(|e| away(&e))?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::debug!("connection to the panel: {e}");
+        }
+    });
+    let response = sender.send_request(request).await.map_err(|e| away(&e))?;
+    let (mut parts, body) = response.into_parts();
+    for name in HOP_BY_HOP {
+        parts.headers.remove(*name);
+    }
+    Ok(axum::response::Response::from_parts(parts, axum::body::Body::new(body)))
 }
 
 /// The client's IP, honouring a trusted proxy in front when configured.

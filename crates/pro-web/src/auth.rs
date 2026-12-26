@@ -452,6 +452,7 @@ mod tests {
             certs: Default::default(),
             metering: Default::default(),
             tools: Default::default(),
+            role: Default::default(),
         };
 
         let err = owned_tenant(&state, &mine, &their_site.id).await.unwrap_err();

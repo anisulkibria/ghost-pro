@@ -7,11 +7,12 @@
 //! the first operator login, because a platform with no staff cannot be
 //! administered through its own console.
 use pro_core::{Config, ProError, Result, StaffRole};
+use pro_web::state::Role;
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 
 pub enum Command {
-    Serve,
+    Serve(Role),
     Setup(Args),
     Doctor,
     /// Print the resolved tenant CMS binary, for `run.sh`.
@@ -20,6 +21,9 @@ pub enum Command {
     CreateStaff(Args),
     RestorePlatform(Args),
     RestoreSites,
+    /// Copy the platform's database file as it is at one moment, for
+    /// `deploy/switch-platform.sh`.
+    CopyDb(Args),
     Help,
     Version,
 }
@@ -39,7 +43,7 @@ impl Args {
 pub fn parse() -> Command {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (name, rest) = match argv.split_first() {
-        None => return Command::Serve,
+        None => return Command::Serve(Role::All),
         Some((first, rest)) => (first.as_str(), rest),
     };
 
@@ -65,7 +69,10 @@ pub fn parse() -> Command {
     let args = Args(args);
 
     match name {
-        "serve" | "start" | "run" => Command::Serve,
+        "serve" | "start" | "run" => Command::Serve(Role::All),
+        "edge" => Command::Serve(Role::Edge),
+        "panel" => Command::Serve(Role::Panel),
+        "agent" => Command::Serve(Role::Agent),
         "setup" | "install" => Command::Setup(args),
         "doctor" | "check" => Command::Doctor,
         "tenant-binary" => Command::TenantBinary,
@@ -73,6 +80,7 @@ pub fn parse() -> Command {
         "restore-platform" => Command::RestorePlatform(args),
         "restore-sites" => Command::RestoreSites,
         "create-staff" | "createstaff" | "staff" => Command::CreateStaff(args),
+        "copy-db" => Command::CopyDb(args),
         "version" | "--version" | "-V" => Command::Version,
         _ => Command::Help,
     }
@@ -86,7 +94,9 @@ USAGE
     vuuut-pro [command] [options]
 
 COMMANDS
-    serve                 Run the platform (the default)
+    serve                 Run the platform in one process (the default)
+    edge, panel, agent    Run one part of it, for a server with systemd:
+                          the public ports, the screens, and the sites
     setup                 Write pro.json interactively
     doctor                Check this machine can serve the current config
     db                    Create and check the database, on either engine
@@ -864,4 +874,13 @@ fn ask(prompt: &str, default: Option<&str>) -> Result<String> {
     } else {
         Ok(value)
     }
+}
+
+pub async fn copy_db(args: Args) -> Result<()> {
+    let to = args.get("to").ok_or_else(|| ProError::Config("--to is required".into()))?;
+    let from = Config::load(None)?.db_target()?.sqlite_path().ok_or_else(|| ProError::Config("the database is not a file".into()))?;
+    if let Some(dir) = std::path::Path::new(to).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    pro_provision::backup::vacuum_into(&from, std::path::Path::new(to)).await
 }

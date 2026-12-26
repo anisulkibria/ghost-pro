@@ -409,7 +409,7 @@ async fn change_plan_inner(
 
     let provider_name = live.billing_provider();
     if provider_name == "none" {
-        pro_provision::apply_plan(&state.db, &state.config, &state.supervisor, &tenant, &plan)
+        crate::agent::apply_plan(state, &tenant, &plan)
             .await?;
         pro_db::audit::record(
             &state.db,

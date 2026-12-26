@@ -6,7 +6,7 @@ use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use crate::Running;
 
 /// One look at the server.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Look {
     /// Percent of all processors together.
     pub cpu: f64,
@@ -26,7 +26,7 @@ pub struct Look {
 }
 
 /// One site's process.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Process {
     pub tenant_id: String,
     /// Processor time since the last look.

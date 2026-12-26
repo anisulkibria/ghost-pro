@@ -1,13 +1,21 @@
 //! The process registry.
+use pro_core::config::Isolation;
 use pro_core::{Config, ProError, Result, Tenant};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+
+use crate::link::Link;
+use crate::unit::{self, Share};
 
 /// A tenant process that is up.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Running {
     pub tenant_id: String,
     pub port: u16,
@@ -25,22 +33,33 @@ pub enum StartOutcome {
     Started,
 }
 
+/// A process, however it was started.
+enum Proc {
+    /// A child of this program, which ends with it.
+    Child(Child),
+    /// A systemd service of its own.
+    Unit(u32),
+}
+
 /// One tenant's slot in the registry.
 ///
-/// The `Mutex<Option<Child>>` is per tenant, not global, which is what lets
+/// The `Mutex<Option<Proc>>` is per tenant, not global, which is what lets
 /// two different tenants start at the same time while ten simultaneous
 /// requests for *one* hibernating tenant start it exactly once. Without that
 /// per-tenant serialisation, a burst of traffic to a sleeping site spawns a
 /// burst of processes, all but one of which fail to bind the port and die —
 /// and the one that survives is whichever won a race.
 struct Slot {
-    lock: Mutex<Option<Child>>,
+    lock: Mutex<Option<Proc>>,
     meta: std::sync::Mutex<Option<Running>>,
+    /// How many are working on the site's files right now, see [`Hold`].
+    held: AtomicUsize,
+    free: Notify,
 }
 
 impl Slot {
     fn new() -> Self {
-        Self { lock: Mutex::new(None), meta: std::sync::Mutex::new(None) }
+        Self { lock: Mutex::new(None), meta: std::sync::Mutex::new(None), held: AtomicUsize::new(0), free: Notify::new() }
     }
 
     fn snapshot(&self) -> Option<Running> {
@@ -56,6 +75,45 @@ impl Slot {
             Err(p) => *p.into_inner() = running,
         }
     }
+
+    fn is_held(&self) -> bool {
+        self.held.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// While one of these is there, visitors of the site wait instead of starting
+/// it: its files are being changed, or it is on its way to another version.
+/// They notice a slow page, which is all there is to notice.
+pub struct Hold<'a> {
+    supervisor: &'a Supervisor,
+    slot: Arc<Slot>,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.slot.held.fetch_sub(1, Ordering::SeqCst);
+        self.slot.free.notify_waiters();
+        self.supervisor.changed();
+    }
+}
+
+/// How long a visitor waits for that.
+const PATIENCE: Duration = Duration::from_secs(90);
+
+/// A site that stopped by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crash {
+    pub tenant_id: String,
+    /// The kernel stopped it: it used more memory than its plan has.
+    pub memory: bool,
+}
+
+/// What another program sees of this one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Scene {
+    pub n: u64,
+    pub running: Vec<Running>,
+    pub held: Vec<String>,
 }
 
 pub struct Supervisor {
@@ -66,14 +124,77 @@ pub struct Supervisor {
     vuuut_binary: PathBuf,
     slots: std::sync::Mutex<HashMap<String, Arc<Slot>>>,
     /// Sites that stopped by themselves, once for each time.
-    crashes: std::sync::Mutex<Vec<String>>,
+    crashes: std::sync::Mutex<Vec<Crash>>,
+    /// What a site on each plan may take of the server.
+    shares: std::sync::RwLock<HashMap<String, Share>>,
+    /// Counts every change to who is running.
+    scene: tokio::sync::watch::Sender<u64>,
+    /// The agent, when it is another program that runs the sites. The slots
+    /// here are then a copy of what it said last.
+    agent: Option<Link>,
 }
 
 impl Supervisor {
     pub fn new(config: Arc<Config>) -> Result<Self> {
         let vuuut_binary = resolve_binary(&config)?;
         tracing::info!("tenant processes will run {}", vuuut_binary.display());
-        Ok(Self { config, vuuut_binary, slots: std::sync::Mutex::new(HashMap::new()), crashes: Default::default() })
+        if config.tenants.isolation == Isolation::Systemd && !pro_core::owner::is_root() {
+            return Err(ProError::Config(
+                "tenants.isolation is “systemd”, which gives every site a user of its own. Only root can do that: \
+                 run `vuuut-pro agent` as root, with `vuuut-pro panel` and `vuuut-pro edge` beside it (see INSTALL.md)."
+                    .into(),
+            ));
+        }
+        Ok(Self::with(config, vuuut_binary, None))
+    }
+
+    /// One that has the agent do it.
+    pub fn at_a_distance(config: Arc<Config>) -> Self {
+        let binary = resolve_binary(&config).unwrap_or_default();
+        let link = Link::new(&config.agent_socket());
+        Self::with(config, binary, Some(link))
+    }
+
+    fn with(config: Arc<Config>, vuuut_binary: PathBuf, agent: Option<Link>) -> Self {
+        Self {
+            config,
+            vuuut_binary,
+            slots: Default::default(),
+            crashes: Default::default(),
+            shares: Default::default(),
+            scene: tokio::sync::watch::channel(0).0,
+            agent,
+        }
+    }
+
+    /// The agent, when the sites are run by another program.
+    pub fn agent(&self) -> Option<&Link> {
+        self.agent.as_ref()
+    }
+
+    fn isolated(&self) -> bool {
+        self.config.tenants.isolation == Isolation::Systemd
+    }
+
+    pub fn uid(&self, tenant: &Tenant) -> u32 {
+        self.config.tenants.uid_base + u32::from(tenant.port)
+    }
+
+    /// What a site on each plan may take, by the plan's slug.
+    pub fn set_shares(&self, shares: HashMap<String, Share>) {
+        *self.shares.write().unwrap_or_else(|p| p.into_inner()) = shares;
+    }
+
+    fn share(&self, tenant: &Tenant) -> Share {
+        self.shares.read().unwrap_or_else(|p| p.into_inner()).get(&tenant.plan_slug).copied().unwrap_or_default()
+    }
+
+    /// Hold a running site to what its plan has now.
+    pub async fn renew_share(&self, tenant: &Tenant) -> Result<()> {
+        if self.isolated() && self.agent.is_none() && self.is_running(&tenant.id) {
+            unit::set_share(&tenant.id, self.share(tenant)).await?;
+        }
+        Ok(())
     }
 
     fn slot(&self, tenant_id: &str) -> Arc<Slot> {
@@ -84,12 +205,16 @@ impl Supervisor {
         slots.entry(tenant_id.to_string()).or_insert_with(|| Arc::new(Slot::new())).clone()
     }
 
-    fn crashed(&self, tenant_id: &str) {
-        self.crashes.lock().unwrap_or_else(|p| p.into_inner()).push(tenant_id.to_string());
+    fn changed(&self) {
+        self.scene.send_modify(|n| *n += 1);
+    }
+
+    fn crashed(&self, tenant_id: &str, memory: bool) {
+        self.crashes.lock().unwrap_or_else(|p| p.into_inner()).push(Crash { tenant_id: tenant_id.to_string(), memory });
     }
 
     /// Who crashed since this was last asked. A site is named once per crash.
-    pub fn take_crashes(&self) -> Vec<String> {
+    pub fn take_crashes(&self) -> Vec<Crash> {
         std::mem::take(&mut *self.crashes.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
@@ -110,44 +235,211 @@ impl Supervisor {
         self.running().len()
     }
 
+    // ---- what other programs see -------------------------------------------
+
+    fn scene_now(&self) -> Scene {
+        let held = {
+            let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            slots.iter().filter(|(_, s)| s.is_held()).map(|(id, _)| id.clone()).collect()
+        };
+        Scene { n: *self.scene.borrow(), running: self.running(), held }
+    }
+
+    /// Who is running, as soon as it is something else than `seen`.
+    pub async fn watch(&self, seen: u64) -> Scene {
+        let mut news = self.scene.subscribe();
+        if *news.borrow_and_update() == seen {
+            let _ = tokio::time::timeout(Duration::from_secs(20), news.changed()).await;
+        }
+        self.scene_now()
+    }
+
+    /// Keep the copy here like the agent's, for ever. When the agent is away
+    /// the last word stands: the sites are running all the same.
+    pub async fn follow(&self) {
+        let Some(link) = &self.agent else { return };
+        let mut seen = u64::MAX;
+        loop {
+            match link.ask(&json!({"do": "watch", "seen": seen})).await.and_then(|v| Ok(serde_json::from_value::<Scene>(v)?)) {
+                Ok(scene) => {
+                    seen = scene.n;
+                    self.copy(scene);
+                }
+                Err(e) => {
+                    tracing::debug!("cannot follow the agent: {e}");
+                    // It may count from the beginning when it is back.
+                    seen = u64::MAX;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+
+    fn copy(&self, scene: Scene) {
+        let known: Vec<String> = self.slots.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
+        for id in known.iter().filter(|id| !scene.running.iter().any(|r| r.tenant_id == **id)) {
+            self.slot(id).set(None);
+        }
+        for id in known.iter().chain(&scene.held) {
+            let held = usize::from(scene.held.contains(id));
+            let slot = self.slot(id);
+            if slot.held.swap(held, Ordering::SeqCst) != held && held == 0 {
+                slot.free.notify_waiters();
+            }
+        }
+        for r in scene.running {
+            self.slot(&r.tenant_id.clone()).set(Some(r));
+        }
+    }
+
+    // ---- starting ----------------------------------------------------------
+
+    /// Keep visitors from starting this site until the [`Hold`] is dropped.
+    /// Whoever holds it may start and stop it as they need.
+    pub async fn hold(&self, tenant_id: &str) -> Hold<'_> {
+        let slot = self.slot(tenant_id);
+        slot.held.fetch_add(1, Ordering::SeqCst);
+        self.changed();
+        if self.scene.receiver_count() > 0 {
+            // The edge hears of it in a moment. Requests it let through before
+            // that find the site still there.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        Hold { supervisor: self, slot }
+    }
+
+    /// Start a site for somebody who wants to see it, after whoever is
+    /// working on it is done.
+    pub async fn visit(&self, tenant: &Tenant) -> Result<StartOutcome> {
+        let slot = self.slot(&tenant.id);
+        if let Some(link) = &self.agent {
+            if !slot.is_held() && slot.snapshot().is_some() {
+                return Ok(StartOutcome::AlreadyUp);
+            }
+            return self.have_started(link, "visit", tenant).await;
+        }
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while slot.is_held() {
+            let freed = slot.free.notified();
+            // Let go between the question and the wait.
+            if !slot.is_held() {
+                break;
+            }
+            // Woken now and then too, in case the call was missed.
+            let _ = tokio::time::timeout(Duration::from_millis(500), freed).await;
+            if tokio::time::Instant::now() > deadline {
+                return Err(ProError::Unavailable("This site is being worked on. Please try again in a few minutes.".into()));
+            }
+        }
+        self.ensure_running(tenant).await
+    }
+
+    async fn have_started(&self, link: &Link, how: &str, tenant: &Tenant) -> Result<StartOutcome> {
+        let answer = link.ask(&json!({"do": how, "tenant": tenant})).await?;
+        if let Ok(running) = serde_json::from_value::<Running>(answer["running"].clone()) {
+            self.slot(&tenant.id).set(Some(running));
+        }
+        Ok(if answer["started"].as_bool() == Some(true) { StartOutcome::Started } else { StartOutcome::AlreadyUp })
+    }
+
+    /// A request to this site did not get through: look again before the next.
+    pub fn doubt(&self, tenant_id: &str) {
+        if self.agent.is_some() {
+            self.slot(tenant_id).set(None);
+        }
+    }
+
+    /// Whether the process in a slot is still there, and if not, that it
+    /// crashed.
+    async fn look(&self, tenant_id: &str, slot: &Slot, guard: &mut Option<Proc>) -> bool {
+        let ended = match guard.as_mut() {
+            None => return false,
+            Some(Proc::Child(child)) => match child.try_wait() {
+                Ok(None) => return true,
+                Ok(Some(status)) => status.to_string(),
+                Err(e) => {
+                    tracing::warn!(tenant = %tenant_id, "could not check tenant process: {e}");
+                    return true;
+                }
+            },
+            Some(Proc::Unit(pid)) if unit::is_alive(tenant_id, *pid) => return true,
+            Some(Proc::Unit(_)) => String::new(),
+        };
+        let (ended, memory) = if ended.is_empty() { unit::ending(tenant_id).await } else { (ended, false) };
+        tracing::warn!(tenant = %tenant_id, memory, "tenant process exited on its own ({ended})");
+        self.crashed(tenant_id, memory);
+        *guard = None;
+        slot.set(None);
+        self.changed();
+        false
+    }
+
     /// Start `tenant` if it is not already up, and wait until it answers.
     ///
     /// Safe to call concurrently for the same tenant: the per-tenant lock
     /// means the first caller starts it and the rest wait for that start and
     /// then see `AlreadyUp`.
     pub async fn ensure_running(&self, tenant: &Tenant) -> Result<StartOutcome> {
+        if let Some(link) = &self.agent {
+            return self.have_started(link, "start", tenant).await;
+        }
         let slot = self.slot(&tenant.id);
         let mut guard = slot.lock.lock().await;
 
         // Re-check under the lock. Between us taking the lock and the previous
-        // holder releasing it, the tenant may have been started by them.
-        if let Some(child) = guard.as_mut() {
-            match child.try_wait() {
-                // Still running.
-                Ok(None) => return Ok(StartOutcome::AlreadyUp),
-                // It exited while we were not looking — a crash. Fall through
-                // and start a replacement, which is the whole point of
-                // supervising rather than just spawning.
-                Ok(Some(status)) => {
-                    tracing::warn!(
-                        tenant = %tenant.slug,
-                        "tenant process exited on its own ({status}); restarting"
-                    );
-                    self.crashed(&tenant.id);
-                    *guard = None;
+        // holder releasing it, the tenant may have been started by them. One
+        // that crashed is replaced, which is the whole point of supervising
+        // rather than just spawning.
+        if self.look(&tenant.id, &slot, &mut guard).await {
+            // A process that is on its way out is still there for a moment,
+            // and answers nobody any more.
+            let mut answers = is_open(tenant.port).await;
+            for _ in 0..20 {
+                if answers || !self.look(&tenant.id, &slot, &mut guard).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                answers = is_open(tenant.port).await;
+            }
+            if answers {
+                return Ok(StartOutcome::AlreadyUp);
+            }
+            match guard.take() {
+                None => {}
+                Some(proc) => {
+                    tracing::warn!(tenant = %tenant.slug, "it runs and does not listen; starting it again");
+                    self.crashed(&tenant.id, false);
+                    match proc {
+                        Proc::Child(mut child) => {
+                            let _ = child.kill().await;
+                        }
+                        Proc::Unit(_) => unit::stop(&tenant.id).await?,
+                    }
                     slot.set(None);
                 }
-                Err(e) => {
-                    tracing::warn!(tenant = %tenant.slug, "could not check tenant process: {e}");
-                }
+            }
+        }
+        let here = |pid: u32| Running { tenant_id: tenant.id.clone(), port: tenant.port, pid, started_at: pro_core::now_iso() };
+        if self.isolated() {
+            // Up since before this program started.
+            if let Some(pid) = unit::running(&tenant.id).await {
+                *guard = Some(Proc::Unit(pid));
+                slot.set(Some(here(pid)));
+                self.changed();
+                return Ok(StartOutcome::AlreadyUp);
             }
         }
 
         self.clear_port(tenant).await?;
-        let child = self.spawn(tenant).await?;
-        let pid = child.id().unwrap_or(0);
-        let _ = tokio::fs::write(self.pid_path(&tenant.id), pid.to_string()).await;
-        *guard = Some(child);
+        let proc = self.spawn(tenant).await?;
+        let pid = match &proc {
+            Proc::Child(c) => c.id().unwrap_or(0),
+            Proc::Unit(pid) => *pid,
+        };
+        if matches!(proc, Proc::Child(_)) {
+            let _ = tokio::fs::write(self.pid_path(&tenant.id), pid.to_string()).await;
+        }
+        *guard = Some(proc);
 
         // Wait for the port before reporting success, so a caller that got
         // `Started` can proxy immediately. A tenant runs its migrations
@@ -155,37 +447,67 @@ impl Supervisor {
         // Watched while it starts: a site that cannot start (a broken config, a
         // failed migration) exits at once, and waiting out the whole timeout
         // would only make every visitor wait for the same bad news.
-        let deadline = std::time::Duration::from_secs(self.config.tenants.start_timeout_secs);
+        let deadline = Duration::from_secs(self.config.tenants.start_timeout_secs);
         let started = {
-            let child = guard.as_mut().expect("spawned just above");
+            let ended = async {
+                match guard.as_mut() {
+                    Some(Proc::Child(child)) => child.wait().await.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()),
+                    _ => loop {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if !unit::is_alive(&tenant.id, pid) {
+                            break unit::ending(&tenant.id).await.0;
+                        }
+                    },
+                }
+            };
             tokio::select! {
                 biased;
-                exit = child.wait() => Err(ProError::Unavailable(format!(
-                    "{} stopped while it was starting ({}); its log says why",
-                    tenant.slug,
-                    exit.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string())
+                exit = ended => Err(ProError::Unavailable(format!(
+                    "{} stopped while it was starting ({exit}); its log says why", tenant.slug
                 ))),
                 up = wait_for_port(tenant.port, deadline) => up,
             }
         };
         if let Err(e) = started {
-            self.crashed(&tenant.id);
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill().await;
+            let memory = self.isolated() && unit::ending(&tenant.id).await.1;
+            self.crashed(&tenant.id, memory);
+            match guard.take() {
+                Some(Proc::Child(mut child)) => {
+                    let _ = child.kill().await;
+                }
+                Some(Proc::Unit(_)) => {
+                    let _ = unit::stop(&tenant.id).await;
+                }
+                None => {}
             }
             slot.set(None);
+            self.changed();
             return Err(e);
         }
 
-        let running = Running {
-            tenant_id: tenant.id.clone(),
-            port: tenant.port,
-            pid,
-            started_at: pro_core::now_iso(),
-        };
-        slot.set(Some(running));
+        slot.set(Some(here(pid)));
+        self.changed();
         tracing::info!(tenant = %tenant.slug, port = tenant.port, pid, "tenant started");
         Ok(StartOutcome::Started)
+    }
+
+    /// Take note of the sites that are up already. With systemd they do not
+    /// end when this program does.
+    pub async fn adopt(&self, tenants: &[Tenant]) -> usize {
+        if !self.isolated() || self.agent.is_some() {
+            return 0;
+        }
+        let mut n = 0;
+        for t in tenants {
+            if let Some(pid) = unit::running(&t.id).await {
+                let slot = self.slot(&t.id);
+                *slot.lock.lock().await = Some(Proc::Unit(pid));
+                slot.set(Some(Running { tenant_id: t.id.clone(), port: t.port, pid, started_at: pro_core::now_iso() }));
+                n += 1;
+            }
+        }
+        self.changed();
+        n
     }
 
     fn pid_path(&self, tenant_id: &str) -> PathBuf {
@@ -218,7 +540,7 @@ impl Supervisor {
                     libc::kill(pid as libc::pid_t, libc::SIGTERM);
                 }
                 for _ in 0..100 {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     if tokio::net::TcpStream::connect(&addr).await.is_err() {
                         return Ok(());
                     }
@@ -238,16 +560,16 @@ impl Supervisor {
         else {
             return false;
         };
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .starts_with(&*self.vuuut_binary.to_string_lossy())
+        let runs = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let kept = self.config.data_dir().join("versions");
+        runs.starts_with(&*self.vuuut_binary.to_string_lossy()) || runs.starts_with(&*kept.to_string_lossy())
     }
 
     /// Launch the process.
     ///
     /// Two things here are load-bearing:
     ///
-    /// * **`current_dir`** is the tenant's directory. Vuuut reads
+    /// * **The working directory** is the tenant's directory. Vuuut reads
     ///   `config.production.json` from its working directory and resolves
     ///   `contentPath` and the database path relative to it, so the working
     ///   directory *is* how a tenant is told which site it is. Nothing is
@@ -256,7 +578,7 @@ impl Supervisor {
     ///   env-var layer parses values as scalars only, so a JSON object
     ///   arriving that way becomes a *string* and the limits silently vanish.
     ///   It has to be in the config file, which is `pro-provision`'s job.
-    async fn spawn(&self, tenant: &Tenant) -> Result<Child> {
+    async fn spawn(&self, tenant: &Tenant) -> Result<Proc> {
         let dir = self.config.tenant_dir(&tenant.id);
         if !dir.join(format!("config.{}.json", self.config.tenants.env)).exists() {
             return Err(ProError::Internal(format!(
@@ -275,22 +597,43 @@ impl Supervisor {
         tokio::fs::create_dir_all(&log_dir).await?;
         let log_path = log_dir.join(format!("{}.log", tenant.slug));
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
-        let log_err = log.try_clone()?;
+        // Read by the panel, whose folder it is in.
+        pro_core::owner::settle(&log_path, &log_dir);
 
-        let mut cmd = Command::new(&self.vuuut_binary);
-        cmd.current_dir(&dir)
-            .env("VUUUT_ENV", &self.config.tenants.env)
+        let binary = self.binary_for(tenant);
+        let env = vec![
+            ("VUUUT_ENV".to_string(), self.config.tenants.env.clone()),
             // The tenant binds loopback only. Every request reaches it
             // through this platform's proxy, so a tenant cannot be addressed
             // directly from outside even if its port were guessed.
-            .env("VUUUT_SERVER__HOST", "127.0.0.1")
-            .env("VUUUT_SERVER__PORT", tenant.port.to_string())
-            // How the platform is recognised when it asks the site something.
-            // Given here and not in the config file, so it is in no backup.
-            .env(
-                "VUUUT_HOST_SETTINGS__PLATFORM__SECRET",
-                pro_core::secret_box::site_secret(&self.config.data_dir(), &tenant.id)?,
-            )
+            ("VUUUT_SERVER__HOST".into(), "127.0.0.1".into()),
+            ("VUUUT_SERVER__PORT".into(), tenant.port.to_string()),
+        ];
+        // How the platform is recognised when it asks the site something.
+        // Given here and not in the config file, so it is in no backup.
+        let secret = ("VUUUT_HOST_SETTINGS__PLATFORM__SECRET", pro_core::secret_box::site_secret(&self.config.data_dir(), &tenant.id)?);
+
+        if self.isolated() {
+            self.make_its_own(tenant, &dir).await?;
+            let env_file = self.config.run_dir().join("env").join(&tenant.id);
+            write_private(&env_file, &format!("{}={}\n", secret.0, secret.1))?;
+            let (data, base) = (self.config.data_dir(), self.config.base_dir.clone());
+            return unit::start(unit::Start {
+                place: self.place(tenant, &binary, &dir, &data, &base),
+                log: &log_path,
+                env_file: &env_file,
+                env,
+                share: self.share(tenant),
+            })
+            .await
+            .map(Proc::Unit);
+        }
+
+        let log_err = log.try_clone()?;
+        let mut cmd = Command::new(&binary);
+        cmd.current_dir(&dir)
+            .envs(env)
+            .env(secret.0, secret.1)
             .stdin(std::process::Stdio::null())
             .stdout(log)
             .stderr(log_err)
@@ -298,13 +641,55 @@ impl Supervisor {
             // a zombie until the platform exits.
             .kill_on_drop(false);
 
-        cmd.spawn().map_err(|e| {
+        cmd.spawn().map(Proc::Child).map_err(|e| {
             ProError::Internal(format!(
                 "could not start tenant {}: {e} (binary {})",
                 tenant.slug,
-                self.vuuut_binary.display()
+                binary.display()
             ))
         })
+    }
+
+    fn place<'a>(&self, tenant: &'a Tenant, binary: &'a std::path::Path, dir: &'a std::path::Path, data: &'a std::path::Path, base: &'a std::path::Path) -> unit::Place<'a> {
+        // The deployment's own folder has pro.json, with every password in it.
+        // Usually the data folder is inside it.
+        let mut hidden = Vec::new();
+        if base.join("pro.json").exists() || base.join("pro.production.json").exists() {
+            hidden.push(base);
+        }
+        if !hidden.iter().any(|h| data.starts_with(h)) {
+            hidden.push(data);
+        }
+        unit::Place { tenant, binary, dir, uid: self.uid(tenant), hidden }
+    }
+
+    /// See to it that the site's user is there and its folder is its own.
+    ///
+    /// Only looked at from the top: everything this platform writes into a
+    /// site's folder afterwards is given to its owner on the spot, so going
+    /// through a large library at every start would find nothing.
+    async fn make_its_own(&self, tenant: &Tenant, dir: &std::path::Path) -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = self.uid(tenant);
+        unit::make_user(tenant.port, uid).await?;
+        let meta = std::fs::metadata(dir)?;
+        if meta.uid() != uid {
+            tracing::info!(tenant = %tenant.slug, "giving its folder to its own user");
+            let folder = dir.to_path_buf();
+            tokio::task::spawn_blocking(move || pro_core::owner::give(&folder, uid, uid)).await.map_err(ProError::internal)??;
+        }
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    /// The site is gone for good, and its user with it.
+    pub async fn forget_user(&self, tenant: &Tenant) {
+        if self.isolated() && self.agent.is_none() {
+            let _ = std::fs::remove_file(self.config.run_dir().join("env").join(&tenant.id));
+            unit::remove_user(tenant.port).await;
+        }
     }
 
     /// Stop a tenant, politely first.
@@ -315,52 +700,109 @@ impl Supervisor {
     /// recovery. A site that is hibernated and woken many times a day would
     /// otherwise recover its journal on every single start.
     pub async fn stop(&self, tenant_id: &str) -> Result<()> {
+        if let Some(link) = &self.agent {
+            link.ask(&json!({"do": "stop", "id": tenant_id})).await?;
+            self.slot(tenant_id).set(None);
+            return Ok(());
+        }
         let slot = self.slot(tenant_id);
         let mut guard = slot.lock.lock().await;
-        let Some(mut child) = guard.take() else {
-            slot.set(None);
-            return Ok(());
-        };
-
-        if let Some(pid) = child.id() {
-            // SAFETY: `pid` came from a child this process spawned and has not
-            // been reaped — `try_wait` has not reported an exit — so the id
-            // still refers to that child and not to a recycled one.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
+        let was = guard.take();
+        if was.is_none() && self.isolated() && unit::running(tenant_id).await.is_some() {
+            // Not known here, and running all the same.
+            unit::stop(tenant_id).await?;
         }
-
-        let graceful = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
-        match graceful {
-            Ok(Ok(status)) => {
-                tracing::info!(tenant = %tenant_id, "tenant stopped ({status})");
+        match was {
+            None => {}
+            Some(Proc::Unit(_)) => {
+                unit::stop(tenant_id).await?;
+                tracing::info!(tenant = %tenant_id, "tenant stopped");
             }
-            // Ignored SIGTERM for ten seconds, or we could not wait on it.
-            _ => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                tracing::warn!(tenant = %tenant_id, "tenant did not stop politely; killed");
+            Some(Proc::Child(mut child)) => {
+                if let Some(pid) = child.id() {
+                    // SAFETY: `pid` came from a child this process spawned and has not
+                    // been reaped — `try_wait` has not reported an exit — so the id
+                    // still refers to that child and not to a recycled one.
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+
+                let graceful = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+                match graceful {
+                    Ok(Ok(status)) => {
+                        tracing::info!(tenant = %tenant_id, "tenant stopped ({status})");
+                    }
+                    // Ignored SIGTERM for ten seconds, or we could not wait on it.
+                    _ => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        tracing::warn!(tenant = %tenant_id, "tenant did not stop politely; killed");
+                    }
+                }
             }
         }
         slot.set(None);
+        self.changed();
         Ok(())
     }
 
     /// Stop and start, for a change that only takes effect at boot — a new
-    /// plan's `hostSettings`, or a new primary domain in `url`.
+    /// plan's `hostSettings`, or a new primary domain in `url`. Visitors who
+    /// come in between wait for it.
     pub async fn restart(&self, tenant: &Tenant) -> Result<()> {
+        if let Some(link) = &self.agent {
+            return self.have_started(link, "restart", tenant).await.map(|_| ());
+        }
+        let _hold = self.hold(&tenant.id).await;
         self.stop(&tenant.id).await?;
         self.ensure_running(tenant).await?;
         Ok(())
     }
 
-    /// Stop every tenant, for a clean platform shutdown.
+    /// Answer what another program asks about processes. `None` is for a
+    /// question that is not about them.
+    pub async fn answer(&self, question: &Value) -> Option<Result<Value>> {
+        let tenant = || serde_json::from_value::<Tenant>(question["tenant"].clone()).map_err(ProError::from);
+        let started = |id: &str, outcome: StartOutcome| {
+            json!({"started": outcome == StartOutcome::Started, "running": self.slot(id).snapshot()})
+        };
+        let work = async {
+            Ok(Some(match question["do"].as_str().unwrap_or("") {
+                "watch" => serde_json::to_value(self.watch(question["seen"].as_u64().unwrap_or(u64::MAX)).await)?,
+                "visit" => {
+                    let t = tenant()?;
+                    started(&t.id, self.visit(&t).await?)
+                }
+                "start" => {
+                    let t = tenant()?;
+                    started(&t.id, self.ensure_running(&t).await?)
+                }
+                "restart" => {
+                    let t = tenant()?;
+                    self.restart(&t).await?;
+                    started(&t.id, StartOutcome::Started)
+                }
+                "stop" => {
+                    self.stop(question["id"].as_str().unwrap_or("")).await?;
+                    Value::Null
+                }
+                _ => return Ok(None),
+            }))
+        };
+        work.await.transpose()
+    }
+
+    /// Stop every tenant, for a clean platform shutdown. Those that are
+    /// systemd's stay up.
     ///
     /// Sequential rather than concurrent: these all contend for the same disk,
     /// and a hundred simultaneous SQLite closes is slower than a hundred
     /// sequential ones, not faster.
     pub async fn stop_all(&self) {
+        if self.isolated() || self.agent.is_some() {
+            return;
+        }
         let ids: Vec<String> = self.running().into_iter().map(|r| r.tenant_id).collect();
         if ids.is_empty() {
             return;
@@ -379,6 +821,9 @@ impl Supervisor {
     /// to [`Self::is_running`], and the proxy would forward requests to a port
     /// nothing is listening on. Reaping here also collects the zombie.
     pub async fn reap_exited(&self) -> Vec<String> {
+        if self.agent.is_some() {
+            return Vec::new();
+        }
         let ids: Vec<String> = self.running().into_iter().map(|r| r.tenant_id).collect();
         let mut gone = Vec::new();
         for id in ids {
@@ -387,14 +832,8 @@ impl Supervisor {
             // or stopped is busy and will be correct when that finishes.
             // Blocking here would make the sweeper wait on a cold start.
             let Ok(mut guard) = slot.lock.try_lock() else { continue };
-            if let Some(child) = guard.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    tracing::warn!(tenant = %id, "tenant process exited unexpectedly ({status})");
-                    self.crashed(&id);
-                    *guard = None;
-                    slot.set(None);
-                    gone.push(id);
-                }
+            if guard.is_some() && !self.look(&id, &slot, &mut guard).await {
+                gone.push(id);
             }
         }
         gone
@@ -445,9 +884,42 @@ impl Supervisor {
         running.into_iter().map(|(id, _)| id).collect()
     }
 
-    /// The CMS binary sites run.
-    pub fn binary(&self) -> &std::path::Path {
-        &self.vuuut_binary
+    /// The build the platform itself uses, for the theme catalogue: the one
+    /// new sites start with.
+    pub fn binary(&self) -> PathBuf {
+        let kept = self.config.version_dir("current").join("vuuut");
+        if kept.exists() { kept } else { self.vuuut_binary.clone() }
+    }
+
+    /// The build one site runs.
+    pub fn binary_for(&self, tenant: &Tenant) -> PathBuf {
+        if let Some(id) = &tenant.version_id {
+            let kept = self.config.version_dir(id).join("vuuut");
+            if kept.exists() {
+                return kept;
+            }
+            tracing::warn!(tenant = %tenant.slug, "its version {id} is not here any more; using {}", self.vuuut_binary.display());
+        }
+        self.vuuut_binary.clone()
+    }
+
+    /// What a build says it is, such as “vuuut 7.0.0”. It is not trusted yet:
+    /// where sites are kept apart, it runs as nobody.
+    pub async fn ask_version(&self, binary: &std::path::Path) -> Result<String> {
+        let mut run = if self.isolated() {
+            unit::as_nobody(binary, &self.config.data_dir())
+        } else {
+            Command::new(binary)
+        };
+        let out = tokio::time::timeout(Duration::from_secs(30), run.arg("version").stdin(std::process::Stdio::null()).kill_on_drop(true).output())
+            .await
+            .map_err(|_| ProError::BadRequest("The build was asked for its version and said nothing for 30 seconds.".into()))?
+            .map_err(|e| ProError::BadRequest(format!("The build does not run on this server: {e}")))?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            return Err(ProError::BadRequest(format!("The build does not run on this server. {}", said.lines().last().unwrap_or("").trim())));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
     /// Run one of the CMS's own commands on a site, and wait for it.
@@ -455,28 +927,50 @@ impl Supervisor {
     /// Its last words come back as the error: they say what was wrong far
     /// better than an exit code.
     pub async fn command(&self, tenant: &Tenant, args: &[&str], limit: std::time::Duration) -> Result<()> {
-        let run = Command::new(&self.vuuut_binary)
-            .args(args)
-            .current_dir(self.config.tenant_dir(&tenant.id))
-            .env("VUUUT_ENV", &self.config.tenants.env)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        let out = tokio::time::timeout(limit, run)
-            .await
-            .map_err(|_| ProError::Unavailable(format!("`vuuut {}` did not finish in {} minutes", args.join(" "), limit.as_secs() / 60)))?
-            .map_err(|e| ProError::Internal(format!("could not run {}: {e}", self.vuuut_binary.display())))?;
+        let binary = self.binary_for(tenant);
+        let dir = self.config.tenant_dir(&tenant.id);
+        let out = if self.isolated() {
+            // As the site's own user: what it writes is the site's.
+            self.make_its_own(tenant, &dir).await?;
+            let (data, base) = (self.config.data_dir(), self.config.base_dir.clone());
+            unit::command(&self.place(tenant, &binary, &dir, &data, &base), &self.config.tenants.env, args, limit).await?
+        } else {
+            let run = Command::new(&binary)
+                .args(args)
+                .current_dir(&dir)
+                .env("VUUUT_ENV", &self.config.tenants.env)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output();
+            tokio::time::timeout(limit, run)
+                .await
+                .map_err(|_| ProError::Unavailable(format!("`vuuut {}` did not finish in {} minutes", args.join(" "), limit.as_secs() / 60)))?
+                .map_err(|e| ProError::Internal(format!("could not run {}: {e}", binary.display())))?
+        };
         if out.status.success() {
             return Ok(());
         }
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let last = said.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("note: ")).unwrap_or("it said nothing");
+        let nothing = format!("it said nothing and ended with {}", out.status);
+        let last = said.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with("note: ")).unwrap_or(&nothing);
         Err(ProError::Unavailable(format!("`vuuut {}` failed: {}", args[0], plain(last))))
     }
 
     pub fn config(&self) -> &Arc<Config> {
         &self.config
     }
+}
+
+/// A file only its owner can read, in a folder only its owner can look into.
+fn write_private(path: &std::path::Path, body: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    file.write_all(body.as_bytes())?;
+    Ok(())
 }
 
 /// A log line without its colours, time and module.
@@ -528,6 +1022,10 @@ fn resolve_binary(config: &Config) -> Result<PathBuf> {
         "could not find the “{configured}” binary on PATH. Build Vuuut and set \
          paths.vuuutBinary to its target/release/vuuut."
     )))
+}
+
+async fn is_open(port: u16) -> bool {
+    tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
 }
 
 /// Wait until something is listening on `port`.
@@ -613,6 +1111,8 @@ mod tests {
             next_wake_at: None,
             storage_warned: 0,
             staging_of: None,
+            version_id: None,
+            update_hour: None,
         }
     }
 
@@ -753,6 +1253,61 @@ mod tests {
         tokio::fs::write(sup.pid_path("held"), std::process::id().to_string()).await.unwrap();
         let err = sup.ensure_running(&t).await.unwrap_err();
         assert!(err.to_string().contains("in use by another program"), "got {err}");
+        let _ = tokio::fs::remove_dir_all(c.data_dir()).await;
+    }
+
+    /// Somebody who comes while a site's files are being changed waits, and
+    /// does not start it in the middle.
+    #[tokio::test]
+    async fn visitors_wait_while_a_site_is_held() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (c, sup, t) = site_running(&format!("exec python3 -m http.server {port} --bind 127.0.0.1"), "held-site", port).await;
+        let sup = Arc::new(sup);
+        let hold = sup.hold(&t.id).await;
+        let visitor = {
+            let (sup, t) = (sup.clone(), t.clone());
+            tokio::spawn(async move { sup.visit(&t).await })
+        };
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!visitor.is_finished() && !sup.is_running(&t.id), "nobody started it");
+        assert_eq!(sup.watch(u64::MAX).await.held, [t.id.clone()]);
+        drop(hold);
+        assert_eq!(visitor.await.unwrap().unwrap(), StartOutcome::Started);
+
+        // Through a socket, as the edge does it.
+        let socket = std::path::PathBuf::from(format!("/tmp/vs-{}.sock", &pro_core::ids::object_id()[16..]));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let there = sup.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let there = there.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut line = String::new();
+                    BufReader::new(read).read_line(&mut line).await.unwrap();
+                    let back = there.answer(&serde_json::from_str(&line).unwrap()).await.unwrap();
+                    write.write_all(crate::link::answer(back).as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let mut far = Supervisor::at_a_distance(c.clone());
+        far.agent = Some(Link::new(&socket));
+        let far = Arc::new(far);
+        let follower = far.clone();
+        let following = tokio::spawn(async move { follower.follow().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(far.is_running(&t.id), "it knows without asking");
+        assert_eq!(far.visit(&t).await.unwrap(), StartOutcome::AlreadyUp);
+        far.stop(&t.id).await.unwrap();
+        assert!(!sup.is_running(&t.id));
+        assert_eq!(far.visit(&t).await.unwrap(), StartOutcome::Started);
+        sup.stop(&t.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!far.is_running(&t.id), "and hears of it when it stops");
+        following.abort();
+        let _ = std::fs::remove_file(&socket);
         let _ = tokio::fs::remove_dir_all(c.data_dir()).await;
     }
 

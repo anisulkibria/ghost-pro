@@ -88,6 +88,36 @@ impl ProError {
         ProError::PlanLimit { message: m.to_string(), upgrade_url: None }
     }
 
+    /// For the way between the platform's own programs, which must not turn a
+    /// “that address is taken” into a “something went wrong”.
+    pub fn to_wire(&self) -> serde_json::Value {
+        let url = match self {
+            ProError::PlanLimit { upgrade_url, .. } => upgrade_url.clone(),
+            _ => None,
+        };
+        let text = match self {
+            ProError::Config(m) | ProError::Db(m) => m.clone(),
+            other => other.to_string(),
+        };
+        serde_json::json!({"code": self.code(), "message": text, "url": url})
+    }
+
+    pub fn from_wire(v: &serde_json::Value) -> Self {
+        let m = v["message"].as_str().unwrap_or("no reason was given").to_string();
+        match v["code"].as_str().unwrap_or("") {
+            "bad_request" => ProError::BadRequest(m),
+            "unauthorized" => ProError::Unauthorized(m),
+            "forbidden" => ProError::Forbidden(m),
+            "not_found" => ProError::NotFound(m),
+            "conflict" => ProError::Conflict(m),
+            "host_limit" => ProError::PlanLimit { message: m, upgrade_url: v["url"].as_str().map(String::from) },
+            "too_many_requests" => ProError::TooManyRequests(m),
+            "unavailable" => ProError::Unavailable(m),
+            "config_error" => ProError::Config(m),
+            _ => ProError::Internal(m),
+        }
+    }
+
     /// The HTTP status this failure should be served as.
     pub fn status(&self) -> u16 {
         match self {

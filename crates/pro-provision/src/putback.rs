@@ -94,12 +94,15 @@ pub async fn put_over(config: &Arc<Config>, supervisor: &Supervisor, tenant: &Te
         let _ = tokio::fs::remove_dir_all(left_over).await;
     }
     let unpacked = backup::unpack(archive, &incoming).await;
+    // Nobody starts the site while half of it is somewhere else.
+    let _hold = supervisor.hold(&tenant.id).await;
     let was_running = supervisor.is_running(&tenant.id);
     let mut moves = Moves { aside: aside.clone(), done: Vec::new() };
     let result: Result<()> = async {
         unpacked?;
         supervisor.stop(&tenant.id).await?;
         exchange(config, tenant, &current, &dir, &incoming, what, &mut moves).await?;
+        pro_core::owner::settle(&dir, &dir);
         if let What::Theme(name) = what {
             supervisor.command(tenant, &["use-theme", "--theme", name], std::time::Duration::from_secs(120)).await?;
         }
@@ -125,6 +128,7 @@ pub async fn put_over(config: &Arc<Config>, supervisor: &Supervisor, tenant: &Te
                 }
             }
             let _ = config_file::write(&dir, env, &config_file::with_database(current, &dir, env).await).await;
+            pro_core::owner::settle(&dir, &dir);
             if was_running {
                 let _ = supervisor.ensure_running(tenant).await;
             }

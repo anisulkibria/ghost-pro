@@ -29,8 +29,11 @@
 //!
 //! This is what makes the density practical: a machine holds as many *running*
 //! sites as it has memory for, and as many *total* sites as it has disk for.
+pub mod link;
 pub mod logs;
 pub mod machine;
 mod process;
+mod unit;
 
-pub use process::{Running, StartOutcome, Supervisor};
+pub use process::{Crash, Hold, Running, StartOutcome, Supervisor};
+pub use unit::Share;

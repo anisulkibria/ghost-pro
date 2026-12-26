@@ -22,6 +22,56 @@ pub struct AppState {
     pub metering: Arc<crate::metering::Metering>,
     /// What the tools on a site's page keep in memory.
     pub tools: Arc<Tools>,
+    /// Which part of the platform this program is.
+    pub role: Role,
+}
+
+/// The platform is one program, or three that can be restarted apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Role {
+    /// Everything in one. Sites are its children and stop with it.
+    #[default]
+    All,
+    /// Listens to the world: certificates, the way to each site, what it does
+    /// before a site is asked. Needs neither of the others to pass on requests
+    /// to sites that are up.
+    Edge,
+    /// The screens, sign-in and payments.
+    Panel,
+    /// Runs the sites and does all work on their files. The only one that may
+    /// have to be root.
+    Agent,
+}
+
+impl Role {
+    /// Whether the sites' processes and folders are this program's.
+    pub fn has_the_sites(self) -> bool {
+        matches!(self, Role::All | Role::Agent)
+    }
+}
+
+/// Something kept in memory by more than one of them has changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum News {
+    /// Which address is whose.
+    Hosts,
+    /// What the edge does before a site is asked.
+    Rules,
+    /// Certificates, or an address that needs one.
+    Certs,
+    Settings,
+}
+
+impl News {
+    const ALL: [News; 4] = [News::Hosts, News::Rules, News::Certs, News::Settings];
+    fn name(self) -> &'static str {
+        match self {
+            News::Hosts => "hosts",
+            News::Rules => "rules",
+            News::Certs => "certs",
+            News::Settings => "settings",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -34,6 +84,21 @@ pub struct Tools {
     pub passes: crate::database::Passes,
     /// Sites that do not answer.
     pub down: crate::health::Down,
+    /// Sites the kernel stopped for using too much memory.
+    pub starved: Starved,
+}
+
+#[derive(Default)]
+pub struct Starved(std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>);
+
+impl Starved {
+    pub fn note(&self, tenant_id: &str) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(tenant_id.to_string(), std::time::Instant::now());
+    }
+    /// In the last six hours.
+    pub fn lately(&self, tenant_id: &str) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).get(tenant_id).is_some_and(|at| at.elapsed().as_secs() < 6 * 3600)
+    }
 }
 
 impl AppState {
@@ -44,6 +109,67 @@ impl AppState {
     /// console takes effect on the next request without a restart.
     pub fn live(&self) -> Arc<Effective> {
         self.settings.current()
+    }
+
+    /// Forget what this program kept of something, and tell the others.
+    pub fn tell(&self, news: News) {
+        self.hear(news);
+        if self.role != Role::All {
+            let db = self.db.clone();
+            tokio::spawn(async move {
+                if let Err(e) = pro_db::versions::raise(&db, news.name()).await {
+                    tracing::error!("could not tell the platform's other programs about {}: {e}", news.name());
+                }
+            });
+        }
+    }
+
+    fn hear(&self, news: News) {
+        match news {
+            News::Hosts => self.hosts.invalidate_all(),
+            News::Rules => self.tools.rules.forget(),
+            News::Certs => self.certs.nudge.notify_one(),
+            News::Settings => self.set_shares(),
+        }
+    }
+
+    /// Tell the supervisor what a site on each plan may take of the server.
+    pub fn set_shares(&self) {
+        let mut shares: std::collections::HashMap<_, _> = self.live().plans().into_iter().map(|p| (p.slug.clone(), p.share())).collect();
+        shares.insert(pro_core::plans::INTERNAL.into(), (None, None));
+        self.supervisor.set_shares(shares);
+    }
+
+    /// Hear what the platform's other programs changed, for ever.
+    pub async fn follow_news(self) {
+        let mut seen: Option<std::collections::HashMap<String, i64>> = None;
+        loop {
+            match pro_db::versions::signals(&self.db).await {
+                Ok(now) => {
+                    for news in News::ALL {
+                        let count = |m: &std::collections::HashMap<String, i64>| m.get(news.name()).copied().unwrap_or(0);
+                        if seen.as_ref().is_some_and(|s| count(s) != count(&now)) {
+                            self.learn(news).await;
+                        }
+                    }
+                    seen = Some(now);
+                }
+                Err(e) => tracing::warn!("could not look for news: {e}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn learn(&self, news: News) {
+        let read = match news {
+            News::Settings => self.settings.refresh(&self.db).await,
+            News::Certs if self.config.ssl.enabled => crate::certificates::load(self).await.map(|_| ()),
+            _ => Ok(()),
+        };
+        if let Err(e) = read {
+            tracing::error!("could not read the new {}: {e}", news.name());
+        }
+        self.hear(news);
     }
 
     /// A mailer built from the current settings.
@@ -79,7 +205,13 @@ impl AppState {
         headers: &axum::http::HeaderMap,
         client: crate::client_ip::ClientAddr,
     ) -> Option<std::net::IpAddr> {
-        pro_proxy::client_ip(headers, client.0, self.config.ssl.behind_proxy)
+        pro_proxy::client_ip(headers, client.0, self.behind_proxy())
+    }
+
+    /// Whether the visitor's address is in a header. The panel is always
+    /// behind the edge, which writes that header itself.
+    pub fn behind_proxy(&self) -> bool {
+        self.config.ssl.behind_proxy || self.role == Role::Panel
     }
 
     /// Email a customer something nobody just asked for: a trial that ended, a

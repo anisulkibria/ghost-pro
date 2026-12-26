@@ -1,0 +1,28 @@
+# Build Vuuut Pro and send it to the platform, which keeps it under
+# Owner → Updates → This platform. Nothing changes there until somebody
+# presses “Switch to it”.
+#
+# Repository secrets: PRO_URL, such as https://pro.example.com, and
+# PRO_BUILD_KEY, made on that Updates page.
+name: Build and send
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The oldest system it should run on: a program built on a newer one asks
+    # for a newer C library than an older server has.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 50
+      - run: cargo build --release --locked --package pro
+      - name: Send
+        env:
+          PRO_URL: ${{ secrets.PRO_URL }}
+          PRO_BUILD_KEY: ${{ secrets.PRO_BUILD_KEY }}
+        run: deploy/send-build.sh platform target/release/vuuut-pro

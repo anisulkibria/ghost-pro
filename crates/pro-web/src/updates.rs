@@ -1,46 +1,36 @@
-//! Updating Vuuut from the console: `/owner/updates`.
+//! The Updates screen: which builds are kept, which sites run which, and
+//! where a new one comes from.
 //!
-//! The work is split by privilege. This process runs as an unprivileged
-//! user and can neither write the Vuuut checkout nor run the compiler, so it
-//! only *asks*: it writes `request.json` into `<data>/updates/`. A root
-//! systemd unit (`deploy/systemd/vuuut-update.path` → `vuuut-update.service`
-//! → `deploy/vuuut-update.sh`) notices the file, fetches the branch from
-//! GitHub, syncs it into the checkout, builds the binary and reports each
-//! step in `status.json`.
+//! A build arrives in one of three ways, and always ends up in the library
+//! (see [`crate::versions`]):
 //!
-//! When the build reports `built`, [`run_updates`] here rolls it out: every
-//! site is restarted one at a time on the new binary, which is what applies
-//! the new database migrations — Vuuut migrates at boot. Sites that were
-//! asleep are woken for it and put back to sleep, so no database is left on
-//! the old schema waiting for its next visitor. A site that will not start
-//! is named in the result, not hidden behind a total.
-//!
-//! The state machine, in `status.json`:
-//! `requested` (here) → `fetching` → `syncing` → `building` → `built`
-//! (the script) → `rolling_out` → `done` | `done_with_errors` (here), or
-//! `failed` from any step.
-use axum::extract::{Query, State};
+//! * **Sent by a build machine** to `POST /api/platform/builds`, with a key.
+//!   The server has nothing to do but keep the file. This is the way to use.
+//! * **Built on this server** from GitHub. The work is split by privilege:
+//!   the platform only *asks*, by writing `request.json` into
+//!   `<data>/updates/`. A root systemd unit (`deploy/systemd/vuuut-update.path`
+//!   → `vuuut-update.service` → `deploy/vuuut-update.sh`) notices the file,
+//!   fetches the branch, builds it, and reports each step in `status.json`:
+//!   `requested` (here) → `fetching` → `syncing` → `building` → `built` (the
+//!   script) → `done` (here, once it is in the library), or `failed`.
+//! * **Taken from `paths.vuuutBinary`**, which is how it goes on a computer of
+//!   one's own.
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use pro_core::{ProError, Result, Staff, StaffRole, TenantStatus};
+use pro_core::{ProError, Result, Staff, StaffRole};
+use pro_db::versions::{self as rows, Rollout};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::agent::Ask;
 use crate::auth;
 use crate::console::{shell, Tab};
 use crate::reply::{self, redirect_with};
 use crate::state::AppState;
-use crate::view::{self, esc, BannerKind, Flash, PillKind, Theme};
-
-/// One site's part of a rollout.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SiteResult {
-    pub slug: String,
-    pub ok: bool,
-    pub detail: String,
-}
+use crate::view::{self, attr, esc, BannerKind, Flash, PillKind, Theme};
 
 /// `status.json`: the last update, in progress or finished.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -60,13 +50,12 @@ pub struct Status {
     pub requested_at: String,
     pub updated_at: String,
     pub finished_at: String,
-    pub sites: Vec<SiteResult>,
 }
 
 impl Status {
     /// Anything but a finished or failed update holds the button.
     pub fn busy(&self) -> bool {
-        matches!(self.state.as_str(), "requested" | "fetching" | "syncing" | "building" | "built" | "rolling_out")
+        matches!(self.state.as_str(), "requested" | "fetching" | "syncing" | "building" | "built")
     }
 
     fn label(&self) -> (&'static str, PillKind) {
@@ -75,11 +64,10 @@ impl Status {
             "fetching" => ("Fetching from GitHub", PillKind::Warn),
             "syncing" => ("Copying the source", PillKind::Warn),
             "building" => ("Building", PillKind::Warn),
-            "built" | "rolling_out" => ("Restarting sites and migrating", PillKind::Warn),
-            "done" => ("Updated", PillKind::Ok),
-            "done_with_errors" => ("Updated, some sites need attention", PillKind::Bad),
+            "built" => ("Being kept", PillKind::Warn),
+            "done" | "done_with_errors" => ("Built", PillKind::Ok),
             "failed" => ("Failed", PillKind::Bad),
-            _ => ("No update yet", PillKind::Idle),
+            _ => ("Nothing built yet", PillKind::Idle),
         }
     }
 }
@@ -207,10 +195,10 @@ pub fn request(state: &AppState, member: &Staff) -> Result<Status> {
 }
 
 // ---------------------------------------------------------------------------
-// rolling a finished build out
+// keeping a finished build
 // ---------------------------------------------------------------------------
 
-/// Watches `status.json` and rolls out each build the script finishes.
+/// Watches `status.json` and keeps each build the script finishes.
 pub async fn run_updates(state: AppState) {
     loop {
         if let Err(e) = tick(&state).await {
@@ -241,9 +229,7 @@ pub async fn tick(state: &AppState) -> Result<()> {
         "fetching" | "syncing" | "building" if age_secs(&st.updated_at) > 3600 => {
             fail(state, &mut st, "The update service stopped reporting for an hour. See the log below.")
         }
-        // A rollout interrupted by this process restarting starts over:
-        // restarting a site twice is harmless, skipping one is not.
-        "built" | "rolling_out" => roll_out(state, &mut st).await,
+        "built" => keep_build(state, &mut st).await,
         _ => Ok(()),
     }
 }
@@ -256,80 +242,40 @@ fn fail(state: &AppState, st: &mut Status, message: &str) -> Result<()> {
     save_status(state, st)
 }
 
-/// A backup made just now, unless there is one from the last hour.
-async fn backup_first(state: &AppState, tenant: &pro_core::Tenant) -> Result<()> {
-    let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let last = pro_db::backups::last_backup_at(&state.db, &tenant.id).await?;
-    if last.is_some_and(|at| at > hour_ago) || tenant.is_staging() || tenant.is_demo() {
-        return Ok(());
+/// The script left the program and its notes in `incoming`.
+async fn keep_build(state: &AppState, st: &mut Status) -> Result<()> {
+    let incoming = dir(state).join("incoming");
+    let file = incoming.join("vuuut");
+    let notes = std::fs::read_to_string(incoming.join("notes.txt")).unwrap_or_default();
+    let kept = crate::versions::add(state, &file, pro_db::versions::CMS, &st.commit, &notes, "").await;
+    st.step.clear();
+    match kept {
+        Ok(v) => {
+            st.state = "done".into();
+            st.message = format!("{} is in the library.", v.label());
+            write(
+                &dir(state).join("current.json"),
+                &Installed { commit: st.commit.clone(), repository: st.repository.clone(), branch: st.branch.clone(), installed_at: pro_core::now_iso() },
+                false,
+            )?;
+            st.updated_at = pro_core::now_iso();
+            st.finished_at = st.updated_at.clone();
+            save_status(state, st)?;
+            arrived(state, &v).await;
+            Ok(())
+        }
+        Err(e) => fail(state, st, &format!("The build could not be kept: {e}")),
     }
-    crate::restores::make(state, tenant, "pre_update").await.map(|_| ())
 }
 
-async fn roll_out(state: &AppState, st: &mut Status) -> Result<()> {
-    st.state = "rolling_out".into();
-    st.step = "Restarting each site on the new build".into();
-    st.sites.clear();
-    st.updated_at = pro_core::now_iso();
-    save_status(state, st)?;
-
-    let tenants = pro_db::tenants::list(&state.db, None, None, 100_000, 0).await?;
-    for tenant in tenants.iter().filter(|t| !matches!(t.status, TenantStatus::Deleted | TenantStatus::Provisioning)) {
-        st.step = format!("Migrating {}", tenant.slug);
-        st.updated_at = pro_core::now_iso();
-        save_status(state, st)?;
-        // Its database is about to be changed for good. Without a backup of
-        // how it was, it is left alone until somebody has looked at why.
-        if let Err(e) = backup_first(state, tenant).await {
-            tracing::error!(tenant = %tenant.slug, "not updated, as no backup could be made: {e}");
-            st.sites.push(SiteResult { slug: tenant.slug.clone(), ok: false, detail: format!("not restarted, as no backup could be made first: {e}") });
-            continue;
+/// A build has come in. Whether it goes to the sites by itself is a setting.
+async fn arrived(state: &AppState, v: &pro_db::versions::Version) {
+    pro_db::audit::record(&state.db, "system", "platform.build_kept", None, None, serde_json::json!({"version": v.label(), "kind": v.kind})).await;
+    if v.kind == pro_db::versions::CMS && state.live().updates_automatic() {
+        if let Err(e) = crate::versions::start(state, &v.id, "system", false).await {
+            tracing::warn!("the sites are not updated to {} by themselves: {e}", v.label());
         }
-        let was_running = state.supervisor.is_running(&tenant.id);
-        let outcome = if was_running {
-            state.supervisor.restart(tenant).await.map(|_| "restarted on the new version".to_string())
-        } else {
-            // Woken only to migrate, then back to sleep.
-            match state.supervisor.ensure_running(tenant).await {
-                Ok(_) => state.supervisor.stop(&tenant.id).await.map(|_| "migrated while asleep".to_string()),
-                Err(e) => Err(e),
-            }
-        };
-        st.sites.push(match outcome {
-            Ok(detail) => SiteResult { slug: tenant.slug.clone(), ok: true, detail },
-            Err(e) => {
-                tracing::error!(tenant = %tenant.slug, "did not start on the new build: {e}");
-                SiteResult { slug: tenant.slug.clone(), ok: false, detail: format!("did not start: {e}") }
-            }
-        });
     }
-
-    let failed = st.sites.iter().filter(|s| !s.ok).count();
-    st.state = if failed == 0 { "done".into() } else { "done_with_errors".into() };
-    st.step.clear();
-    st.message = match (st.sites.len(), failed) {
-        (0, _) => "Built. There are no sites to migrate yet.".into(),
-        (n, 0) => format!("All {n} site(s) restarted and migrated."),
-        (n, f) => format!("{f} of {n} site(s) did not start on the new build."),
-    };
-    st.updated_at = pro_core::now_iso();
-    st.finished_at = st.updated_at.clone();
-    save_status(state, st)?;
-    write(
-        &dir(state).join("current.json"),
-        &Installed { commit: st.commit.clone(), repository: st.repository.clone(), branch: st.branch.clone(), installed_at: st.finished_at.clone() },
-        false,
-    )?;
-    pro_db::audit::record(
-        &state.db,
-        "system",
-        "platform.updated",
-        None,
-        None,
-        serde_json::json!({"commit": st.commit, "previous": st.previous_commit, "sites": st.sites.len(), "failed": failed}),
-    )
-    .await;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -417,130 +363,425 @@ fn log_tail(state: &AppState, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+fn row(icon: &str, tint: &str, title: &str, detail: &str, trailing: &str) -> String {
+    format!(
+        r#"<div class="row"><span class="ic tint-{tint}">{icon}</span><div class="body"><span class="title">{title}</span><span class="detail">{detail}</span></div>{trailing}</div>"#,
+        icon = view::svg(icon),
+        trailing = if trailing.is_empty() { String::new() } else { format!(r#"<div class="trailing">{trailing}</div>"#) },
+    )
+}
+
+fn notes(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let list: String = lines.iter().take(40).map(|l| format!("<li>{}</li>", esc(l))).collect();
+    format!(r#"<details class="notes"><summary>What changed</summary><ul>{list}</ul></details>"#)
+}
+
+/// The kept builds of Vuuut, and which sites run which.
+async fn library(state: &AppState, going: bool) -> Result<String> {
+    let used = rows::in_use(&state.db).await?;
+    let all = rows::list(&state.db, rows::CMS).await?;
+    let mut body = String::new();
+    for v in &all {
+        let n = used.get(&v.id).copied().unwrap_or(0);
+        let mut buttons = String::new();
+        if !going {
+            buttons.push_str(&view::action_button(&format!("/owner/updates/versions/{}/start", v.id), "Update sites to this", if v.is_current == 1 { "outlined small" } else { "small" },
+                Some("Update every site to this version?|Your own sites go first, then a few customers’, and after a wait everybody’s. Each is backed up before, and goes back by itself if it is not well afterwards.")));
+        }
+        if n == 0 && v.is_current == 0 {
+            buttons.push_str(&view::action_button(&format!("/owner/updates/versions/{}/remove", v.id), "Remove", "text danger small", Some("Remove this version?|Its file is deleted from the server.")));
+        }
+        body.push_str(&format!(
+            r#"<tr><td><span class="lead">{label}</span>{current}{notes}</td><td class="num">{n}</td><td class="num">{size}</td><td class="muted">{when}</td><td class="end">{buttons}</td></tr>"#,
+            label = esc(&v.label()),
+            current = if v.is_current == 1 { r#"<span class="sub">New sites start with it</span>"# } else { "" },
+            notes = notes(&v.notes),
+            size = esc(&pro_core::plans::bytes_display(v.size_bytes)),
+            when = esc(&view::when(Some(&v.created_at))),
+        ));
+    }
+    let plain = used.get("").copied().unwrap_or(0);
+    if plain > 0 || all.is_empty() {
+        body.push_str(&format!(
+            r#"<tr><td><span class="lead">The build in pro.json</span><span class="sub mono">{}</span></td><td class="num">{plain}</td><td></td><td></td><td class="end">{}</td></tr>"#,
+            esc(&state.config.paths.vuuut_binary),
+            view::action_button("/owner/updates/keep", "Keep it as a version", "outlined small", None),
+        ));
+    }
+    Ok(view::table(&["Version", "num:Sites", "num:Size", "Kept", "end:"], &body))
+}
+
+/// The update that is going on, or the last one.
+async fn rollout(state: &AppState, r: &Rollout) -> Result<String> {
+    let sites = rows::sites(&state.db, &r.id).await?;
+    let version = rows::get(&state.db, &r.version_id).await?;
+    let over = r.finished_at.is_some();
+    let act = |what: &str, label: &str, class: &str, ask: Option<&str>| view::action_button(&format!("/owner/updates/rollout/{what}"), label, class, ask);
+    let count = |stage: &str, states: &[&str]| sites.iter().filter(|s| s.stage == stage && states.contains(&s.state.as_str())).count();
+    let mut out = view::section(if over { "The last update" } else { "Update going on" });
+
+    let mut buttons = String::new();
+    match r.state.as_str() {
+        "running" => {
+            buttons.push_str(&act("pause", "Pause", "outlined small", None));
+            if r.urgent == 0 {
+                buttons.push_str(&act("urgent", "Everyone now", "text small", Some("Update every site now?|No waiting between the stages, and the hours customers chose are not looked at. For a security fix.")));
+            }
+        }
+        "paused" => {
+            buttons.push_str(&act("continue", "Go on with the others", "small", None));
+            if sites.iter().any(|s| s.state == "failed") {
+                buttons.push_str(&act("retry", "Try the failed again", "outlined small", None));
+            }
+        }
+        _ => {}
+    }
+    if !over {
+        buttons.push_str(&act("stop", "Stop for good", "text danger small", Some("Stop this update?|Sites that are updated stay updated. The others keep the version they have.")));
+    }
+    if r.state == "paused" {
+        out.push_str(&view::banner(if r.problem.is_empty() { BannerKind::Info } else { BannerKind::Error }, &format!(
+            "<strong>Paused.</strong> {}", esc(if r.problem.is_empty() { "No site is being updated." } else { &r.problem })
+        )));
+    }
+    let state_line = match (r.state.as_str(), r.resume_at.as_deref().filter(|at| r.urgent == 0 && !pro_core::has_passed(Some(at)))) {
+        ("done", _) => format!("Every site was updated, {}.", view::when(r.finished_at.as_deref())),
+        ("cancelled", _) => format!("Stopped {}.", view::when(r.finished_at.as_deref())),
+        ("running", Some(at)) => format!("The next sites follow {}. If one that is updated stops answering before that, nothing more happens.", view::when(Some(at))),
+        ("running", None) => "Sites are being updated, one at a time.".into(),
+        _ => String::new(),
+    };
+    let mut body = row("rocket", "blue", &format!("To {}", esc(&version.label())), &esc(&state_line), &buttons);
+    for (stage, name) in [("own", "Your own sites"), ("few", "The first customers"), ("all", "Everybody else")] {
+        let all = sites.iter().filter(|s| s.stage == stage).count();
+        if all == 0 {
+            continue;
+        }
+        let (done, failed, left) = (count(stage, &["done", "skipped"]), count(stage, &["failed"]), count(stage, &["waiting", "working"]));
+        let (icon, tint) = if failed > 0 { ("warn", "red") } else if left == 0 { ("check", "green") } else if stage == r.stage && !over { ("clock", "amber") } else { ("clock", "slate") };
+        let mut detail = format!("{done} of {all} updated");
+        if failed > 0 {
+            detail.push_str(&format!(", {failed} not"));
+        }
+        body.push_str(&row(icon, tint, name, &detail, ""));
+    }
+    out.push_str(&view::rows(&body));
+
+    let mut list = String::new();
+    for s in sites.iter().filter(|s| s.state != "waiting") {
+        let t = pro_db::tenants::get(&state.db, &s.tenant_id).await.ok();
+        let (label, kind) = match s.state.as_str() {
+            "done" => ("Updated", PillKind::Ok),
+            "failed" => ("Not updated", PillKind::Bad),
+            "skipped" => ("Skipped", PillKind::Idle),
+            _ => ("Now", PillKind::Warn),
+        };
+        list.push_str(&format!(
+            r#"<tr><td><a class="lead" href="/owner/sites/{}">{}</a></td><td>{}</td><td class="wrap muted">{}</td><td class="muted">{}</td></tr>"#,
+            attr(&s.tenant_id),
+            esc(t.as_ref().map(|t| t.name.as_str()).unwrap_or("A deleted site")),
+            view::status_pill(label, kind),
+            esc(&s.detail),
+            esc(&view::when(s.finished_at.as_deref())),
+        ));
+    }
+    if !list.is_empty() {
+        out.push_str(&format!(r#"<details class="notes"{}><summary>Site by site</summary>{}</details>"#, view::flag("open", !over), view::table(&["Site", "", "What happened", "When"], &list)));
+    }
+    Ok(out)
+}
+
+/// The platform's own builds.
+async fn platform_part(state: &AppState) -> Result<String> {
+    let report: serde_json::Value = read(&dir(state).join("platform.json"));
+    let mut out = view::section("This platform");
+    if let Some(m) = report["message"].as_str().filter(|_| report["state"] == "failed") {
+        out.push_str(&view::banner(BannerKind::Error, &esc(m)));
+    }
+    let why_not = crate::versions::cannot_switch(state).await;
+    let mut body = row("vuuut", "pink", &format!("Vuuut Pro {}", env!("CARGO_PKG_VERSION")), match state.role {
+        crate::state::Role::All => "Runs as one program: the sites restart with it.",
+        _ => "Runs as three programs: restarting them does not stop a site.",
+    }, "");
+    for v in rows::list(&state.db, rows::PLATFORM).await? {
+        let now = v.is_current == 1;
+        body.push_str(&row("archive", if now { "green" } else { "slate" }, &esc(&v.label()), &format!("Kept {}.{}{}", esc(&view::when(Some(&v.created_at))), if now { " Running now." } else { "" }, notes(&v.notes)), &if now || why_not.is_some() {
+            String::new()
+        } else {
+            view::action_button(&format!("/owner/updates/platform/{}", v.id), "Switch to it", "small", Some("Restart the platform on this version?|The sites stay up. These screens are away for a few seconds. If it does not start, the version before it comes back by itself."))
+        }));
+    }
+    if let Some(why) = why_not {
+        body.push_str(&row("info", "slate", "It cannot change its own version here", &esc(&why), ""));
+    }
+    out.push_str(&view::rows(&body));
+    Ok(out)
+}
+
 async fn page_inner(state: &AppState, theme: Theme, headers: &HeaderMap, query: &HashMap<String, String>) -> Result<Response> {
     let member = auth::staff_with(state, headers, StaffRole::Owner).await?;
     let st = status(state);
     let inst = installed(state);
     let live = state.live();
+    let going = rows::active(&state.db).await?;
+    let mut body = view::page_head("Updates", "Which version of Vuuut the sites run, and how a new one gets to them.", r#"<a class="btn text" href="/owner/settings/updates">Settings</a>"#);
+    let working = going.as_ref().is_some_and(|r| r.state == "running" && (r.urgent == 1 || r.resume_at.is_none()));
+    if st.busy() || working {
+        // No scripts on these pages; a refresh is how progress moves.
+        body.push_str(r#"<meta http-equiv="refresh" content="4;url=/owner/updates">"#);
+    }
+    if let Some(r) = &going {
+        body.push_str(&rollout(state, r).await?);
+    }
+    body.push_str(&view::section("Versions of Vuuut"));
+    body.push_str(&library(state, going.is_some()).await?);
+
+    // ---- a new one ---------------------------------------------------------
+    body.push_str(&view::section("A new version"));
+    let made = query.get("key").map(String::as_str).unwrap_or("");
+    let address = state.url("/api/platform/builds?kind=cms");
+    let mut ways = row("upload", "blue", "Send it from a build machine",
+        &format!("Building takes this server many minutes and slows down the sites. Another machine can do it and send the finished program: <code>deploy/send-build.sh</code> does the sending, and both repositories have a GitHub workflow for it.{}",
+            if live.build_key().is_some() { " A key is set." } else { "" }),
+        &view::action_button("/owner/updates/key", if live.build_key().is_some() { "New key" } else { "Make a key" }, "outlined small", live.build_key().is_some().then_some("Make a new key?|The old one stops working. Whoever has the key can put programs on this server.")));
+    if !made.is_empty() {
+        ways.push_str(&row("key", "amber", "The key, shown this once", &format!(r#"<code class="long">{}</code><br>Try it: <code class="long">curl --fail -H "Authorization: Bearer KEY" --data-binary @vuuut "{}&amp;commit=COMMIT"</code>"#, esc(made), esc(&address)), ""));
+    }
     // GitHub is asked only on request: a page that waited on an API for
     // every visit would be slow, and would fail whenever GitHub does.
-    let checking = query.contains_key("check");
-    let upstream = if checking { Some(upstream(state, &inst).await) } else { None };
-
-    let row = |icon: &str, tint: &str, title: &str, detail: &str| {
-        format!(
-            r#"<div class="row"><span class="ic tint-{tint}">{icon}</span><div class="body"><span class="title">{title}</span><span class="detail">{detail}</span></div></div>"#,
-            icon = view::svg(icon),
-        )
+    let source = format!("{}, branch {}", live.updates_repository(), live.updates_branch());
+    let build = if st.busy() { String::new() } else {
+        view::action_button("/owner/updates/run", "Build here", "outlined small", Some("Build it on this server?|It fetches the branch from GitHub and builds it, which can take twenty minutes. No site changes until you update the sites to it."))
     };
-    let installed_row = if inst.commit.is_empty() {
-        row("history", "slate", "Not recorded", "Installed by hand before updates were managed here. The first update from this page records it.")
-    } else {
-        row(
-            "check",
-            "green",
-            &format!("<code>{}</code>", esc(short(&inst.commit))),
-            &format!("Installed {} from {} · {}", esc(&inst.installed_at), esc(&inst.repository), esc(&inst.branch)),
-        )
-    };
-    let (upstream_row, news) = match &upstream {
-        None => (
-            row("globe", "blue", r#"<a href="/owner/updates?check=1">Check for updates</a>"#, &format!(r#"Compares {} · {} on GitHub with what the sites run · <a href="/owner/settings/updates">Change</a>"#, esc(&live.updates_repository()), esc(&live.updates_branch()))),
-            String::new(),
-        ),
-        Some(Ok(u)) => {
-            let news = match &u.ahead {
-                Some(list) if list.is_empty() => view::banner(BannerKind::Ok, "The sites are on the latest commit."),
-                Some(list) => format!(
-                    r#"{}<div class="card rows">{}</div>"#,
-                    view::section(&format!("{} new commit(s)", list.len())),
-                    list.iter().take(15).map(|(sha, msg)| row("info", "blue", &esc(msg), &format!("<code>{}</code>", esc(short(sha))))).collect::<String>()
-                ),
-                None => String::new(),
-            };
-            (
-                row("globe", "blue", &format!("<code>{}</code> {}", esc(short(&u.commit)), esc(&u.title)), &format!("Latest on {} · {} · {}", esc(&live.updates_repository()), esc(&live.updates_branch()), esc(&u.date))),
-                news,
-            )
+    let mut news = String::new();
+    if query.contains_key("check") {
+        match upstream(state, &inst).await {
+            Ok(u) => {
+                ways.push_str(&row("globe", "blue", &format!("<code>{}</code> {}", esc(short(&u.commit)), esc(&u.title)), &format!("The latest at {}, of {}.", esc(&source), esc(&u.date)), &build));
+                news = match &u.ahead {
+                    Some(list) if list.is_empty() => view::banner(BannerKind::Ok, "The last build here is of the latest commit."),
+                    Some(list) => format!("{}{}", view::section(&format!("{} new since the last build here", list.len())),
+                        view::rows(&list.iter().take(15).map(|(sha, msg)| row("info", "slate", &esc(msg), &format!("<code>{}</code>", esc(short(sha))), "")).collect::<String>())),
+                    None => String::new(),
+                };
+            }
+            Err(e) => ways.push_str(&row("warn", "amber", "Cannot read GitHub", &esc(&e), "")),
         }
-        Some(Err(e)) => (row("warn", "amber", "Cannot read GitHub", &esc(e)), String::new()),
-    };
-
-    let action = if st.busy() {
-        r#"<p class="muted">An update is running. This page refreshes itself until it is done.</p>"#.to_string()
     } else {
-        view::action_button(
-            "/owner/updates/run",
-            "Update now",
-            "btn",
-            Some("Update Vuuut now?|Fetches the branch from GitHub, builds it on this server, then restarts every site one at a time so each applies its database migrations. Each site is unavailable for a few seconds while it restarts."),
-        )
-    };
+        ways.push_str(&row("globe", "blue", "Build it on this server", &format!(r#"From {}. <a href="/owner/updates?check=1">See what is new there</a>"#, esc(&source)), &build));
+    }
+    body.push_str(&view::rows(&ways));
+    body.push_str(&news);
 
-    let progress = if st.state.is_empty() {
-        String::new()
-    } else {
+    if !st.state.is_empty() {
         let (label, kind) = st.label();
-        let sites: String = st
-            .sites
-            .iter()
-            .map(|s| format!(r#"<tr><td>{}</td><td>{}</td><td>{}</td></tr>"#, esc(&s.slug), view::status_pill(if s.ok { "Migrated" } else { "Failed" }, if s.ok { PillKind::Ok } else { PillKind::Bad }), esc(&s.detail)))
-            .collect();
         let log = log_tail(state, 80);
-        format!(
-            r#"{section}<div class="card padded">
-<p>{pill} {step}</p>
-{message}
-<p class="muted">Requested by {by} at {at}{commit}{finished}</p>
-{sites}
-{log}
-</div>"#,
-            section = view::section("Last update"),
+        body.push_str(&format!(
+            r#"{section}<div class="card padded"><p class="flat">{pill} {step}</p>{message}<p class="hint">Asked for by {by} {at}{commit}.</p>{log}</div>"#,
+            section = view::section("The last build on this server"),
             pill = view::status_pill(label, kind),
             step = esc(&st.step),
-            message = if st.message.is_empty() { String::new() } else { format!("<p>{}</p>", esc(&st.message)) },
+            message = if st.message.is_empty() { String::new() } else { format!(r#"<p class="flat">{}</p>"#, esc(&st.message)) },
             by = esc(&st.requested_by),
-            at = esc(&st.requested_at),
-            commit = if st.commit.is_empty() { String::new() } else { format!(" · commit <code>{}</code>", esc(short(&st.commit))) },
-            finished = if st.finished_at.is_empty() { String::new() } else { format!(" · finished {}", esc(&st.finished_at)) },
-            sites = if sites.is_empty() { String::new() } else { format!(r#"<table class="table"><thead><tr><th>Site</th><th>Result</th><th>Detail</th></tr></thead><tbody>{sites}</tbody></table>"#) },
-            log = if log.is_empty() { String::new() } else { format!(r#"<details><summary>Build log</summary><pre style="max-height:420px;overflow:auto;font-size:12px;white-space:pre-wrap">{}</pre></details>"#, esc(&log)) },
-        )
-    };
+            at = esc(&view::when(Some(&st.requested_at))),
+            commit = if st.commit.is_empty() { String::new() } else { format!(", commit <code>{}</code>", esc(short(&st.commit))) },
+            log = if log.is_empty() { String::new() } else { format!(r#"<details class="notes"><summary>What the build said</summary><pre class="log">{}</pre></details>"#, esc(&log)) },
+        ));
+    }
 
-    // No scripts on these pages; a refresh is how progress moves.
-    let refresh = if st.busy() { r#"<meta http-equiv="refresh" content="4">"# } else { "" };
-    let body = format!(
-        r#"{refresh}{head}{section_version}<div class="card rows">{installed_row}{upstream_row}</div>
-{news}{action}{progress}"#,
-        head = view::page_head("Updates", "Keep every site on the latest Vuuut: build it here, then migrate each site's database.", ""),
-        section_version = view::section("Version"),
-    );
+    body.push_str(&platform_part(state).await?);
+    if going.is_none() {
+        if let Some(r) = rows::last(&state.db).await? {
+            body.push_str(&rollout(state, &r).await?);
+        }
+    }
     Ok(shell(state, theme, "Updates", Tab::Updates, &member, Flash::from_query(query).as_ref(), &body))
+}
+
+/// Every button on the screen: the owner's, and nobody else's.
+async fn owner(state: &AppState, headers: &HeaderMap) -> Result<Staff> {
+    auth::require_same_origin(headers, &state.config.host())?;
+    auth::staff_with(state, headers, StaffRole::Owner).await
 }
 
 pub async fn run(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let chrome = state.chrome(&headers);
-    reply::or_redirect(
-        "/owner/updates",
-        &chrome,
-        async {
-            auth::require_same_origin(&headers, &state.config.host())?;
-            let member = auth::staff_with(&state, &headers, StaffRole::Owner).await?;
-            let st = request(&state, &member)?;
-            pro_db::audit::record(
-                &state.db,
-                &format!("staff:{}", member.id),
-                "platform.update_requested",
-                None,
-                None,
-                serde_json::json!({"repository": st.repository, "branch": st.branch}),
-            )
-            .await;
-            Ok(redirect_with("/owner/updates", Flash::ok("Update started.")))
+    reply::or_redirect("/owner/updates", &chrome, async {
+        let member = owner(&state, &headers).await?;
+        let st = request(&state, &member)?;
+        pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "platform.update_requested", None, None,
+            serde_json::json!({"repository": st.repository, "branch": st.branch})).await;
+        Ok(redirect_with("/owner/updates", Flash::ok("The build has started.")))
+    }.await)
+}
+
+/// `POST /owner/updates/keep`: put the build at `paths.vuuutBinary` in the
+/// library.
+pub async fn keep(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect("/owner/updates", &chrome, async {
+        let member = owner(&state, &headers).await?;
+        let from = state.config.vuuut_binary_path().ok_or_else(|| ProError::BadRequest("paths.vuuutBinary is not a path.".into()))?;
+        let copy = pro_provision::build::uploads(&state.config).join(format!("build-{}", pro_core::ids::object_id()));
+        tokio::fs::create_dir_all(copy.parent().unwrap_or(&copy)).await?;
+        tokio::fs::copy(&from, &copy).await?;
+        let v = add(&state, &copy, rows::CMS, "", "", "").await?;
+        pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "platform.build_kept", None, None, serde_json::json!({"version": v.label()})).await;
+        Ok(redirect_with("/owner/updates", Flash::ok(format!("{} is kept. Sites can be updated to it.", v.label()))))
+    }.await)
+}
+
+/// Hand a received file to whoever keeps the library.
+async fn add(state: &AppState, file: &Path, kind: &str, commit: &str, notes: &str, sum: &str) -> Result<rows::Version> {
+    let ask = Ask::AddBuild { file: file.display().to_string(), kind: kind.into(), commit: commit.into(), notes: notes.into(), sum: sum.into() };
+    let id = crate::agent::ask(state, ask).await;
+    let _ = tokio::fs::remove_file(file).await;
+    rows::get(&state.db, id?.as_str().unwrap_or("")).await
+}
+
+/// `POST /owner/updates/versions/{id}/{start|remove}`.
+pub async fn version(State(state): State<AppState>, headers: HeaderMap, UrlPath((id, what)): UrlPath<(String, String)>) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect("/owner/updates", &chrome, async {
+        let member = owner(&state, &headers).await?;
+        let by = format!("staff:{}", member.id);
+        Ok(redirect_with("/owner/updates", match what.as_str() {
+            "start" => {
+                crate::versions::start(&state, &id, &by, false).await?;
+                Flash::ok("The update has begun, with your own sites.")
+            }
+            "remove" => {
+                crate::agent::ask(&state, Ask::RemoveBuild { id }).await?;
+                Flash::ok("Removed.")
+            }
+            _ => return Err(ProError::NotFound("No such page.".into())),
+        }))
+    }.await)
+}
+
+/// `POST /owner/updates/rollout/{pause|continue|retry|urgent|stop}`.
+pub async fn steer(State(state): State<AppState>, headers: HeaderMap, UrlPath(what): UrlPath<String>) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect("/owner/updates", &chrome, async {
+        let member = owner(&state, &headers).await?;
+        let r = rows::active(&state.db).await?.ok_or_else(|| ProError::BadRequest("No update is going on.".into()))?;
+        let said = match what.as_str() {
+            "pause" => {
+                rows::set_state(&state.db, &r.id, "paused", "").await?;
+                "Paused. The site that is being updated right now is still finished."
+            }
+            "continue" | "retry" => {
+                if what == "retry" {
+                    for s in rows::sites(&state.db, &r.id).await?.iter().filter(|s| s.state == "failed") {
+                        rows::site_state(&state.db, &r.id, &s.tenant_id, "waiting", "", None, None).await?;
+                    }
+                    // Theirs may be a stage that is over.
+                    rows::set_stage(&state.db, &r.id, "own", None).await?;
+                }
+                rows::set_state(&state.db, &r.id, "running", "").await?;
+                "The update goes on."
+            }
+            "urgent" => {
+                rows::set_urgent(&state.db, &r.id).await?;
+                "Every site is updated now, one after the other."
+            }
+            "stop" => {
+                rows::set_state(&state.db, &r.id, "cancelled", &r.problem).await?;
+                "Stopped. Sites that were not updated keep their version."
+            }
+            _ => return Err(ProError::NotFound("No such page.".into())),
+        };
+        pro_db::audit::record(&state.db, &format!("staff:{}", member.id), &format!("platform.rollout_{what}"), None, None, serde_json::json!({})).await;
+        Ok(redirect_with("/owner/updates", Flash::ok(said)))
+    }.await)
+}
+
+/// `POST /owner/updates/platform/{id}`.
+pub async fn switch(State(state): State<AppState>, headers: HeaderMap, UrlPath(id): UrlPath<String>) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect("/owner/updates", &chrome, async {
+        owner(&state, &headers).await?;
+        crate::agent::ask(&state, Ask::SwitchPlatform { id }).await?;
+        Ok(redirect_with("/owner/updates", Flash::ok("The platform is restarting. Reload this page in half a minute.")))
+    }.await)
+}
+
+/// `POST /owner/updates/key`: a key for a build machine. Only its hash is
+/// kept, so it can be shown this once.
+pub async fn new_key(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect("/owner/updates", &chrome, async {
+        let member = owner(&state, &headers).await?;
+        let key = format!("vpb_{}", pro_core::ids::secret_token());
+        let hash = serde_json::Value::String(pro_core::ids::sha256_hex(&key));
+        state.settings.save(&state.db, &[("updates.buildKey".into(), Some(hash))], member.role, &format!("staff:{}", member.id)).await?;
+        state.tell(crate::state::News::Settings);
+        pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "platform.build_key_made", None, None, serde_json::json!({})).await;
+        let mut answer = page_inner(&state, chrome.theme, &headers, &HashMap::from([("key".to_string(), key)])).await?;
+        answer.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        Ok(answer)
+    }.await)
+}
+
+/// The most a build may weigh.
+const LARGEST: u64 = 1 << 30;
+
+/// `POST /api/platform/builds?kind=cms|platform&commit=&sum=&notes=`: the
+/// finished program as the body, from a build machine that has the key.
+pub async fn receive(State(state): State<AppState>, client: crate::client_ip::ClientAddr, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: axum::body::Body) -> Response {
+    let ip = state.visitor_ip(&headers, client);
+    let done = async {
+        let tries = crate::throttle::ip_keys("build", ip, crate::throttle::WALL_IP);
+        state.throttle.check(&tries)?;
+        let given = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+        let right = state.live().build_key().is_some_and(|k| pro_core::ids::constant_time_eq(&k, &pro_core::ids::sha256_hex(given.trim())));
+        if !right {
+            state.throttle.count(&tries);
+            return Err(ProError::Unauthorized("That key is not right. Make one on the Updates page.".into()));
         }
-        .await,
-    )
+        let get = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+        let dir = pro_provision::build::uploads(&state.config);
+        tokio::fs::create_dir_all(&dir).await?;
+        let file = dir.join(format!("build-{}", pro_core::ids::object_id()));
+        let saved = save(body, &file).await;
+        if let Err(e) = saved {
+            let _ = tokio::fs::remove_file(&file).await;
+            return Err(e);
+        }
+        let v = add(&state, &file, get("kind"), get("commit"), get("notes"), get("sum")).await?;
+        arrived(&state, &v).await;
+        Ok(v)
+    }
+    .await;
+    match done {
+        Ok(v) => reply::json(axum::http::StatusCode::CREATED, serde_json::json!({"id": v.id, "version": v.label(), "kind": v.kind})),
+        Err(e) => reply::json_error(&e),
+    }
+}
+
+async fn save(body: axum::body::Body, to: &Path) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    use tokio_stream::StreamExt;
+    let mut out = tokio::fs::File::create(to).await?;
+    let mut stream = body.into_data_stream();
+    let mut size = 0u64;
+    while let Some(piece) = stream.next().await {
+        let piece = piece.map_err(|_| ProError::BadRequest("The upload was interrupted.".into()))?;
+        size += piece.len() as u64;
+        if size > LARGEST {
+            return Err(ProError::BadRequest("That is too large to be a build.".into()));
+        }
+        out.write_all(&piece).await?;
+    }
+    out.flush().await?;
+    if size == 0 {
+        return Err(ProError::BadRequest("There is no program in the request.".into()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -563,7 +804,7 @@ mod tests {
 
     #[test]
     fn a_finished_or_failed_update_frees_the_button() {
-        for s in ["requested", "fetching", "syncing", "building", "built", "rolling_out"] {
+        for s in ["requested", "fetching", "syncing", "building", "built"] {
             assert!(Status { state: s.into(), ..Default::default() }.busy(), "{s}");
         }
         for s in ["", "done", "done_with_errors", "failed"] {

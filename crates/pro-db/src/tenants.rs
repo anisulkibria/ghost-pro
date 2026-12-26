@@ -40,6 +40,8 @@ fn map(row: &AnyRow) -> Tenant {
         next_wake_at: row.get("next_wake_at"),
         storage_warned: row.get("storage_warned"),
         staging_of: row.get("staging_of"),
+        version_id: row.get("version_id"),
+        update_hour: row.get("update_hour"),
         notes: row.get("notes"),
     }
 }
@@ -48,7 +50,7 @@ const COLS: &str = "id, slug, name, account_id, plan_slug, status, port, period_
                     created_at, updated_at, last_request_at, suspended_at, suspended_reason, \
                     delete_after, storage_bytes, notes, next_wake_at, storage_warned, \
                     billing_mode, purpose, complimentary_until, always_on, noindex, labels, theme, \
-                    setup, reset_at, support_until, staging_of";
+                    setup, reset_at, support_until, staging_of, version_id, update_hour";
 
 /// Create a tenant row, allocating its port.
 ///
@@ -98,7 +100,8 @@ pub async fn create(
 
     let result = sqlx::query(
         "INSERT INTO tenants (id, slug, name, account_id, plan_slug, status, port, \
-         period_start, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'provisioning', ?, ?, ?, ?)",
+         period_start, created_at, updated_at, version_id) VALUES (?, ?, ?, ?, ?, 'provisioning', ?, ?, ?, ?, \
+         (SELECT MAX(id) FROM versions WHERE kind = 'cms' AND is_current = 1))",
     )
     .bind(&id)
     .bind(slug)
@@ -242,8 +245,9 @@ pub async fn staging_of(pool: &Db, id: &str) -> Result<Option<Tenant>> {
 /// Make a new site the staging copy of another. Nobody pays for it.
 pub async fn make_staging(pool: &Db, id: &str, of: &Tenant, setup: &str) -> Result<()> {
     let mode = if of.is_own() { BillingMode::Internal } else { BillingMode::Complimentary };
-    sqlx::query("UPDATE tenants SET staging_of = ?, billing_mode = ?, noindex = 1, theme = ?, setup = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE tenants SET staging_of = ?, version_id = ?, billing_mode = ?, noindex = 1, theme = ?, setup = ?, updated_at = ? WHERE id = ?")
         .bind(&of.id)
+        .bind(&of.version_id)
         .bind(mode.as_str())
         .bind(&of.theme)
         .bind(setup)

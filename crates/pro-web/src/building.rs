@@ -321,7 +321,7 @@ pub async fn wanted(state: &AppState, account: &Account, form: &Fields) -> Resul
     };
     Ok(Some(match form.get("start").as_str() {
         "theme" => {
-            let theme = library::theme(&state.config, state.supervisor.binary(), &form.get("theme")).await?;
+            let theme = library::theme(&state.config, &state.supervisor.binary(), &form.get("theme")).await?;
             if !theme.is_free() || !theme.has_demo {
                 return Err(ProError::BadRequest("Choose one of the themes shown.".into()));
             }
@@ -467,8 +467,8 @@ pub async fn build_job(state: &AppState, tenant: &Tenant) -> Result<()> {
         let _ = tokio::fs::remove_file(path).await;
     }
     pro_db::tenants::set_next_wake(&state.db, &tenant.id, None).await?;
-    state.hosts.invalidate_all();
-    state.certs.nudge.notify_one();
+    state.tell(crate::state::News::Hosts);
+    state.tell(crate::state::News::Certs);
     if built.is_err() {
         return Ok(());
     }
@@ -495,7 +495,7 @@ async fn opened(state: &AppState, tenant: &Tenant, setup: &Setup) -> Result<()> 
     // They may have paid while it was being built.
     let paid = pro_db::subscriptions::for_tenant(&state.db, &tenant.id).await?.is_some_and(|s| s.is_entitled() && s.provider != "manual");
     if setup.pay_first && !paid {
-        return pro_provision::suspend_site(&state.db, &state.config, &state.supervisor, &fresh, pro_core::suspension::AWAITING_PAYMENT).await;
+        return crate::agent::suspend_site(state, &fresh, pro_core::suspension::AWAITING_PAYMENT).await;
     }
     let account = pro_db::accounts::get(&state.db, &tenant.account_id).await?;
     let url = state.config.public_origin(&crate::own::host_of(state, tenant).await?);

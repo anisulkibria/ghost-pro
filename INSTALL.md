@@ -450,10 +450,44 @@ for instance, rejects any From address other than the account that
 authenticated. If a send fails, the reason is in the platform log — the
 platform never reports an email as sent when it was not.
 
-Run it under a service manager rather than `run.sh` on a real server, so it
-comes back after a reboot. `SIGTERM` is the correct stop signal: the platform
-stops each site in turn so every site closes its SQLite database properly,
-which `SIGKILL` skips.
+### On a real server: three services
+
+`run.sh` and `vuuut-pro serve` run everything as one program, which is right on
+a computer of your own. On a server with systemd use the installer instead:
+
+```bash
+cargo build --release
+sudo deploy/install.sh --run "$PWD/run"
+```
+
+It makes three services out of the same program:
+
+| Service | What it does | Runs as |
+|---|---|---|
+| `vuuut-edge` | The public ports, certificates, the way to each site | `vuuut` |
+| `vuuut-panel` | Both dashboards, sign-in, payments | `vuuut` |
+| `vuuut-agent` | Starts the sites; backups, updates and all work on their files | root |
+
+Each can be restarted without the others and without stopping a site. The ports
+are held by `vuuut-edge.socket`, so visitors wait a moment while the edge
+restarts and are not turned away.
+
+Every site is a service of its own too, `vuuut-site-<id>`, with a user of its
+own (`vsite<port>`). It can see its own folder and the program it runs, and
+nothing else of the platform: not `pro.json`, not the database, not another
+site. How much memory and processor it may take is set per plan under
+**Plans**. A site that goes over its memory is stopped, and starts again on its
+next visit; the others do not notice. Your own sites have no limit.
+
+The installer can be run again at any time, and over an installation with the
+single `vuuut-pro` service: that one is stopped, and its data is used as it is.
+Everything is away for the few seconds that takes. It needs systemd and cgroup
+v2, which any current Ubuntu or Debian has.
+
+```bash
+journalctl -u vuuut-agent -u vuuut-panel -u vuuut-edge -f   # what they say
+systemctl status 'vuuut-site-*'                             # the sites
+```
 
 ---
 
@@ -534,6 +568,37 @@ charge under **Manage**, for a site nobody pays for through a provider.
 
 Deleting an account closes its sites, deletes them after 30 days, and then
 removes the person's name, address and notes. Payments stay, without a name.
+
+## Updates
+
+**Owner → Updates** keeps builds of Vuuut as versions, and a site runs one of
+them. An update to another version goes in stages: your own sites, then a few
+customers' (three, the smallest), and after a day everybody's. Both numbers are
+under **Settings → Updates**. Each site is backed up, moved and looked at. If it
+is not as well as before, it goes back to the version and content it had, the
+update stops, and you get an email. **Everyone now** skips the waiting, for a
+security fix. Customers can choose the hours for updates in their site's
+settings.
+
+A new build comes from one of these:
+
+- **A build machine.** Press **Make a key**, then:
+
+  ```bash
+  PRO_URL=https://pro.example.com PRO_BUILD_KEY=vpb_… \
+      deploy/send-build.sh cms ../vuuut/target/release/vuuut
+  ```
+
+  Both repositories have a GitHub workflow that builds and sends (`Send to Vuuut
+  Pro` and `Build and send`), started by hand, with `PRO_URL` and
+  `PRO_BUILD_KEY` as repository secrets. Build for the server's own system. The
+  key lets its holder put programs on the server, so treat it like a password.
+- **This server**, with **Build here**. It takes many minutes on a small one.
+- **The build in `pro.json`**, with **Keep it as a version**.
+
+With the three services the platform updates itself the same way: send a build
+with `platform` in place of `cms`, and press **Switch to it**. If it does not
+start, the version before it comes back by itself, database included.
 
 ## Sleeping sites
 

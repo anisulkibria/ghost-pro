@@ -148,6 +148,13 @@ pub struct Plan {
     /// How many automatic backups are kept. `None` is five.
     #[serde(default)]
     pub backups_kept: Option<i64>,
+    /// Memory one site may use, in MB. `None` is the usual, 0 is no limit.
+    #[serde(default)]
+    pub memory_mb: Option<i64>,
+    /// Processor time one site may use, in percent of one core. `None` is the
+    /// usual, 0 is no limit.
+    #[serde(default)]
+    pub cpu_percent: Option<i64>,
 }
 
 fn yes() -> bool {
@@ -378,6 +385,17 @@ impl Plan {
         self.backups_kept.unwrap_or(5).clamp(1, 90)
     }
 
+    /// What one site on this plan may take of the server: memory in MB and
+    /// processor in percent of one core. `None` is as much as there is. The
+    /// owner's own sites have no limit.
+    pub fn share(&self) -> (Option<i64>, Option<i64>) {
+        if self.slug == INTERNAL {
+            return (None, None);
+        }
+        let of = |set: Option<i64>, usual: i64| Some(set.unwrap_or(usual)).filter(|n| *n > 0);
+        (of(self.memory_mb, 1024), of(self.cpu_percent, 100))
+    }
+
     /// Human-readable feature bullets for a pricing page.
     pub fn features(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -510,6 +528,8 @@ pub fn default_plans() -> Vec<Plan> {
             hidden: false,
             backup_hours: None,
             backups_kept: None,
+            memory_mb: None,
+            cpu_percent: None,
         },
         Plan {
             slug: "creator".into(),
@@ -540,6 +560,8 @@ pub fn default_plans() -> Vec<Plan> {
             hidden: false,
             backup_hours: None,
             backups_kept: Some(10),
+            memory_mb: Some(1536),
+            cpu_percent: Some(150),
         },
         Plan {
             slug: "business".into(),
@@ -570,6 +592,8 @@ pub fn default_plans() -> Vec<Plan> {
             hidden: false,
             backup_hours: Some(12),
             backups_kept: Some(20),
+            memory_mb: Some(3072),
+            cpu_percent: Some(200),
         },
         Plan {
             slug: "starter-yearly".into(),
@@ -600,6 +624,8 @@ pub fn default_plans() -> Vec<Plan> {
             hidden: false,
             backup_hours: None,
             backups_kept: None,
+            memory_mb: None,
+            cpu_percent: None,
         },
         Plan {
             slug: "creator-yearly".into(),
@@ -630,6 +656,8 @@ pub fn default_plans() -> Vec<Plan> {
             hidden: false,
             backup_hours: None,
             backups_kept: Some(10),
+            memory_mb: Some(1536),
+            cpu_percent: Some(150),
         },
         Plan {
             slug: "business-yearly".into(),
@@ -660,6 +688,8 @@ pub fn default_plans() -> Vec<Plan> {
             hidden: false,
             backup_hours: Some(12),
             backups_kept: Some(20),
+            memory_mb: Some(3072),
+            cpu_percent: Some(200),
         },
     ]
 }
@@ -699,6 +729,8 @@ pub fn internal_plan() -> Plan {
         hidden: true,
         backup_hours: None,
         backups_kept: None,
+        memory_mb: None,
+        cpu_percent: None,
     }
 }
 
@@ -739,6 +771,8 @@ pub fn suspended_plan() -> Plan {
         hidden: true,
         backup_hours: None,
         backups_kept: None,
+        memory_mb: None,
+        cpu_percent: None,
     }
 }
 

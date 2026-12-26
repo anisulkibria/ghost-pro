@@ -1,0 +1,12 @@
+[Unit]
+Description=Public ports of Vuuut Pro
+
+[Socket]
+ListenStream=0.0.0.0:443
+ListenStream=0.0.0.0:80
+Service=vuuut-edge.service
+Backlog=4096
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target

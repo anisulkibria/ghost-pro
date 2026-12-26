@@ -422,6 +422,43 @@ mysql_test!(the_tools_of_a_site_keep_their_records, |pool| {
     tools::purge(&pool).await.unwrap();
 });
 
+// Kept builds, their way to the sites, and the news between the programs.
+mysql_test!(versions_and_rollouts_are_kept, |pool| {
+    use pro_db::versions as v;
+    let account = seed_account(&pool).await;
+    let site = pro_db::tenants::create(&pool, &account, "site", "Site", "starter", "2026-01-01T00:00:00Z", 21000, 21010).await.unwrap();
+    assert_eq!(site.version_id, None);
+    for (id, sum) in [("v1", "aa"), ("v2", "bb")] {
+        v::add(&pool, &v::Version { id: id.into(), kind: v::CMS.into(), number: "7.1.0".into(), commit_id: "0123456789".into(), notes: "Schöner 🎉".into(), sha256: sum.into(), size_bytes: 190 << 20, ..Default::default() }).await.unwrap();
+    }
+    v::set_current(&pool, v::CMS, "v1").await.unwrap();
+    v::set_current(&pool, v::CMS, "v2").await.unwrap();
+    assert_eq!(v::current(&pool, v::CMS).await.unwrap().unwrap().id, "v2");
+    assert_eq!(v::by_sum(&pool, v::CMS, "aa").await.unwrap().unwrap().label(), "7.1.0 (0123456)");
+    let new = pro_db::tenants::create(&pool, &account, "new", "New", "starter", "2026-01-01T00:00:00Z", 21000, 21010).await.unwrap();
+    assert_eq!(new.version_id.as_deref(), Some("v2"), "a new site starts with it");
+    v::set_hour(&pool, &site.id, Some(3)).await.unwrap();
+    assert_eq!(pro_db::tenants::get(&pool, &site.id).await.unwrap().update_hour, Some(3));
+    assert_eq!(v::in_use(&pool).await.unwrap()[""], 1);
+
+    let r = v::begin(&pool, "v2", "staff:1", false, &[(site.id.clone(), "all"), (new.id.clone(), "own")]).await.unwrap();
+    v::site_state(&pool, &r, &site.id, "working", "", Some("v1"), Some("b1")).await.unwrap();
+    v::site_state(&pool, &r, &site.id, "failed", "It did not start.", None, None).await.unwrap();
+    let sites = v::sites(&pool, &r).await.unwrap();
+    assert_eq!((sites[0].stage.as_str(), sites[1].from_version.as_deref(), sites[1].backup_id.as_deref()), ("own", Some("v1"), Some("b1")));
+    v::set_stage(&pool, &r, "few", Some("2026-01-01T00:00:00Z")).await.unwrap();
+    v::set_state(&pool, &r, "paused", "x").await.unwrap();
+    assert_eq!(v::active(&pool).await.unwrap().unwrap().state, "paused");
+    v::set_state(&pool, &r, "done", "").await.unwrap();
+    assert!(v::active(&pool).await.unwrap().is_none() && v::last(&pool).await.unwrap().unwrap().finished_at.is_some());
+
+    v::raise(&pool, "hosts").await.unwrap();
+    v::raise(&pool, "hosts").await.unwrap();
+    assert_eq!(v::signals(&pool).await.unwrap()["hosts"], 2);
+    // Two long names fit since 0015.
+    pro_db::backups::begin_restore(&pool, &site.id, "b1", &format!("theme:{}:{}", "a".repeat(64), "b".repeat(64)), "push").await.unwrap();
+});
+
 // ---------------------------------------------------------------------------
 // Types and values round-tripping through the `Any` driver
 // ---------------------------------------------------------------------------

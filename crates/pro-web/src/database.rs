@@ -220,6 +220,17 @@ fn cell(value: &Option<String>, whole: bool) -> String {
     }
 }
 
+/// Read, and draw what was read. Done where the site's files are.
+pub(crate) async fn draw(state: &AppState, tenant: &Tenant, base: &str, table: Option<&str>, query: &HashMap<String, String>) -> Result<String> {
+    let mut db = Db::open(state, tenant).await?;
+    let drawn = match table {
+        None => list(&mut db, base, query.contains_key("all")).await,
+        Some(t) => rows(&mut db, base, t, query).await,
+    };
+    db.close().await;
+    drawn
+}
+
 /// `GET …/database` and `GET …/database/{table}`.
 async fn show(state: AppState, headers: HeaderMap, id: String, table: Option<String>, query: HashMap<String, String>) -> Response {
     let result = async {
@@ -233,14 +244,9 @@ async fn show(state: AppState, headers: HeaderMap, id: String, table: Option<Str
                 view::action_button(&format!("{base}/open"), "Open", "", None)
             )
         } else {
-            let mut db = Db::open(&state, &here.tenant).await?;
-            let drawn = match &table {
-                None => list(&mut db, &base, query.contains_key("all")).await,
-                Some(t) => rows(&mut db, &base, t, &query).await,
-            };
-            db.close().await;
-            match drawn {
-                Ok(html) => html,
+            let look = crate::agent::Ask::Database { site: id.clone(), base: base.clone(), table: table.clone(), query: query.clone() };
+            match crate::agent::ask(&state, look).await {
+                Ok(html) => html.as_str().unwrap_or("").to_string(),
                 Err(e) if e.is_public() => view::banner(BannerKind::Error, &esc(&e.public_message())),
                 Err(e) => return Err(e),
             }

@@ -162,7 +162,7 @@ pub async fn form(side: Side, State(state): State<AppState>, headers: HeaderMap,
         let b = of_site(&state, &here.tenant, &backup).await?;
         let base = here.base();
         let up = here.is_up().is_ok();
-        let gone = !state.config.tenant_dir(&here.tenant.id).exists();
+        let gone = !crate::agent::files(&state, &here.tenant).await?.0;
         let choice = |key: &str, title: &str, about: &str, on: bool| {
             format!(
                 r#"<label class="choice"><input type="radio" name="what" value="{key}"{}><span><b>{title}</b><span>{about}</span></span></label>"#,
@@ -226,7 +226,7 @@ pub async fn restore(side: Side, State(state): State<AppState>, headers: HeaderM
     reply::or_redirect(&back, &state.chrome(&headers), async {
         let here = Here::act(&state, &headers, side, &id, StaffRole::Admin).await?;
         let b = of_site(&state, &here.tenant, &backup).await?;
-        if side == Side::Owner && !state.config.tenant_dir(&here.tenant.id).exists() {
+        if side == Side::Owner && !crate::agent::files(&state, &here.tenant).await?.0 {
             // Nothing to put it over: the whole site comes back.
             pro_db::jobs::enqueue_unique(&state.db, "restore_tenant", Some(&here.tenant.id), json!({"backup_id": b.id})).await?;
             here.note(&state, "tenant.restore_scheduled", json!({"backup": b.id})).await;
@@ -312,6 +312,8 @@ pub async fn make(state: &AppState, tenant: &Tenant, reason: &str) -> Result<Opt
             return Err(e);
         }
     };
+    // Downloaded through the panel, which the backups folder belongs to.
+    pro_core::owner::settle(archive.parent().unwrap_or(&archive), &state.config.backup_dir());
     let backup = backups::record(&state.db, &tenant.id, &archive.to_string_lossy(), size, reason).await?;
     if reason != "export" && state.live().offsite().is_some() {
         pro_db::jobs::enqueue(&state.db, "copy_backup", Some(&tenant.id), json!({"backup_id": backup.id})).await?;

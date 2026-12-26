@@ -74,7 +74,8 @@ pub mod tokens;
 pub mod toolbox;
 pub mod unique;
 pub mod usage;
+pub mod versions;
 pub mod email_usage;
 
-pub use pool::{open, open_in_memory, Db};
+pub use pool::{open, open_in_memory, open_ready, Db};
 pub use settings::SettingsStore;

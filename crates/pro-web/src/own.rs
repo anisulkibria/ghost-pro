@@ -16,7 +16,7 @@ use crate::state::AppState;
 use crate::view::{self, attr, esc, Flash, PillKind};
 
 pub async fn themes(state: &AppState) -> Vec<Theme> {
-    library::themes(&state.config, state.supervisor.binary()).await
+    library::themes(&state.config, &state.supervisor.binary()).await
 }
 
 /// The hostname a site answers on: its own domain once it has one.
@@ -214,7 +214,7 @@ pub async fn bulk(State(state): State<AppState>, headers: HeaderMap, body: Strin
 }
 
 async fn delete_one(state: &AppState, t: &Tenant, actor: &str) -> Result<()> {
-    let nothing = t.status == TenantStatus::Failed && !state.config.tenant_dir(&t.id).join("content/data").exists();
+    let nothing = t.status == TenantStatus::Failed && !crate::agent::files(state, t).await?.1;
     if nothing || t.is_demo() {
         // Never came to anything, or can be made again from its theme.
         pro_db::tenants::schedule_deletion(&state.db, &t.id, 0).await?;
@@ -427,7 +427,7 @@ pub async fn start(state: &AppState, w: Wanted, actor: &str) -> Result<Tenant> {
     let theme = if copying {
         None
     } else {
-        Some(library::theme(&state.config, state.supervisor.binary(), &w.theme).await?)
+        Some(library::theme(&state.config, &state.supervisor.binary(), &w.theme).await?)
     };
     if let (Content::ThemeDemo, Some(t)) = (&w.content, &theme) {
         if !t.has_demo {
@@ -490,7 +490,7 @@ pub async fn start(state: &AppState, w: Wanted, actor: &str) -> Result<Tenant> {
     })
     .await?;
     pro_db::jobs::enqueue_unique(&state.db, "build_site", Some(&tenant.id), serde_json::json!({})).await?;
-    state.hosts.invalidate_all();
+    state.tell(crate::state::News::Hosts);
     pro_db::audit::record(&state.db, actor, "tenant.created", Some(&tenant.id), None,
         serde_json::json!({"slug": slug, "purpose": purpose.as_str(), "own": true})).await;
     pro_db::tenants::get(&state.db, &tenant.id).await

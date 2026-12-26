@@ -1,0 +1,23 @@
+# The screens, sign-in and payments.
+[Unit]
+Description=Vuuut Pro panel
+After=vuuut-agent.service
+Wants=vuuut-agent.service
+
+[Service]
+ExecStart=@RUN@/data/platform/vuuut-pro panel
+WorkingDirectory=@RUN@
+Environment=PRO_ENV=production
+User=@USER@
+Group=@USER@
+Restart=always
+RestartSec=2
+OOMScoreAdjust=-400
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=@RUN@/data
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

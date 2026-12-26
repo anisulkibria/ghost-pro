@@ -3,8 +3,8 @@
 #
 # Run as root by vuuut-update.service, which vuuut-update.path starts when
 # the console writes $UPDATE_DIR/request.json. This script only fetches,
-# syncs and builds; the console's worker then restarts every site on the new
-# binary, which is what applies the database migrations (see
+# syncs and builds. The finished program goes to $UPDATE_DIR/incoming, where
+# the platform picks it up and keeps it as a version (see
 # crates/pro-web/src/updates.rs).
 #
 # Reports every step in $UPDATE_DIR/status.json and writes its output to
@@ -119,5 +119,15 @@ BIN=$VUUUT_DIR/target/release/vuuut
     || fail "Building" "cargo build failed; the sites are still on the previous build. See the log."
 [ -x "$BIN" ] || fail "Building" "The build finished but $BIN is missing."
 
-# The console's worker takes it from here: restart and migrate every site.
-status built "Build finished; restarting sites" "" "$COMMIT"
+# The platform takes it from here: it keeps the program as a version.
+INCOMING=$UPDATE_DIR/incoming
+mkdir -p "$INCOMING"
+cp "$BIN" "$INCOMING/vuuut" || fail "Keeping the build" "There was no room for the finished program."
+PREVIOUS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("commit",""))' "$UPDATE_DIR/current.json" 2>/dev/null)
+if [ -n "$PREVIOUS" ] && git -C "$CLONE_DIR" cat-file -e "$PREVIOUS" 2>/dev/null; then
+    git -C "$CLONE_DIR" log --format=%s "$PREVIOUS..$COMMIT" > "$INCOMING/notes.txt"
+else
+    git -C "$CLONE_DIR" log --format=%s -n 15 > "$INCOMING/notes.txt"
+fi
+chown -R "$RUN_USER": "$INCOMING"
+status built "Build finished" "" "$COMMIT"

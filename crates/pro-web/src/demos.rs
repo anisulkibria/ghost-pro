@@ -252,7 +252,7 @@ pub async fn rebuild_job(state: &AppState, tenant: &Tenant) -> Result<()> {
     if !tenant.is_demo() || !matches!(tenant.status, TenantStatus::Active | TenantStatus::Failed) {
         return Ok(());
     }
-    let theme = pro_provision::library::theme(&state.config, state.supervisor.binary(), &tenant.theme).await?;
+    let theme = pro_provision::library::theme(&state.config, &state.supervisor.binary(), &tenant.theme).await?;
     let mut setup = Setup::of(tenant);
     setup.done.clear();
     setup.error.clear();

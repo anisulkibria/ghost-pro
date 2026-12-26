@@ -366,6 +366,13 @@ pub struct Tenant {
     pub storage_warned: i64,
     /// The site this one is a staging copy of.
     pub staging_of: Option<String>,
+    /// The build it runs, from the library of versions. `None` is the one at
+    /// `paths.vuuutBinary`.
+    #[serde(default)]
+    pub version_id: Option<String>,
+    /// The hour (UTC) from which its owner wants updates.
+    #[serde(default)]
+    pub update_hour: Option<i64>,
 }
 
 impl Tenant {
@@ -626,6 +633,8 @@ mod tests {
             next_wake_at: None,
             storage_warned: 0,
             staging_of: None,
+            version_id: None,
+            update_hour: None,
         }
     }
 

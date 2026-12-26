@@ -82,6 +82,7 @@ async fn platform() -> (pro_web::AppState, tempdir::Dir) {
         certs: Arc::new(pro_certs::CertStore::default()),
         metering: Default::default(),
         tools: Default::default(),
+        role: Default::default(),
     };
     (state, dir)
 }
@@ -1832,12 +1833,12 @@ async fn an_owner_updates_vuuut_from_the_console() {
 
     let (status, page) = get(&state, "/owner/updates", Some(&owner)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("Update now") && page.contains("Not recorded"), "{page}");
+    assert!(page.contains("Build here") && page.contains("The build in pro.json"), "{page}");
     assert!(page.contains("anisulkibria/rust-ghost"), "the default repository is shown");
 
     let (status, headers, _) = send(&state, "POST", "/owner/updates/run", Some(&owner), Some("")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert!(headers[header::LOCATION].to_str().unwrap().contains("Update%20started"), "{headers:?}");
+    assert!(headers[header::LOCATION].to_str().unwrap().contains("build%20has%20started"), "{headers:?}");
     let request: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(updates.join("request.json")).unwrap()).unwrap();
     assert_eq!(request["repository"], "anisulkibria/rust-ghost");
     assert_eq!(request["branch"], "main");
@@ -1853,20 +1854,23 @@ async fn an_owner_updates_vuuut_from_the_console() {
     assert!(headers[header::LOCATION].to_str().unwrap().contains("already%20running"), "{headers:?}");
     assert!(!updates.join("request.json").exists());
     let (_, page) = get(&state, "/owner/updates", Some(&owner)).await;
-    assert!(page.contains(r#"http-equiv="refresh""#) && !page.contains("Update now"), "a running update refreshes the page and holds the button");
+    assert!(page.contains(r#"http-equiv="refresh""#) && !page.contains("Build here"), "a running build refreshes the page and holds the button");
 
-    // The script reports a finished build; the worker rolls it out.
+    // The script reports a finished build, which is then kept.
     let mut built = st.clone();
     built.state = "built".into();
     built.commit = "0123456789abcdef0123456789abcdef01234567".into();
     std::fs::write(updates.join("status.json"), serde_json::to_string(&built).unwrap()).unwrap();
+    std::fs::create_dir_all(updates.join("incoming")).unwrap();
+    std::fs::write(updates.join("incoming/vuuut"), "#!/bin/sh\necho vuuut 9.1.0\n").unwrap();
+    std::fs::write(updates.join("incoming/notes.txt"), "Faster <pages>\n").unwrap();
     pro_web::updates::tick(&state).await.unwrap();
     let done = pro_web::updates::status(&state);
     assert_eq!(done.state, "done", "{}", done.message);
     assert!(!done.finished_at.is_empty());
     assert_eq!(pro_web::updates::installed(&state).commit, built.commit);
     let (_, page) = get(&state, "/owner/updates", Some(&owner)).await;
-    assert!(page.contains("0123456") && page.contains("Update now") && !page.contains(r#"http-equiv="refresh""#), "{page}");
+    assert!(page.contains("9.1.0 (0123456)") && page.contains("Faster &lt;pages&gt;") && page.contains("Build here") && !page.contains(r#"http-equiv="refresh""#), "{page}");
 
     // A request the root service never picks up is reported, not left spinning.
     let mut stale = done.clone();
@@ -2673,4 +2677,89 @@ async fn the_backups_of_a_plan_are_set_with_the_plan() {
     assert_eq!((business.backup_every(), business.backups_to_keep()), (12, 20), "the others keep theirs");
     let (_, headers, _) = send(&state, "POST", "/owner/plans", Some(&cookie), Some("kept.starter=0")).await;
     assert!(flash(&headers).contains("err="));
+}
+
+/// A build from another machine is kept, and goes to the sites in stages.
+#[tokio::test]
+async fn a_build_is_received_and_brought_to_the_sites_in_stages() {
+    let (state, _dir) = platform().await;
+    let (account, customer) = as_customer(&state).await;
+    let owner = as_operator(&state, StaffRole::Owner).await;
+    let own = seed_own(&state, "studio", pro_core::Purpose::Website).await;
+    let sites = [seed_site(&state, &account.id, "one").await, seed_site(&state, &account.id, "two").await];
+    send(&state, "POST", "/owner/settings/updates", Some(&owner), Some("updates.firstCustomers=1&updates.waitHours=24")).await;
+
+    let (_, page) = {
+        let (status, headers, body) = send(&state, "POST", "/owner/updates/key", Some(&owner), Some("")).await;
+        assert_eq!(headers["cache-control"], "no-store");
+        (status, body)
+    };
+    let key = page.split("vpb_").nth(1).unwrap().split('<').next().unwrap().to_string();
+    let push = async |key: &str, query: &str, body: &str| {
+        let request = Request::builder().method("POST").uri(format!("/api/platform/builds?{query}")).header(header::HOST, HOST)
+            .header("authorization", format!("Bearer {key}")).body(Body::from(body.to_string())).unwrap();
+        let response = pro_web::entry(state.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        (status, String::from_utf8_lossy(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).to_string())
+    };
+    let build = "#!/bin/sh\necho vuuut 9.2.0\n";
+    assert_eq!(push("vpb_wrong", "kind=cms", build).await.0, StatusCode::UNAUTHORIZED);
+    let key = format!("vpb_{key}");
+    let (status, said) = push(&key, "kind=cms&sum=00", build).await;
+    assert!(status == StatusCode::BAD_REQUEST && said.contains("checksum"), "{said}");
+    let (status, said) = push(&key, "kind=platform", build).await;
+    assert!(status == StatusCode::BAD_REQUEST && said.contains("not a build of vuuut-pro"), "{said}");
+    let (status, said) = push(&key, "kind=cms&commit=abcdef1234&notes=One%0ATwo", build).await;
+    assert_eq!(status, StatusCode::CREATED, "{said}");
+    let id = pro_db::versions::list(&state.db, "cms").await.unwrap()[0].id.clone();
+    push(&key, "kind=cms", build).await;
+    assert_eq!(pro_db::versions::list(&state.db, "cms").await.unwrap().len(), 1, "the same file once");
+    assert!(std::fs::read_dir(state.config.data_dir().join("uploads")).unwrap().next().is_none(), "nothing is left behind");
+
+    // One customer wants it at an hour that is not now.
+    let away = (chrono::Timelike::hour(&chrono::Utc::now()) as i64 + 12) % 24;
+    send(&state, "POST", &format!("/dashboard/sites/{}/update-hour", sites[0].id), Some(&customer), Some(&format!("hour={away}"))).await;
+    send(&state, "POST", &format!("/dashboard/sites/{}/update-hour", sites[1].id), Some(&customer), Some(&format!("hour={away}"))).await;
+    send(&state, "POST", &format!("/owner/updates/versions/{id}/start"), Some(&owner), Some("")).await;
+    let on = async |tenant: &str| pro_db::tenants::get(&state.db, tenant).await.unwrap().version_id.is_some();
+    while pro_web::versions::step(&state).await.unwrap() {}
+    assert!(on(&own.id).await && !on(&sites[0].id).await && !on(&sites[1].id).await, "the owner's own go first");
+    let r = pro_db::versions::active(&state.db).await.unwrap().unwrap();
+    assert_eq!(r.stage, "few");
+    assert!(r.resume_at.is_some(), "and then there is time to notice trouble");
+    let (_, page) = get(&state, "/owner/updates", Some(&owner)).await;
+    assert!(page.contains("Everyone now") && page.contains("1 of 1 updated"));
+
+    // The time is over, but not at that hour.
+    pro_db::versions::set_stage(&state.db, &r.id, "few", None).await.unwrap();
+    while pro_web::versions::step(&state).await.unwrap() {}
+    assert!(!on(&sites[0].id).await && !on(&sites[1].id).await);
+    let (_, headers, _) = send(&state, "POST", &format!("/owner/updates/versions/{id}/remove"), Some(&owner), Some("")).await;
+    assert!(flash(&headers).contains("err="), "it is in use");
+
+    send(&state, "POST", "/owner/updates/rollout/urgent", Some(&owner), Some("")).await;
+    while pro_web::versions::step(&state).await.unwrap() {}
+    assert!(on(&sites[0].id).await && on(&sites[1].id).await);
+    let last = pro_db::versions::last(&state.db).await.unwrap().unwrap();
+    assert_eq!(last.state, "done");
+    let new = seed_site(&state, &account.id, "three").await;
+    assert_eq!(new.version_id.as_deref(), Some(id.as_str()), "new sites start with it");
+    assert_eq!(state.supervisor.binary_for(&new), state.config.version_dir(&id).join("vuuut"));
+    let (_, page) = get(&state, &format!("/dashboard/sites/{}/settings", new.id), Some(&customer)).await;
+    assert!(page.contains("runs Vuuut 9.2.0 (abcdef1)"));
+}
+
+/// What a site may take of the server is part of its plan.
+#[tokio::test]
+async fn memory_and_processor_are_set_with_the_plan() {
+    let (state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Owner).await;
+    let (_, page) = get(&state, "/owner/plans", Some(&cookie)).await;
+    assert!(page.contains(r#"name="memory.starter""#) && page.contains("Not enforced on this server"));
+    send(&state, "POST", "/owner/plans", Some(&cookie), Some("memory.starter=512&cpu.starter=0")).await;
+    assert_eq!(state.live().plan("starter").unwrap().share(), (Some(512), None));
+    assert_eq!(state.live().plan("business").unwrap().share(), (Some(3072), Some(200)));
+    let (_, headers, _) = send(&state, "POST", "/owner/plans", Some(&cookie), Some("memory.starter=64")).await;
+    assert!(flash(&headers).contains("256"));
+    assert_eq!(pro_core::plans::internal_plan().share(), (None, None), "the owner's own have no limit");
 }

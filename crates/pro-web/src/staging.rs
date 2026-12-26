@@ -165,7 +165,7 @@ async fn create(state: &AppState, here: &Here) -> Result<()> {
     let password: String = pro_core::ids::secret_token().chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect::<String>().to_lowercase();
     rules::save(state, &copy.id, &Rules { wall: true, password: rules::seal_password(state, &copy.id, &password)?, ..Default::default() }).await?;
     pro_db::jobs::enqueue_unique(&state.db, "build_site", Some(&copy.id), json!({})).await?;
-    state.hosts.invalidate_all();
+    state.tell(crate::state::News::Hosts);
     Ok(())
 }
 
@@ -179,7 +179,7 @@ pub async fn remove(state: &AppState, tenant_id: &str) -> Result<()> {
         pro_db::tenants::schedule_deletion(&state.db, &copy.id, 0).await?;
         state.supervisor.stop(&copy.id).await?;
         pro_db::jobs::enqueue_unique(&state.db, "delete_tenant", Some(&copy.id), json!({})).await?;
-        state.hosts.invalidate_all();
+        state.tell(crate::state::News::Hosts);
     }
     Ok(())
 }

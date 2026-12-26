@@ -25,6 +25,7 @@ use axum::Router;
 use pro_core::{ProError, Result};
 
 pub mod access;
+pub mod agent;
 pub mod alerts;
 pub mod auth;
 pub mod building;
@@ -33,6 +34,7 @@ pub mod certificates;
 pub mod client_ip;
 pub mod console;
 pub mod updates;
+pub mod versions;
 pub mod usage;
 pub mod dashboard;
 pub mod database;
@@ -296,6 +298,12 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/staff/{id}/toggle", post(console::toggle_staff))
         .route("/owner/updates", get(updates::page))
         .route("/owner/updates/run", post(updates::run))
+        .route("/owner/updates/keep", post(updates::keep))
+        .route("/owner/updates/key", post(updates::new_key))
+        .route("/owner/updates/versions/{id}/{what}", post(updates::version))
+        .route("/owner/updates/rollout/{what}", post(updates::steer))
+        .route("/owner/updates/platform/{id}", post(updates::switch))
+        .route("/api/platform/builds", post(updates::receive).layer(axum::extract::DefaultBodyLimit::disable()))
         .route("/owner/account", get(console::account_page))
         .route("/owner/account/password", post(console::change_password))
         .route("/owner/activity", get(console::activity))
@@ -314,6 +322,7 @@ fn tools(site: &str) -> Router<AppState> {
     let at = |rest: &str| format!("{site}{rest}");
     Router::new()
         .route(&at("/build"), post(building::again))
+        .route(&at("/update-hour"), post(versions::set_hour))
         .route(&at("/export"), post(restores::export))
         .route(&at("/backups/undo/{restore}"), post(restores::undo))
         .route(&at("/staging/log"), get(staging::log))
@@ -422,14 +431,30 @@ async fn host_gate(
         return next.run(request).await;
     }
 
-    if pro_core::normalize_host(&host) == state.hosts.platform_host() {
+    if state.role == state::Role::Panel {
+        // Only the edge can reach it, and sends it nothing but its own.
         return next.run(request).await;
+    }
+    if pro_core::normalize_host(&host) == state.hosts.platform_host() {
+        if state.role != state::Role::Edge {
+            return next.run(request).await;
+        }
+        let behind_proxy = state.behind_proxy();
+        let ip = pro_proxy::client_ip(request.headers(), client.0, behind_proxy);
+        let scheme = pro_proxy::client_scheme(request.headers(), state.config.ssl.enabled, behind_proxy);
+        let chrome = state.chrome(request.headers());
+        let sent = pro_proxy::to_panel(&state.config.panel_socket(), request, ip, &host, scheme).await;
+        return sent.unwrap_or_else(|e| {
+            let mut answer = reply::error_page(&chrome, &e);
+            answer.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("5"));
+            answer
+        });
     }
 
     // A hostname the operator hands to its own server on this machine
     // (`passthrough` in the config): forwarded as is, no tenant involved.
     if let Some(port) = state.config.passthrough_port(&host) {
-        let behind_proxy = state.config.ssl.behind_proxy;
+        let behind_proxy = state.behind_proxy();
         let client_ip = pro_proxy::client_ip(request.headers(), client.0, behind_proxy);
         let scheme = pro_proxy::client_scheme(request.headers(), state.config.ssl.enabled, behind_proxy);
         let chrome = state.chrome(request.headers());
@@ -514,7 +539,7 @@ async fn serve_tenant(
         }
     }
 
-    let ip = pro_proxy::client_ip(request.headers(), client.0, state.config.ssl.behind_proxy);
+    let ip = pro_proxy::client_ip(request.headers(), client.0, state.behind_proxy());
     let agent = request.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let only_path = request.uri().path().to_string();
     let slug = target.tenant.slug.clone();
@@ -556,7 +581,8 @@ async fn tenant_answer(
     // Hibernation, made invisible: start the site and wait rather than
     // failing. The visitor sees a slow page, which is the whole bargain that
     // lets one machine hold far more sites than it can run at once.
-    if !state.supervisor.is_running(&tenant.id) {
+    // (When the sites are another program's, that one makes the room.)
+    if state.role.has_the_sites() && !state.supervisor.is_running(&tenant.id) {
         sleep::make_room(state).await?;
     }
     // Asked on every request, not only when the site is thought to be asleep:
@@ -584,7 +610,7 @@ async fn tenant_answer(
         });
     }
 
-    let behind_proxy = state.config.ssl.behind_proxy;
+    let behind_proxy = state.behind_proxy();
     let client_ip = pro_proxy::client_ip(request.headers(), client.0, behind_proxy);
     let scheme = pro_proxy::client_scheme(
         request.headers(),
@@ -594,9 +620,31 @@ async fn tenant_answer(
 
     let path = request.uri().path().to_string();
     let asked = metering::Asked::of(request.method(), &path, request.headers());
+    // Kept for a second try. Only for what has no body and changes nothing.
+    let again = matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+        .then(|| (request.method().clone(), request.uri().clone(), request.headers().clone()));
     let request = request.map(|body| state.metering.counted(&tenant.id, body, false));
     let sent = std::time::Instant::now();
-    let response = state.forwarder.send(request, tenant.port, client_ip, host, scheme).await?;
+    let response = match (state.forwarder.send(request, tenant.port, client_ip, host, scheme).await, again) {
+        // It stopped between the question whether it runs and the request: it
+        // was restarted, or it crashed. Started once more, it can answer.
+        (Err(e), Some((method, uri, headers))) => {
+            tracing::debug!(tenant = %tenant.slug, "trying once more: {e}");
+            state.supervisor.doubt(&tenant.id);
+            sleep::wake(state, &tenant).await?;
+            let mut request = Request::new(axum::body::Body::empty());
+            *request.method_mut() = method;
+            *request.uri_mut() = uri;
+            *request.headers_mut() = headers;
+            state.forwarder.send(request, tenant.port, client_ip, host, scheme).await?
+        }
+        (sent, _) => {
+            if sent.is_err() {
+                state.supervisor.doubt(&tenant.id);
+            }
+            sent?
+        }
+    };
     // To the first byte. How long the rest takes says more about the
     // visitor's connection than about the site.
     let ms = sent.elapsed().as_millis() as i64;
@@ -769,9 +817,9 @@ async fn promote_first_custom_domain(state: &AppState, domain: &pro_core::Domain
         }
         let tenant = pro_db::tenants::get(&state.db, &domain.tenant_id).await?;
         pro_db::domains::set_primary(&state.db, &tenant.id, &domain.id).await?;
-        pro_provision::update_primary_domain(&state.db, &state.config, &state.supervisor, &tenant)
+        crate::agent::update_primary_domain(state, &tenant)
             .await?;
-        state.hosts.invalidate_all();
+        state.tell(crate::state::News::Hosts);
         Ok(true)
     }
     .await;
@@ -850,9 +898,8 @@ pub async fn verify_domain_now(
 
     if status == DomainStatus::Active && domain.status != DomainStatus::Active {
         // Now routable, so the edge's cache has to let go of its "unknown".
-        state.hosts.invalidate(&domain.domain);
-        state.hosts.invalidate_all();
-        state.certs.nudge.notify_one();
+        state.tell(crate::state::News::Hosts);
+        state.tell(crate::state::News::Certs);
 
         pro_db::audit::record(
             &state.db,

@@ -259,6 +259,7 @@ pub async fn write(dir: &Path, env: &str, body: &Value) -> Result<()> {
     file.sync_all().await?;
     drop(file);
     tokio::fs::rename(&tmp_path, &final_path).await?;
+    pro_core::owner::settle(&final_path, dir);
     Ok(())
 }
 

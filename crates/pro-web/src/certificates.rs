@@ -84,7 +84,10 @@ async fn keep(state: &AppState, hostname: &str, source: &str, pem: &str) -> Resu
 pub async fn load(state: &AppState) -> Result<usize> {
     let secrets = SecretBox::load_or_create(&state.config.data_dir())?;
     let mut held = 0;
-    for row in rows::all(&state.db).await? {
+    let all = rows::all(&state.db).await?;
+    // One that was removed, by another of the platform's programs perhaps.
+    state.certs.keep_only(|name, source| all.iter().any(|r| r.hostname == name && r.is_held() && source_of(&r.source) == source));
+    for row in all {
         if !row.is_held() {
             continue;
         }
@@ -285,7 +288,14 @@ async fn order(state: &AppState, client: &Client, name: &str, proof: &Proof) {
         Err(e) => Err(e),
     };
     match result {
-        Ok(()) => tracing::info!("{name} has a new certificate"),
+        Ok(()) => {
+            tracing::info!("{name} has a new certificate");
+            // The other programs show it. This one has it already, and must
+            // not start another round for it.
+            if state.role != crate::state::Role::All {
+                let _ = pro_db::versions::raise(&state.db, "certs").await;
+            }
+        }
         Err(e) => {
             tracing::warn!("no certificate for {name}: {e}");
             if let Err(e) = rows::failed(&state.db, name, &e.to_string()).await {
@@ -526,7 +536,7 @@ async fn install(state: &AppState, d: &Domain, actor: &str) -> Result<Flash> {
         crate::throttle::Rule { max: 4, window: Duration::from_secs(3600) },
     )])?;
     rows::retry_now(&state.db, &d.domain).await?;
-    state.certs.nudge.notify_one();
+    state.tell(crate::state::News::Certs);
     record(state, d, actor, "domain.ssl_requested", serde_json::json!({})).await;
     Ok(Flash::ok("Installing the certificate. This usually takes less than a minute."))
 }
@@ -586,7 +596,7 @@ fn too_big() -> ProError {
 async fn remove(state: &AppState, d: &Domain, actor: &str) -> Result<Flash> {
     rows::remove(&state.db, &d.domain, UPLOADED).await?;
     state.certs.remove(&d.domain, Source::Uploaded);
-    state.certs.nudge.notify_one();
+    state.tell(crate::state::News::Certs);
     record(state, d, actor, "domain.ssl_removed", serde_json::json!({})).await;
     Ok(Flash::ok("Your certificate was removed. The free one is used again."))
 }
@@ -780,7 +790,7 @@ pub async fn owner_install_name(State(state): State<AppState>, headers: HeaderMa
         let member = auth::staff_with(&state, &headers, StaffRole::Support).await?;
         known_name(&state, &form.name).await?;
         rows::retry_now(&state.db, &form.name).await?;
-        state.certs.nudge.notify_one();
+        state.tell(crate::state::News::Certs);
         pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "certificate.requested", None, None,
             serde_json::json!({"name": form.name})).await;
         Ok(redirect_with(back, Flash::ok(format!("Installing a certificate for {}.", form.name))))
@@ -822,7 +832,7 @@ pub async fn owner_remove_name(State(state): State<AppState>, headers: HeaderMap
         let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
         rows::remove(&state.db, &form.name, UPLOADED).await?;
         state.certs.remove(&form.name, Source::Uploaded);
-        state.certs.nudge.notify_one();
+        state.tell(crate::state::News::Certs);
         pro_db::audit::record(&state.db, &format!("staff:{}", member.id), "certificate.removed", None, None,
             serde_json::json!({"name": form.name})).await;
         Ok(redirect_with(back, Flash::ok(format!("{} uses the free certificate again.", form.name))))

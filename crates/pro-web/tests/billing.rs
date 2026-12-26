@@ -85,6 +85,7 @@ async fn build_platform(billing: serde_json::Value) -> Platform {
         certs: Arc::new(pro_certs::CertStore::default()),
         metering: Default::default(),
         tools: Default::default(),
+        role: Default::default(),
     };
     Platform { state, dir }
 }

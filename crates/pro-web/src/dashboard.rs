@@ -433,29 +433,24 @@ async fn create_site_inner(
             .await?
         }
         None => {
-            pro_provision::create_site(
-                &state.db,
-                &state.config,
-                &state.supervisor,
-                &live.mail(),
-                pro_provision::NewSite {
-                    account_id: &account.id,
-                    slug: &slug,
-                    title,
-                    plan: &plan,
-                    owner_name: &form.get("owner_name"),
-                    owner_email: &form.get("owner_email"),
-                    owner_password: &form.raw("owner_password"),
-                    period_start: &period_start,
-                },
-            )
-            .await?
+            let new = crate::agent::NewSite {
+                account: account.id.clone(),
+                slug: slug.clone(),
+                title: title.into(),
+                plan: plan.clone(),
+                owner_name: form.get("owner_name"),
+                owner_email: form.get("owner_email"),
+                owner_password: form.raw("owner_password"),
+                period_start: period_start.clone(),
+            };
+            let id = crate::agent::ask(state, crate::agent::Ask::CreateSite(Box::new(new))).await?;
+            pro_db::tenants::get(&state.db, id.as_str().unwrap_or("")).await?
         }
     };
 
     // The edge caches hostname lookups, and this tenant's subdomain is new.
-    state.hosts.invalidate_all();
-    state.certs.nudge.notify_one();
+    state.tell(crate::state::News::Hosts);
+    state.tell(crate::state::News::Certs);
 
     pro_db::audit::record(
         &state.db,
@@ -545,11 +540,7 @@ async fn start_paid_site(
     plan: &pro_core::Plan,
     tenant: &Tenant,
 ) -> Result<Response> {
-    pro_provision::suspend_site(
-        &state.db,
-        &state.config,
-        &state.supervisor,
-        tenant,
+    crate::agent::suspend_site(state, tenant,
         pro_core::suspension::AWAITING_PAYMENT,
     )
     .await?;
@@ -936,6 +927,7 @@ creating a site.</p>"#
                 if allowed { "Stop now" } else { "Allow for 7 days" },
             ),
         )));
+    body.push_str(&crate::versions::settings_part(state, &tenant, &format!("/dashboard/sites/{}", tenant.id), true).await?);
     body.push_str(&view::section("Maintenance"));
     body.push_str(&view::rows(&format!(
         "{restart}{delete}",

@@ -43,5 +43,13 @@ pub use lifecycle::{
     apply_plan, create_site, delete_site_files, restore_site, suspend_site, unsuspend_site,
     update_primary_domain, NewSite,
 };
+/// The size and the SHA-256 of a file, read a piece at a time.
+pub fn sha256_of(file: &std::path::Path) -> pro_core::Result<(u64, String)> {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    let size = std::io::copy(&mut std::fs::File::open(file)?, &mut hash)?;
+    Ok((size, hex::encode(hash.finalize())))
+}
+
 pub use backup::{pack, snapshot_database, unpack};
 pub use storage::{measure_tenant, tenant_dir_size};

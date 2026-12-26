@@ -1,17 +1,18 @@
-# Fetch, sync and build a Vuuut update as root. The console (running as the
-# unprivileged vuuut user) restarts and migrates the sites afterwards.
+# Fetch and build Vuuut on this server. The agent keeps the finished program
+# and brings it to the sites.
 [Unit]
-Description=Build a Vuuut update requested from the console
+Description=Build Vuuut for Vuuut Pro
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/opt/Ghost/vuuut-pro/deploy/vuuut-update.sh
-Environment=UPDATE_DIR=/opt/Ghost/vuuut-pro/run/data/updates
-Environment=VUUUT_DIR=/opt/Ghost/vuuut
-Environment=CLONE_DIR=/opt/Ghost/update/vuuut
-Environment=RUN_USER=vuuut
+ExecStart=@SOURCE@/deploy/vuuut-update.sh
+Environment=UPDATE_DIR=@RUN@/data/updates
+Environment=VUUUT_DIR=@CMS@
+Environment=CLONE_DIR=/var/lib/vuuut-pro/clone
+Environment=RUN_USER=@USER@
 Environment=CARGO_ENV=/root/.cargo/env
 Environment=HOME=/root
 TimeoutStartSec=3600
+Nice=10

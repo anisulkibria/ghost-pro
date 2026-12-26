@@ -1054,6 +1054,10 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
 }
 
 /* The tools on a site's page. */
+.notes { margin-top: 8px; font-size: 13.5px; }
+.notes > summary { cursor: pointer; color: var(--primary); font-weight: 600; }
+.notes ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.7; }
+.notes > .card { margin-top: 12px; }
 .choice.on { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
 a.choice { text-decoration: none; color: inherit; }
 a.choice:hover { background: color-mix(in srgb, var(--on-surface) 4%, transparent); }

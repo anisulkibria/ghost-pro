@@ -106,6 +106,18 @@ pub static REGISTRY: &[SettingDef] = &[
         fallback: |_| Value::Object(Default::default()),
     },
     SettingDef {
+        key: "billing.shareRules", group: "Billing", label: "Memory and processor per plan",
+        help: "How much of the server one site may take, edited in Plans.",
+        kind: Kind::Managed, min_role: StaffRole::Owner,
+        fallback: |_| Value::Object(Default::default()),
+    },
+    SettingDef {
+        key: "updates.buildKey", group: "Updates", label: "Key for sending builds",
+        help: "Made on the Updates page.",
+        kind: Kind::Managed, min_role: StaffRole::Owner,
+        fallback: |_| Value::String(String::new()),
+    },
+    SettingDef {
         key: "mail.autoStopAtLimit", group: "Mail", label: "Stop sending at the email allowance",
         help: "Stop tenant newsletter and transactional sends at their monthly plan allowance. Counts continue when this is off. Individual sites can override this in site details.",
         kind: Kind::Bool, min_role: StaffRole::Admin,
@@ -717,6 +729,36 @@ pub static REGISTRY: &[SettingDef] = &[
     },
     // ---- Updates ---------------------------------------------------------
     SettingDef {
+        key: "updates.firstCustomers",
+        group: "Updates",
+        label: "Customers’ sites updated first",
+        help: "After your own sites, an update goes to this many customers’ sites, the smallest \
+               ones, and then waits before it goes to the rest.",
+        kind: Kind::Int { min: 0, max: 500 },
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::from(3),
+    },
+    SettingDef {
+        key: "updates.waitHours",
+        group: "Updates",
+        label: "Hours to wait before the rest",
+        help: "Time to notice trouble. If one of the sites already updated stops answering \
+               meanwhile, the update stops by itself.",
+        kind: Kind::Int { min: 0, max: 336 },
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::from(24),
+    },
+    SettingDef {
+        key: "updates.automatic",
+        group: "Updates",
+        label: "Start with a new build by itself",
+        help: "When a build of Vuuut arrives, begin to update sites with it without anybody \
+               pressing the button.",
+        kind: Kind::Bool,
+        min_role: StaffRole::Owner,
+        fallback: |_| Value::Bool(false),
+    },
+    SettingDef {
         key: "updates.repository",
         group: "Updates",
         label: "Vuuut repository",
@@ -1000,6 +1042,9 @@ impl Effective {
                 let rule = |what: &str| self.overrides.get("billing.backupRules").and_then(|v| v[&plan.slug][what].as_i64());
                 normalized.backup_hours = rule("hours").or(plan.backup_hours);
                 normalized.backups_kept = rule("kept").or(plan.backups_kept);
+                let share = |what: &str| self.overrides.get("billing.shareRules").and_then(|v| v[&plan.slug][what].as_i64());
+                normalized.memory_mb = share("memory").or(plan.memory_mb);
+                normalized.cpu_percent = share("cpu").or(plan.cpu_percent);
                 normalized.price_ids.retain(|provider, _| BILLING_PROVIDERS.contains(&provider.as_str()));
                 if let Some(for_plan) = overrides
                     .and_then(|o| o.get(&plan.slug))
@@ -1135,6 +1180,21 @@ impl Effective {
     /// The GitHub token for a private repository, if one is set.
     pub fn updates_token(&self) -> Option<String> {
         self.opt_string("updates.githubToken")
+    }
+
+    /// How many customers' sites go before the rest, and how long after them.
+    pub fn updates_first(&self) -> usize {
+        self.int("updates.firstCustomers").max(0) as usize
+    }
+    pub fn updates_wait_hours(&self) -> i64 {
+        self.int("updates.waitHours").max(0)
+    }
+    pub fn updates_automatic(&self) -> bool {
+        self.bool("updates.automatic")
+    }
+    /// The hash of the key a build machine signs in with.
+    pub fn build_key(&self) -> Option<String> {
+        self.overrides.get("updates.buildKey").and_then(Value::as_str).filter(|k| !k.is_empty()).map(String::from)
     }
 
     pub fn dunning_grace_days(&self) -> i64 {

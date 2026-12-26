@@ -81,6 +81,13 @@ impl CertStore {
         };
     }
 
+    /// Let go of every certificate that is no longer wanted.
+    pub fn keep_only(&self, wanted: impl Fn(&str, Source) -> bool) {
+        let mut inner = self.write();
+        inner.issued.retain(|name, _| wanted(name, Source::Issued));
+        inner.uploaded.retain(|name, _| wanted(name, Source::Uploaded));
+    }
+
     /// Read the shared certificates an earlier version left in `dir`.
     /// Returns how many are still valid.
     pub fn load_shared(&self, dir: &std::path::Path) -> usize {

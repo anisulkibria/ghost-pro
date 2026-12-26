@@ -77,6 +77,10 @@ pub async fn trouble(state: &AppState) -> Result<Vec<Trouble>> {
         if missed >= 2 {
             add("down", &t.id, format!("{} is running and does not answer. It was asked {missed} times in the last {} minutes.", t.name, missed * 5));
         }
+        if state.tools.starved.lately(&t.id) {
+            let has = live.plan_for(t).and_then(|p| p.share().0).map(|mb| format!(" of {mb} MB")).unwrap_or_default();
+            add("starved", &t.id, format!("{} was stopped because it used more memory than its limit{has}. It starts again on the next visit.", t.name));
+        }
         let share = h.cpu_ms as f64 / (3_600_000.0 * cores) * 100.0;
         if share >= limit("heavy", 50) {
             add("heavy", &t.id, format!("{} used {share:.0}% of the server’s processor in the last hour, so other sites may be slow.", t.name));
@@ -122,10 +126,7 @@ pub async fn check(state: &AppState) -> Result<()> {
     if new.is_empty() {
         return Ok(());
     }
-    let mut to = live.alert_addresses();
-    if to.is_empty() {
-        to = pro_db::staff::list(&state.db).await?.into_iter().filter(|s| s.is_active() && s.role == StaffRole::Owner).map(|s| s.email).collect();
-    }
+    let to = addresses(state).await?;
     let lines: Vec<String> = new.iter().map(|a| a.message.clone()).collect();
     let mut sent = false;
     for address in &to {
@@ -142,11 +143,20 @@ pub async fn check(state: &AppState) -> Result<()> {
     Ok(())
 }
 
+/// Who hears of trouble: the addresses in Settings, or every owner.
+pub(crate) async fn addresses(state: &AppState) -> Result<Vec<String>> {
+    let to = state.live().alert_addresses();
+    if !to.is_empty() {
+        return Ok(to);
+    }
+    Ok(pro_db::staff::list(&state.db).await?.into_iter().filter(|s| s.is_active() && s.role == StaffRole::Owner).map(|s| s.email).collect())
+}
+
 fn link(a: &Alert) -> &'static str {
     match a.kind.as_str() {
         "backup" => "/backups",
         "down" | "crashing" => "/logs",
-        "errors" | "heavy" => "/resources",
+        "errors" | "heavy" | "starved" => "/resources",
         _ => "",
     }
 }

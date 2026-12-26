@@ -348,11 +348,7 @@ async fn react(
                     // `AWAITING_PAYMENT`, and this is the payment.
                     if tenant.is_suspended_for_billing() {
                         if let Some(plan) = live.plan(&tenant.plan_slug) {
-                            pro_provision::unsuspend_site(
-                                &state.db,
-                                &state.config,
-                                &state.supervisor,
-                                &tenant,
+                            crate::agent::unsuspend_site(state, &tenant,
                                 &plan,
                             )
                             .await?;
@@ -512,11 +508,7 @@ async fn apply_subscription(
             if let Some(plan_slug) = &incoming.plan_slug {
                 if &tenant.plan_slug != plan_slug && stored.is_entitled() {
                     if let Some(plan) = live.plan(plan_slug) {
-                        pro_provision::apply_plan(
-                            &state.db,
-                            &state.config,
-                            &state.supervisor,
-                            &tenant,
+                        crate::agent::apply_plan(state, &tenant,
                             &plan,
                         )
                         .await?;
@@ -545,11 +537,7 @@ async fn apply_subscription(
                 // incoming one rather than the row's.
                 let slug = incoming.plan_slug.as_deref().unwrap_or(&tenant.plan_slug);
                 if let Some(plan) = live.plan(slug) {
-                    pro_provision::unsuspend_site(
-                        &state.db,
-                        &state.config,
-                        &state.supervisor,
-                        &tenant,
+                    crate::agent::unsuspend_site(state, &tenant,
                         &plan,
                     )
                     .await?;
@@ -592,11 +580,7 @@ async fn apply_subscription(
                 && !pro_db::subscriptions::for_tenant(&state.db, tenant_id).await?
                     .is_some_and(|other| other.id != stored.id && other.provider != "manual" && other.is_entitled())
             {
-                pro_provision::suspend_site(
-                    &state.db,
-                    &state.config,
-                    &state.supervisor,
-                    &tenant,
+                crate::agent::suspend_site(state, &tenant,
                     pro_core::suspension::SUBSCRIPTION_ENDED,
                 )
                 .await?;

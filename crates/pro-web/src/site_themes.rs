@@ -128,7 +128,7 @@ pub async fn act(
             "install" | "use" | "update" => {
                 let theme = offered(&state, &here).await.into_iter().find(|t| t.slug == name)
                     .ok_or_else(|| ProError::NotFound("That theme is not on offer for this site.".into()))?;
-                library::install(&theme, &state.config.tenant_dir(&t.id)).await?;
+                crate::agent::ask(&state, crate::agent::Ask::InstallTheme { site: t.id.clone(), theme: theme.slug.clone() }).await?;
                 match what.as_str() {
                     "install" => format!("{} is installed.", theme.name),
                     "use" => format!("The site wears {} now.", theme.name),

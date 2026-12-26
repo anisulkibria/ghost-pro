@@ -533,7 +533,7 @@ pub async fn set_plan(
             .filter(|p| p.slug != pro_core::plans::INTERNAL)
             .ok_or_else(|| ProError::BadRequest("Unknown plan.".into()))?;
 
-        pro_provision::apply_plan(&state.db, &state.config, &state.supervisor, &tenant, &plan)
+        crate::agent::apply_plan(&state, &tenant, &plan)
             .await?;
         pro_db::audit::record(
             &state.db,
@@ -575,11 +575,7 @@ pub async fn suspend(
             return Err(ProError::BadRequest("Give a reason — the customer sees it.".into()));
         }
 
-        pro_provision::suspend_site(
-            &state.db,
-            &state.config,
-            &state.supervisor,
-            &tenant,
+        crate::agent::suspend_site(&state, &tenant,
             reason,
         )
         .await?;
@@ -611,11 +607,7 @@ pub async fn unsuspend(
         let plan = live.plan_for(&tenant)
             .ok_or_else(|| ProError::Config("this site's plan is not in the catalogue".into()))?;
 
-        pro_provision::unsuspend_site(
-            &state.db,
-            &state.config,
-            &state.supervisor,
-            &tenant,
+        crate::agent::unsuspend_site(&state, &tenant,
             &plan,
         )
         .await?;
@@ -1268,6 +1260,7 @@ async fn save_settings_inner(
         .settings
         .save(&state.db, &changes, member.role, &format!("staff:{}", member.id))
         .await?;
+    state.tell(crate::state::News::Settings);
     let after = state.live().billing_provider();
     if changes.iter().any(|(key, _)| key.starts_with("demo.")) {
         pro_db::jobs::enqueue_unique(&state.db, "sync_demos", None, serde_json::json!({})).await?;
@@ -1493,7 +1486,12 @@ async fn plans_inner(
             slug = esc(&plan.slug),
             status = status,
             fields = format!(r#"<div>{email}<p class="hint">Newsletter recipients and transactional emails per month, including on yearly billing. 0 stops sending when auto-stop is enabled.</p></div>
-<div>{hours}</div><div>{kept}<p class="hint">Older ones are removed. Those made before a restore or an update are kept apart from these.</p></div>{fields}"#,
+<div>{hours}</div><div>{kept}<p class="hint">Older ones are removed. Those made before a restore or an update are kept apart from these.</p></div>
+<div>{memory}<p class="hint">Memory one site may use, 0 for no limit. A site that needs more is stopped, and starts again on the next visit.{unkept}</p></div>
+<div>{cpu}<p class="hint">100 is one whole processor core, 0 is no limit.</p></div>{fields}"#,
+                memory=view::field_full(&format!("memory.{}",plan.slug),"Memory (MB)","number",&plan.share().0.unwrap_or(0).to_string(),None,&format!(r#" min="0" step="1"{}"#,view::flag("disabled",!is_owner))),
+                cpu=view::field_full(&format!("cpu.{}",plan.slug),"Processor (% of a core)","number",&plan.share().1.unwrap_or(0).to_string(),None,&format!(r#" min="0" max="6400" step="1"{}"#,view::flag("disabled",!is_owner))),
+                unkept=if state.config.tenants.isolation == pro_core::config::Isolation::Systemd { "" } else { " Not enforced on this server: sites are not kept apart here." },
                 hours=view::select(&format!("hours.{}",plan.slug),"Backups",&backup_options(plan.backup_every()),None,!is_owner),
                 kept=view::field_full(&format!("kept.{}",plan.slug),"Backups kept","number",&plan.backups_to_keep().to_string(),None,&format!(r#" min="1" max="90" step="1"{}"#,view::flag("disabled",!is_owner))),
                 email=view::field_full(&format!("emails.{}",plan.slug),"Monthly email allowance","number",&plan.email_allowance().to_string(),None,&format!(r#" min="0" max="1000000000" step="1"{}"#,view::flag("disabled",!is_owner)))),
@@ -1671,15 +1669,27 @@ async fn save_plans_inner(
         }
     }
     let mut backup_rules = serde_json::Map::new();
+    let mut share_rules = serde_json::Map::new();
+    let mut shares_changed = false;
     for plan in live.plans() {
         let number = |field: &str, now: i64, least: i64, most: i64| match submitted.get(&format!("{field}.{}", plan.slug)) {
             None => Ok(now),
             Some(v) => v.trim().parse::<i64>().ok().filter(|n| (least..=most).contains(n))
-                .ok_or_else(|| ProError::BadRequest(format!("The number of backups of {} is from {least} to {most}.", plan.name))),
+                .ok_or_else(|| ProError::BadRequest(format!("“{field}” of {} is a number from {least} to {most}.", plan.name))),
         };
         let (hours, kept) = (number("hours", plan.backup_every(), 1, 168)?, number("kept", plan.backups_to_keep(), 1, 90)?);
         touched += usize::from(hours != plan.backup_every()) + usize::from(kept != plan.backups_to_keep());
         backup_rules.insert(plan.slug.clone(), serde_json::json!({"hours": hours, "kept": kept}));
+        let (has_memory, has_cpu) = plan.share();
+        let (memory, cpu) = (number("memory", has_memory.unwrap_or(0), 0, 1 << 20)?, number("cpu", has_cpu.unwrap_or(0), 0, 6_400)?);
+        if memory > 0 && memory < 256 {
+            return Err(ProError::BadRequest(format!("A site needs at least 256 MB of memory. For {} write 256 or more, or 0 for no limit.", plan.name)));
+        }
+        if (memory, cpu) != (has_memory.unwrap_or(0), has_cpu.unwrap_or(0)) {
+            shares_changed = true;
+            touched += 1;
+        }
+        share_rules.insert(plan.slug.clone(), serde_json::json!({"memory": memory, "cpu": cpu}));
     }
     for (field, value) in &submitted {
         let Some(rest) = field.strip_prefix("id.") else { continue };
@@ -1721,12 +1731,17 @@ async fn save_plans_inner(
         .save(
             &state.db,
             &[("billing.priceIds".to_string(), Some(serde_json::Value::Object(map))),
+              ("billing.shareRules".to_string(), Some(serde_json::Value::Object(share_rules))),
               ("billing.emailLimits".to_string(), Some(serde_json::Value::Object(email_limits))),
               ("billing.backupRules".to_string(), Some(serde_json::Value::Object(backup_rules)))],
             member.role,
             &format!("staff:{}", member.id),
         )
         .await?;
+    state.tell(crate::state::News::Settings);
+    if shares_changed {
+        pro_db::jobs::enqueue_unique(&state.db, "renew_shares", None, serde_json::json!({})).await?;
+    }
 
     pro_db::audit::record(
         &state.db,

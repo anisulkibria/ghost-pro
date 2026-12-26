@@ -1,10 +1,10 @@
-# Starts vuuut-update.service when the console asks for an update by writing
-# request.json (Owner console → Updates → Update now).
+# Starts vuuut-update.service when the owner presses “Build here” on the
+# Updates page, which writes request.json.
 [Unit]
-Description=Watch for Vuuut update requests from the console
+Description=Watch for builds asked for by Vuuut Pro
 
 [Path]
-PathExists=/opt/Ghost/vuuut-pro/run/data/updates/request.json
+PathExists=@RUN@/data/updates/request.json
 Unit=vuuut-update.service
 
 [Install]

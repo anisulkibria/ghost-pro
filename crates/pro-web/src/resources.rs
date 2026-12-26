@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use crate::auth;
 use crate::charts::{figures, split, Chart, Point, Range, Series, Unit};
 use crate::console::{shell, Tab};
+use crate::metering::Latest;
 use crate::reply::{self, redirect_with};
 use crate::state::AppState;
 use crate::view::{self, attr, esc, Flash};
@@ -26,7 +27,7 @@ const HEADROOM: f64 = 0.9;
 // ---------------------------------------------------------------------------
 
 /// What this platform keeps on the disk, apart from the sites.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct OnDisk {
     pub backups: i64,
     pub logs: i64,
@@ -36,17 +37,21 @@ pub struct OnDisk {
 
 static ON_DISK: Mutex<Option<OnDisk>> = Mutex::new(None);
 
+pub(crate) fn on_disk() -> Option<OnDisk> {
+    ON_DISK.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 /// Measure it, now and then. The folder with the update's source can hold a
 /// hundred thousand files, so no page waits for this.
 pub async fn measure_disk(state: &AppState) {
     let (data, backups, logs, tenants) = (state.config.data_dir(), state.config.backup_dir(), state.config.log_dir(), state.config.tenants_dir());
     let found = tokio::task::spawn_blocking(move || {
         let size = |p: &FsPath| pro_provision::storage::tenant_dir_size(p) as i64;
-        let updates = data.join("updates");
-        let mut out = OnDisk { backups: size(&backups), logs: size(&logs), updates: size(&updates), other: 0 };
+        let (updates, versions) = (data.join("updates"), data.join("versions"));
+        let mut out = OnDisk { backups: size(&backups), logs: size(&logs), updates: size(&updates) + size(&versions), other: 0 };
         for entry in std::fs::read_dir(&data).into_iter().flatten().flatten() {
             let path = entry.path();
-            if ![&backups, &logs, &tenants, &updates].contains(&&path) {
+            if ![&backups, &logs, &tenants, &updates, &versions].contains(&&path) {
                 out.other += if path.is_dir() { size(&path) } else { entry.metadata().map(|m| m.len() as i64).unwrap_or(0) };
             }
         }
@@ -154,7 +159,7 @@ async fn overview(state: &AppState, range: Range, by: By) -> Result<String> {
     let span = range.span(Utc::now());
     let rows = metrics::server(&state.db, &span).await?;
     let sites = metrics::all_sites(&state.db, &span).await?;
-    let now = state.metering.now();
+    let (now, disk) = crate::agent::now(state).await;
     let tenants: Vec<Tenant> = pro_db::tenants::list(&state.db, None, None, 100_000, 0).await?.into_iter().filter(|t| t.status != TenantStatus::Deleted).collect();
 
     let mut out = view::page_head("Resources", "What this server uses, and which sites use it.", "");
@@ -178,7 +183,7 @@ async fn overview(state: &AppState, range: Range, by: By) -> Result<String> {
 
     // ---- room -------------------------------------------------------------
     out.push_str(&view::section("Room left"));
-    out.push_str(&view::rows(&room(state, &tenants).await?));
+    out.push_str(&view::rows(&room(state, &tenants, now.as_ref(), disk.as_ref()).await?));
 
     // ---- over time --------------------------------------------------------
     out.push_str(&view::section("Over time"));
@@ -279,9 +284,9 @@ async fn busiest(state: &AppState, tenants: &[Tenant], range: Range, span: &Span
     })
 }
 
-async fn room(state: &AppState, tenants: &[Tenant]) -> Result<String> {
+async fn room(state: &AppState, tenants: &[Tenant], now: Option<&Latest>, disk: Option<&OnDisk>) -> Result<String> {
     let mut rows = String::new();
-    let Some(now) = state.metering.now() else {
+    let Some(now) = now else {
         return Ok(view::row("clock", "slate", "Being measured", "Known within a minute of starting.", ""));
     };
     let s = &now.server;
@@ -299,7 +304,7 @@ async fn room(state: &AppState, tenants: &[Tenant]) -> Result<String> {
         None => "It is not filling up.".into(),
     };
     rows.push_str(&view::row("archive", if s.disk_used as f64 > s.disk_total as f64 * 0.85 { "red" } else { "teal" }, &format!("{} of disk space free", bytes_display(free)), &esc(&until), ""));
-    if let Some(d) = ON_DISK.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+    if let Some(d) = disk {
         let ours = content + d.backups + d.logs + d.updates + d.other;
         rows.push_str(&format!(r#"<div class="row"><div class="body" style="flex:1">{}</div></div>"#, split(
             &[("Sites", content), ("Backups", d.backups), ("Site logs", d.logs), ("Builds of Vuuut", d.updates), ("This platform", d.other), ("", 0),
@@ -318,7 +323,7 @@ async fn room(state: &AppState, tenants: &[Tenant]) -> Result<String> {
             &esc(&format!("A running site takes {} on average here. A tenth of the memory is kept free.", bytes_display(each_memory))), ""));
         let running = month.iter().rev().take(7).map(|(_, m)| m.running()).sum::<f64>() / month.len().clamp(1, 7) as f64;
         let awake = running / tenants.len().max(1) as f64;
-        let kept = ON_DISK.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map_or(0, |d| d.backups);
+        let kept = disk.map_or(0, |d| d.backups);
         let each_disk = (content + kept) as f64 / tenants.len().max(1) as f64;
         if awake > 0.0 && each_disk > 0.0 {
             let by_disk = (s.disk_total as f64 * HEADROOM - s.disk_used as f64).max(0.0) / each_disk;
@@ -349,7 +354,10 @@ pub async fn site_part(state: &AppState, t: &Tenant, query: &HashMap<String, Str
     if rows.is_empty() {
         out.push_str(&view::empty("Nothing measured in this time", "Figures appear a minute after the site’s next visit.", None));
     } else {
-        out.push_str(&site_charts(range, &points, &all));
+        // Shown only where it is held to them.
+        let kept_apart = state.config.tenants.isolation == pro_core::config::Isolation::Systemd;
+        let share = state.live().plan_for(t).filter(|_| kept_apart).map(|p| p.share()).unwrap_or_default();
+        out.push_str(&site_charts(range, &points, &all, share));
     }
 
     // ---- storage ----------------------------------------------------------
@@ -382,10 +390,12 @@ pub async fn site_part(state: &AppState, t: &Tenant, query: &HashMap<String, Str
     Ok(out)
 }
 
-fn site_charts(range: Range, points: &[Point<Site>], all: &Site) -> String {
-    let one = |title: &'static str, unit, total: String, values: Vec<Option<f64>>| {
-        Chart { title, total, unit, columns: false, series: vec![Series { name: title, values }], limit: None }.draw(range, points)
+fn site_charts(range: Range, points: &[Point<Site>], all: &Site, share: pro_supervisor::Share) -> String {
+    let up_to = |title: &'static str, unit, total: String, values: Vec<Option<f64>>, limit: Option<(f64, String)>| {
+        Chart { title, total, unit, columns: false, series: vec![Series { name: title, values }], limit }.draw(range, points)
     };
+    let one = |title: &'static str, unit, total: String, values: Vec<Option<f64>>| up_to(title, unit, total, values, None);
+    let most = |n: f64, unit: Unit| (n, format!("The plan’s limit, {}", unit.show(n)));
     // Where the site slept there is nothing to say about memory or speed.
     let when = |has: fn(&Site) -> bool, f: &dyn Fn(&Point<Site>) -> f64| points.iter().map(|p| has(&p.sum).then(|| f(p))).collect::<Vec<_>>();
     let answered = |s: &Site| s.requests > s.errors;
@@ -402,10 +412,10 @@ fn site_charts(range: Range, points: &[Point<Site>], all: &Site) -> String {
     out.push_str(&one("Time to answer", Unit::Millis, format!("average {}, slowest {}", Unit::Millis.show(all.answer() as f64), Unit::Millis.show(all.slowest_ms as f64)),
         when(answered, &|p| p.sum.answer() as f64)));
     out.push_str(&columns("Sent to visitors", Unit::Bytes, range, points, |s| s.bytes_out, &bytes_display(all.bytes_out)));
-    out.push_str(&one("Processor", Unit::Percent, format!("{} of processor time", processor_time(all.cpu_ms)),
-        points.iter().map(|p| Some(p.sum.cpu_ms as f64 / (p.secs as f64 * 10.0))).collect()));
-    out.push_str(&one("Memory while running", Unit::Bytes, format!("average {}, highest {}", bytes_display(all.memory()), bytes_display(all.memory_peak)),
-        when(|s| s.up_secs > 0, &|p| p.sum.memory() as f64)));
+    out.push_str(&up_to("Processor", Unit::Percent, format!("{} of processor time", processor_time(all.cpu_ms)),
+        points.iter().map(|p| Some(p.sum.cpu_ms as f64 / (p.secs as f64 * 10.0))).collect(), share.1.map(|n| most(n as f64, Unit::Percent))));
+    out.push_str(&up_to("Memory while running", Unit::Bytes, format!("average {}, highest {}", bytes_display(all.memory()), bytes_display(all.memory_peak)),
+        when(|s| s.up_secs > 0, &|p| p.sum.memory() as f64), share.0.map(|mb| most((mb << 20) as f64, Unit::Bytes))));
     out.push_str(&columns("Errors", Unit::Count, range, points, |s| s.errors, &view::number(all.errors)));
     let wait = if all.wakes > 0 { format!("{}, {} each", all.wakes, Unit::Millis.show(all.wake_ms as f64 / all.wakes as f64)) } else { "0".into() };
     out.push_str(&columns("Starts a visitor waited for", Unit::Count, range, points, |s| s.wakes, &wait));

@@ -76,9 +76,9 @@ pub(crate) async fn make_primary(
     pro_db::domains::set_primary(&state.db, &tenant.id, domain_id).await?;
     // The tenant's `url` is what every link it emits is built from, so it has
     // to be rewritten and the process restarted.
-    pro_provision::update_primary_domain(&state.db, &state.config, &state.supervisor, tenant)
+    crate::agent::update_primary_domain(state, tenant)
         .await?;
-    state.hosts.invalidate_all();
+    state.tell(crate::state::News::Hosts);
 
     pro_db::audit::record(
         &state.db,
@@ -105,11 +105,10 @@ pub(crate) async fn detach(
     // Removing the canonical hostname moves the site back to its built-in
     // address, which means rewriting `url`.
     if domain.is_primary {
-        pro_provision::update_primary_domain(&state.db, &state.config, &state.supervisor, tenant)
+        crate::agent::update_primary_domain(state, tenant)
             .await?;
     }
-    state.hosts.invalidate(&domain.domain);
-    state.hosts.invalidate_all();
+    state.tell(crate::state::News::Hosts);
 
     pro_db::audit::record(
         &state.db,

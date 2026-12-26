@@ -163,6 +163,9 @@ pub async fn install(theme: &Theme, site_dir: &Path) -> Result<()> {
                 std::fs::copy(entry.path(), &target)?;
             }
         }
+        if let Some(site) = to.ancestors().nth(3) {
+            pro_core::owner::settle(&to, site);
+        }
         Ok(())
     })
     .await

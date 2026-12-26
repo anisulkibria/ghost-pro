@@ -1,0 +1,7 @@
+# All sites together. Some of the server is always left for the platform.
+[Unit]
+Description=Vuuut sites
+
+[Slice]
+MemoryMax=85%
+CPUWeight=60

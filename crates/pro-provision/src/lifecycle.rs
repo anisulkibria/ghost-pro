@@ -154,7 +154,7 @@ pub(crate) async fn create_tree(dir: &Path) -> Result<()> {
 /// that are for sale, and a site is not a way round paying for them. With no
 /// free theme in the library, the CMS puts its built-in one in place itself.
 pub(crate) async fn install_themes(config: &Arc<Config>, supervisor: &Supervisor, dir: &Path) -> Result<()> {
-    let free: Vec<_> = crate::library::themes(config, supervisor.binary())
+    let free: Vec<_> = crate::library::themes(config, &supervisor.binary())
         .await
         .into_iter()
         .filter(|t| t.is_free())
@@ -347,6 +347,8 @@ pub async fn delete_site_files(
         tokio::fs::remove_dir_all(&condemned).await?;
         tracing::info!(tenant = %tenant.slug, "site files removed");
     }
+
+    supervisor.forget_user(tenant).await;
 
     // On MySQL the site's data is not in that directory, so removing the files
     // is only half the deletion. A database left behind is a former customer's

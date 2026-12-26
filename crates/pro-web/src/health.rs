@@ -68,7 +68,7 @@ fn item(state: Mark, title: &str, detail: impl Into<String>, tab: &str) -> Item 
 }
 
 /// Ask a running site for its home page: the status and how long it took.
-async fn home(state: &AppState, tenant: &Tenant) -> Option<(u16, i64)> {
+pub(crate) async fn home(state: &AppState, tenant: &Tenant) -> Option<(u16, i64)> {
     let host = crate::own::host_of(state, tenant).await.ok()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -89,7 +89,7 @@ async fn home(state: &AppState, tenant: &Tenant) -> Option<(u16, i64)> {
 }
 
 /// Ask twice before believing a site is down: it may be restarting.
-async fn answers(state: &AppState, tenant: &Tenant) -> Option<(u16, i64)> {
+pub(crate) async fn answers(state: &AppState, tenant: &Tenant) -> Option<(u16, i64)> {
     match home(state, tenant).await {
         Some(got) if got.0 < 500 => Some(got),
         first => {

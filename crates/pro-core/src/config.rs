@@ -159,6 +159,10 @@ pub struct PathsConfig {
     /// `content/themes` directory.
     #[serde(default)]
     pub theme_source: Option<String>,
+    /// Where the platform's own programs meet (two sockets). `run` in the data
+    /// directory when it is not said.
+    #[serde(default)]
+    pub run_dir: Option<String>,
 }
 
 impl Default for PathsConfig {
@@ -167,6 +171,7 @@ impl Default for PathsConfig {
             data_dir: default_data_dir(),
             vuuut_binary: default_vuuut_binary(),
             theme_source: None,
+            run_dir: None,
         }
     }
 }
@@ -265,6 +270,27 @@ pub struct TenantsConfig {
     /// that matters for a real site, including secure cookies.
     #[serde(default = "default_tenant_env")]
     pub env: String,
+    /// How sites are kept apart. `none` runs them all as the user this
+    /// platform runs as: right on a computer of your own, and the only way
+    /// without systemd. `systemd` gives each a user, a memory limit and a
+    /// share of the processor of its own; the agent then has to be root.
+    #[serde(default)]
+    pub isolation: Isolation,
+    /// With `systemd`: a site's user has its port added to this for a number.
+    #[serde(default = "default_uid_base")]
+    pub uid_base: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Isolation {
+    #[default]
+    None,
+    Systemd,
+}
+
+fn default_uid_base() -> u32 {
+    200_000
 }
 
 impl Default for TenantsConfig {
@@ -276,6 +302,8 @@ impl Default for TenantsConfig {
             start_timeout_secs: default_start_timeout(),
             max_running: default_max_running(),
             env: default_tenant_env(),
+            isolation: Isolation::default(),
+            uid_base: default_uid_base(),
         }
     }
 }
@@ -850,6 +878,28 @@ impl Config {
 
     pub fn data_dir(&self) -> PathBuf {
         self.resolve_path(&self.paths.data_dir)
+    }
+
+    pub fn run_dir(&self) -> PathBuf {
+        match &self.paths.run_dir {
+            Some(dir) => self.resolve_path(dir),
+            None => self.data_dir().join("run"),
+        }
+    }
+
+    /// Where the agent listens for the edge and the panel.
+    pub fn agent_socket(&self) -> PathBuf {
+        self.run_dir().join("agent.sock")
+    }
+
+    /// Where the panel listens for the edge.
+    pub fn panel_socket(&self) -> PathBuf {
+        self.run_dir().join("panel.sock")
+    }
+
+    /// The folder of one kept build.
+    pub fn version_dir(&self, id: &str) -> PathBuf {
+        self.data_dir().join("versions").join(id)
     }
 
     /// The `vuuut` binary as a path, or `None` when it is a bare name that

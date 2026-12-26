@@ -480,29 +480,56 @@ and see in the log who visited meanwhile, without asking anybody.
 
 ## Phase 4: Isolation and updates
 
-- [ ] 4.1 **Split into three programs:** the edge (public ports), the panel
+- [x] 4.1 **Split into three programs:** the edge (public ports), the panel
   (screens and billing) and an agent (starts sites, reads usage, makes
   backups). Restarting the panel then no longer stops every site. The agent
   speaks over a local socket now, and over the network when a second server
   is added.
-- [ ] 4.2 **A system user, memory cap, CPU share and process limit per site,**
+- [x] 4.2 **A system user, memory cap, CPU share and process limit per site,**
   using systemd. Today all sites run as one user, so a flaw in one could read
   another's files. The current method stays for local development on a Mac.
-- [ ] 4.3 Limits per plan for memory and CPU, shown in Resources.
-- [ ] 4.4 **Versions as a library:** each build kept with its commit and
+- [x] 4.3 Limits per plan for memory and CPU, shown in Resources.
+- [x] 4.4 **Versions as a library:** each build kept with its commit and
   notes. A site records which version it runs.
-- [ ] 4.5 **Staged updates:** own sites first, then a few customers, then
+- [x] 4.5 **Staged updates:** own sites first, then a few customers, then
   everyone, stopping by itself when a site fails its health check. A backup
   before each, and the old version restored with it if the update fails.
   Customers can choose a time for updates.
-- [ ] 4.6 Handover without a gap: start the new process beside the old one and
+- [x] 4.6 Handover without a gap: start the new process beside the old one and
   switch when it answers. Needs care with SQLite, where only one process
   should write; if it cannot be made safe, hold requests for the second or
   two it takes instead of showing an error.
-- [ ] 4.7 Build away from the server (CI or a build machine) and send the
+- [x] 4.7 Build away from the server (CI or a build machine) and send the
   finished program. A build on the 2-core server takes about 20 minutes and
   competes with the sites.
-- [ ] 4.8 The panel updates itself the same way.
+- [x] 4.8 The panel updates itself the same way.
+
+**What changed while building it:**
+
+- The three programs are one binary with three roles (`vuuut-pro edge`, `panel`,
+  `agent`), and `serve` is still all of it in one, for a Mac. A screen that needs
+  a file or a process touched asks through `pro_web::agent::Ask`: in one program
+  that is a function call, in three it goes over the agent's socket.
+- All jobs, backups and builds are the agent's. The edge and the panel hear of
+  changes through the `signals` table, which they look at once a second; that
+  would work for a second server as well.
+- A site is a systemd service, so it goes on when any of the three restarts, and
+  the agent takes it over again. Inside, it sees an empty data folder with only
+  its own folder in it.
+- Handover (4.6) is by holding requests: while a site restarts, is restored or
+  updated, visitors wait. Two processes never share one SQLite file. A request
+  that still meets a stopped site is tried once more.
+- The rollout stops at the first site that is not well, and not after several.
+- Building away from the server (4.7) is a GitHub workflow in both repositories
+  and `deploy/send-build.sh` for any other machine. The workflows are started by
+  hand and have not been run yet.
+- The platform switches its own version with a script outside of itself
+  (`deploy/switch-platform.sh`), the edge last.
+- Found on the way: a visitor who came in the middle of a restore could start
+  the site on half of its files.
+
+**Done when:** restarting any part of the platform is something no visitor and
+no site notices, and a broken build cannot reach more than one site.
 
 ## Phase 5: Selling
 
@@ -621,3 +648,10 @@ followed unless the user says otherwise.
   site from Ghost, WordPress and Substack was not tried against a real one from
   here; the importer has its own tests in the CMS. It needs the CMS of the same
   day. Not live. Next: phase 4.
+- 2026-12-26: phase 4 built and tested. The three programs, the separate users,
+  the limits, running out of memory, staged updates, the platform's own switch
+  with a good and with a broken build, and the installer over an old single
+  service were all tried on Ubuntu 24.04 with systemd, in a container, with the
+  real CMS. HTTPS there was with a certificate made for the test, not one from
+  Let's Encrypt. Not live. Next: phase 5. For 0.10, the live update, use
+  `deploy/install.sh` with builds of both programs.

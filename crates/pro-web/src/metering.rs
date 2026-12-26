@@ -31,7 +31,7 @@ pub struct Metering {
 }
 
 /// The last look at the server, for “now” on the screens.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Latest {
     pub server: Look,
     pub processes: Vec<Process>,
@@ -173,6 +173,9 @@ fn reading(look: &Look, running: usize) -> Server {
 }
 
 /// Look, add up, write down, for ever.
+///
+/// The edge sees the requests and the agent the processes. When they are two
+/// programs each writes down its own half, which the database adds up.
 pub async fn run(state: AppState) {
     let mut machine = Machine::new(&state.config.data_dir());
     let mut server = Server::default();
@@ -183,6 +186,16 @@ pub async fn run(state: AppState) {
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         clock.tick().await;
+        let (tools, logs) = (state.tools.clone(), state.config.log_dir());
+        let _ = tokio::task::spawn_blocking(move || tools.visits.write(&logs)).await;
+        if !state.role.has_the_sites() {
+            looks += 1;
+            if looks >= LOOKS {
+                looks = 0;
+                state.metering.flush(&state, None).await;
+            }
+            continue;
+        }
         let running = state.supervisor.running();
         let count = running.len();
         // Reading the system's files is short, but it is not this thread's work.
@@ -196,12 +209,13 @@ pub async fn run(state: AppState) {
             return;
         };
         machine = back;
-        let (tools, logs) = (state.tools.clone(), state.config.log_dir());
-        let _ = tokio::task::spawn_blocking(move || tools.visits.write(&logs)).await;
         let secs = last.elapsed().as_secs_f64().round() as i64;
         last = Instant::now();
-        for id in state.supervisor.take_crashes() {
-            state.metering.site(&id, |s| s.crashes += 1);
+        for crash in state.supervisor.take_crashes() {
+            state.metering.site(&crash.tenant_id, |s| s.crashes += 1);
+            if crash.memory {
+                state.tools.starved.note(&crash.tenant_id);
+            }
         }
         if let Some((look, processes)) = seen {
             add_processes(&state.metering, &processes, secs);

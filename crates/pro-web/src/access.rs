@@ -218,12 +218,19 @@ async fn leave_demo_zone(state: &AppState, tenant: &Tenant) -> Result<()> {
             pro_db::domains::move_built_in(&state.db, &d.id, &home).await?;
         }
     }
-    let _ = tokio::fs::remove_file(pro_provision::build::clean_copy(&state.config, &tenant.id)).await;
     Ok(())
 }
 
 /// Give a site the limits of its new plan, and take off what made it a demo.
 async fn settle(state: &AppState, tenant: &Tenant, plan: &pro_core::Plan) -> Result<()> {
+    let plan = Box::new(plan.clone());
+    crate::agent::ask(state, crate::agent::Ask::Settle { site: tenant.id.clone(), plan }).await.map(|_| ())
+}
+
+pub(crate) async fn settle_here(state: &AppState, tenant: &Tenant, plan: &pro_core::Plan) -> Result<()> {
+    if !tenant.is_demo() {
+        let _ = tokio::fs::remove_file(pro_provision::build::clean_copy(&state.config, &tenant.id)).await;
+    }
     let dir = state.config.tenant_dir(&tenant.id);
     let demo = state.live().demo_block(tenant);
     let origin = state.config.public_origin(&crate::own::host_of(state, tenant).await?);
@@ -233,6 +240,6 @@ async fn settle(state: &AppState, tenant: &Tenant, plan: &pro_core::Plan) -> Res
     })
     .await?;
     pro_provision::apply_plan(&state.db, &state.config, &state.supervisor, tenant, plan).await?;
-    state.hosts.invalidate_all();
+    state.tell(crate::state::News::Hosts);
     Ok(())
 }

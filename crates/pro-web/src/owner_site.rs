@@ -369,6 +369,7 @@ async fn settings_part(state: &AppState, can: bool, t: &Tenant) -> Result<String
         noindex = own::switch_row("noindex", "Hidden from search engines", if shown { "Demos and test sites are always hidden." } else { "Tells search engines to leave this site out." }, t.noindex),
         off = view::flag("disabled", !can),
     ));
+    out.push_str(&crate::versions::settings_part(state, t, &format!("/owner/sites/{}", t.id), can).await?);
     if !can {
         return Ok(out);
     }

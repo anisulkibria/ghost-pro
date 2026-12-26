@@ -37,6 +37,7 @@ pub mod database;
 pub mod error;
 pub mod ids;
 pub mod models;
+pub mod owner;
 pub mod plans;
 pub mod secret_box;
 pub mod settings;

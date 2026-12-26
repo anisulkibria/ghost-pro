@@ -132,7 +132,7 @@ fn request(
 
 /// Measure a site's storage, and tell its owner when it is filling up.
 pub async fn measure(state: &AppState, tenant: &Tenant) -> Result<i64> {
-    let used = pro_provision::measure_tenant(&state.db, &state.config, &tenant.id).await? as i64;
+    let used = crate::agent::measure(state, tenant).await?;
     let limit = state.live().plan_for(tenant).and_then(|p| p.max_storage_bytes).filter(|m| *m > 0);
     let level = match limit.map(|max| used.saturating_mul(100) / max) {
         Some(percent) if percent >= 100 => 100,

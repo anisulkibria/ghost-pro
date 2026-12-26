@@ -861,7 +861,7 @@ pub async fn give_time(State(state): State<AppState>, headers: HeaderMap, Path(i
         if t.is_suspended_for_billing() {
             let plan = state.live().plan(&t.plan_slug).ok_or_else(|| ProError::Config("this site's plan is not in the catalogue".into()))?;
             let fresh = pro_db::tenants::get(&state.db, &t.id).await?;
-            pro_provision::unsuspend_site(&state.db, &state.config, &state.supervisor, &fresh, &plan).await?;
+            crate::agent::unsuspend_site(&state, &fresh, &plan).await?;
         }
         pro_db::audit::record(&state.db, &actor, "tenant.time_given", Some(&t.id), Some(&a.id), serde_json::json!({"what": what, "days": days, "until": until})).await;
         let day = pro_core::parse_iso(&until).map(|d| d.format("%-d %B %Y").to_string()).unwrap_or_default();
@@ -926,7 +926,7 @@ pub async fn close(State(state): State<AppState>, headers: HeaderMap, Path(id): 
             state.supervisor.stop(&t.id).await?;
             pro_db::audit::record(&state.db, &actor, "tenant.deletion_scheduled", Some(&t.id), Some(&a.id), serde_json::json!({"with": "account"})).await;
         }
-        state.hosts.invalidate_all();
+        state.tell(crate::state::News::Hosts);
         pro_db::accounts::set_status(&state.db, &a.id, "closing").await?;
         pro_db::sessions::destroy_all(&state.db, pro_db::sessions::Subject::Account, &a.id).await?;
         pro_db::audit::record(&state.db, &actor, "account.deletion_asked", None, Some(&a.id), serde_json::json!({})).await;
@@ -946,7 +946,7 @@ pub async fn keep(State(state): State<AppState>, headers: HeaderMap, Path(id): P
         for t in pro_db::tenants::list_for_account(&state.db, &a.id).await?.iter().filter(|t| t.status == TenantStatus::PendingDeletion) {
             pro_db::tenants::clear_deletion(&state.db, &t.id).await?;
         }
-        state.hosts.invalidate_all();
+        state.tell(crate::state::News::Hosts);
         pro_db::accounts::set_status(&state.db, &a.id, "active").await?;
         pro_db::audit::record(&state.db, &actor, "account.kept", None, Some(&a.id), serde_json::json!({})).await;
         Ok(redirect_with(&back, Flash::ok("The account and its sites stay.")))

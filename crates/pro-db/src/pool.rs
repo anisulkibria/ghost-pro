@@ -67,6 +67,38 @@ fn remember(engine: Engine) {
 /// [`pro_core::config::DatabaseConfig::pool_size`], which defaults it per
 /// engine — the two want opposite things.
 pub async fn open(target: &Target, pool_size: u32) -> Result<Db> {
+    let pool = connect(target, pool_size).await?;
+    migrate(&pool).await?;
+    Ok(pool)
+}
+
+/// Open a database that another of the platform's programs looks after, and
+/// wait until that one has brought it up to date. Two of them changing the
+/// tables at once would trip over each other.
+pub async fn open_ready(target: &Target, pool_size: u32) -> Result<Db> {
+    let wanted = migrator().iter().map(|m| m.version).max().unwrap_or(0);
+    let began = std::time::Instant::now();
+    loop {
+        // There may be no file yet, and it is not this program's to make.
+        if target.sqlite_path().is_none_or(|p| p.exists()) {
+            let pool = connect(target, pool_size).await?;
+            let has: std::result::Result<Option<i64>, _> =
+                sqlx::query_scalar("SELECT CAST(MAX(version) AS SIGNED) FROM _sqlx_migrations").fetch_one(&pool).await;
+            if has.is_ok_and(|v| v.unwrap_or(0) >= wanted) {
+                return Ok(pool);
+            }
+            pool.close().await;
+        }
+        if began.elapsed() > std::time::Duration::from_secs(120) {
+            return Err(ProError::Unavailable(
+                "the database is not up to date. `vuuut-pro agent` sees to that: is it running?".into(),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+async fn connect(target: &Target, pool_size: u32) -> Result<Db> {
     // `Any` panics on first use if no driver has been registered, and the
     // registration is idempotent. Done here rather than in `main` so that no
     // caller — including a test, or a future binary — can forget it.
@@ -101,7 +133,6 @@ pub async fn open(target: &Target, pool_size: u32) -> Result<Db> {
             ProError::Db(format!("could not connect to {}: {e}", target.redacted()))
         })?;
 
-    migrate(&pool).await?;
     Ok(pool)
 }
 
@@ -214,6 +245,13 @@ pub async fn open_in_memory() -> Result<Db> {
     Ok(pool)
 }
 
+fn migrator() -> sqlx::migrate::Migrator {
+    match engine() {
+        Engine::Sqlite => sqlx::migrate!("../../migrations/sqlite"),
+        Engine::MySql => sqlx::migrate!("../../migrations/mysql"),
+    }
+}
+
 /// Apply the migrations compiled into the binary, for the engine in use.
 ///
 /// Embedded with `migrate!` rather than read from disk, so a deployed binary
@@ -240,11 +278,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             sqlx::raw_sql(&format!("ALTER DATABASE `{}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",database.replace('`',"``"))).execute(pool).await.db_err()?;
         }
     }
-    let result = match engine() {
-        Engine::Sqlite => sqlx::migrate!("../../migrations/sqlite").run(pool).await,
-        Engine::MySql => sqlx::migrate!("../../migrations/mysql").run(pool).await,
-    };
-    result.map_err(|e| ProError::Db(format!("migration failed: {e}")))
+    migrator().run(pool).await.map_err(|e| ProError::Db(format!("migration failed: {e}")))
 }
 
 #[cfg(test)]

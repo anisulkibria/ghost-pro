@@ -1,7 +1,10 @@
 //! `vuuut-pro` — the hosting platform's binary.
 //!
-//! One process runs the whole control plane: the edge proxy, both panels, the
-//! job queue and the supervisor that starts and stops tenant sites.
+//! `serve` runs the whole control plane in one process: the edge proxy, both
+//! panels, the job queue and the supervisor that starts and stops tenant
+//! sites. On a real server the same three parts run as programs of their own,
+//! `edge`, `panel` and `agent`, so that one can be restarted without the
+//! others, and only the agent has to be root (see `pro_web::state::Role`).
 //!
 //! ```text
 //!                         ┌──────────────────────────┐
@@ -23,6 +26,7 @@ mod cli;
 mod serve;
 
 use pro_core::{Config, ProError, Result};
+use pro_web::state::Role;
 use std::sync::Arc;
 
 fn main() {
@@ -69,17 +73,25 @@ async fn run(command: cli::Command) -> Result<()> {
         cli::Command::RestorePlatform(args) => cli::restore_platform(args).await,
         cli::Command::RestoreSites => cli::restore_sites().await,
         cli::Command::CreateStaff(args) => cli::create_staff(args).await,
-        cli::Command::Serve => serve_platform().await,
+        cli::Command::CopyDb(args) => cli::copy_db(args).await,
+        cli::Command::Serve(role) => serve_platform(role).await,
     }
 }
 
 /// Boot the platform.
-async fn serve_platform() -> Result<()> {
+async fn serve_platform(role: Role) -> Result<()> {
     let config = Arc::new(Config::load(None)?);
+    let with_sites = role.has_the_sites();
     tracing::info!(
-        "vuuut-pro {} starting in {} mode",
+        "vuuut-pro {} starting in {} mode{}",
         env!("CARGO_PKG_VERSION"),
-        config.env
+        config.env,
+        match role {
+            Role::All => "",
+            Role::Edge => ", as the edge",
+            Role::Panel => ", as the panel",
+            Role::Agent => ", as the agent",
+        }
     );
 
     // The config named a checkout that is no longer there, and one nearby was
@@ -95,6 +107,10 @@ async fn serve_platform() -> Result<()> {
     }
 
     // ---- storage ---------------------------------------------------------
+    if role == Role::Agent {
+        // What it makes here is for the panel and the edge as well.
+        prepare_folders(&config)?;
+    }
     for dir in [
         config.data_dir(),
         config.tenants_dir(),
@@ -109,7 +125,15 @@ async fn serve_platform() -> Result<()> {
     }
 
     let target = config.db_target()?;
-    let db = pro_db::open(&target, config.database.pool_size(target.engine())).await?;
+    let size = config.database.pool_size(target.engine());
+    // One of them looks after the tables; the others wait for it.
+    let db = if with_sites { pro_db::open(&target, size).await? } else { pro_db::open_ready(&target, size).await? };
+    if let (Role::Agent, Some(file)) = (role, target.sqlite_path()) {
+        for end in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{end}", file.display()));
+            pro_core::owner::settle(&path, &config.data_dir());
+        }
+    }
     // Redacted, because on MySQL this URL carries the password and this line
     // goes to `server.log`.
     tracing::info!("control plane database: {}", target.redacted());
@@ -126,7 +150,10 @@ async fn serve_platform() -> Result<()> {
     }
 
     let settings = Arc::new(pro_db::SettingsStore::load(&db, config.clone()).await?);
-    let supervisor = Arc::new(pro_supervisor::Supervisor::new(config.clone())?);
+    let supervisor = Arc::new(match with_sites {
+        true => pro_supervisor::Supervisor::new(config.clone())?,
+        false => pro_supervisor::Supervisor::at_a_distance(config.clone()),
+    });
 
     // ---- first-run guidance ----------------------------------------------
     //
@@ -164,22 +191,43 @@ async fn serve_platform() -> Result<()> {
         certs: certs.clone(),
         metering: Default::default(),
         tools: Default::default(),
+        role,
     };
+    state.set_shares();
 
     // ---- background loops ------------------------------------------------
-    tokio::spawn(pro_web::worker::run_jobs(state.clone()));
-    tokio::spawn(pro_web::worker::run_click(state.clone()));
-    tokio::spawn(pro_web::worker::run_hibernation(state.clone()));
-    tokio::spawn(pro_web::metering::run(state.clone()));
-    tokio::spawn(pro_web::health::run(state.clone()));
-    tokio::spawn(pro_web::worker::run_housekeeping(state.clone()));
-    tokio::spawn(pro_web::updates::run_updates(state.clone()));
+    if role != Role::All {
+        tokio::spawn(state.clone().follow_news());
+    }
+    if with_sites {
+        let tenants = pro_db::tenants::list(&db, None, None, 100_000, 0).await?;
+        let up = supervisor.adopt(&tenants).await;
+        if up > 0 {
+            tracing::info!("{up} site(s) were up already and go on");
+        }
+        tokio::spawn(pro_web::worker::run_jobs(state.clone()));
+        tokio::spawn(pro_web::worker::run_click(state.clone()));
+        tokio::spawn(pro_web::worker::run_hibernation(state.clone()));
+        tokio::spawn(pro_web::health::run(state.clone()));
+        tokio::spawn(pro_web::worker::run_housekeeping(state.clone()));
+        tokio::spawn(pro_web::updates::run_updates(state.clone()));
+        tokio::spawn(pro_web::versions::run(state.clone()));
+        pro_web::versions::note_platform(&state).await;
+    } else {
+        let supervisor = supervisor.clone();
+        tokio::spawn(async move { supervisor.follow().await });
+    }
+    if role != Role::Panel {
+        tokio::spawn(pro_web::metering::run(state.clone()));
+    }
 
     // ---- shutdown --------------------------------------------------------
     //
-    // Tenant processes are children of this one. Stopping them politely on the
-    // way out lets each close its SQLite database cleanly, so the next start
-    // does not begin with journal recovery.
+    // Tenant processes are children of this one, unless they are systemd's.
+    // Stopping them politely on the way out lets each close its SQLite
+    // database cleanly, so the next start does not begin with journal
+    // recovery.
+    let (end, ending) = tokio::sync::watch::channel(false);
     {
         let supervisor = supervisor.clone();
         let state = state.clone();
@@ -197,11 +245,31 @@ async fn serve_platform() -> Result<()> {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term.recv() => {}
             }
-            tracing::info!("shutting down; stopping tenant sites");
+            tracing::info!("shutting down");
+            let _ = end.send(true);
+            serve::finish(&serve::OPEN, std::time::Duration::from_secs(5)).await;
+            state.tools.visits.write(&state.config.log_dir());
             state.metering.flush(&state, None).await;
             supervisor.stop_all().await;
             std::process::exit(0);
         });
+    }
+
+    if config.ssl.enabled && role != Role::Edge {
+        // To know which addresses have one. Only the edge shows them to
+        // visitors, and only it orders new ones.
+        pro_web::certificates::load(&state).await?;
+    }
+    match role {
+        Role::Agent => return pro_web::agent::serve(state).await,
+        Role::Panel => {
+            let listener = pro_web::agent::bind(&state, &config.panel_socket())?;
+            tracing::info!("the panel is listening at {}", config.panel_socket().display());
+            return serve::serve_unix(listener, pro_web::entry(state), ending)
+                .await
+                .map_err(|e| ProError::Internal(format!("listening for the edge: {e}")));
+        }
+        Role::All | Role::Edge => {}
     }
 
     let app = pro_web::entry(state.clone());
@@ -217,7 +285,7 @@ async fn serve_platform() -> Result<()> {
         if config.ssl.behind_proxy {
             tracing::info!("trusting X-Forwarded-* from the proxy in front");
         }
-        serve::serve_plain(&bind, app)
+        serve::serve_plain(&bind, app, ending)
             .await
             .map_err(|e| ProError::Internal(format!("listening on {bind}: {e}")))?;
         return Ok(());
@@ -234,18 +302,43 @@ async fn serve_platform() -> Result<()> {
     }
 
     if config.server.http_port > 0 {
-        let redirect_app = app.clone();
+        let (redirect_app, ending) = (app.clone(), ending.clone());
         let port = config.server.http_port;
         tokio::spawn(async move {
-            if let Err(e) = serve::serve_http_redirect(port, redirect_app).await {
+            if let Err(e) = serve::serve_http_redirect(port, redirect_app, ending).await {
                 tracing::error!("http redirect listener stopped: {e}");
             }
         });
     }
 
     tokio::spawn(pro_web::certificates::run(state));
-    serve::serve_tls(&bind, app, certs)
+    serve::serve_tls(&bind, app, certs, ending)
         .await
         .map_err(|e| ProError::Internal(format!("listening on {bind}: {e}")))?;
+    Ok(())
+}
+
+/// The agent is root, and the data belongs to the user the panel and the edge
+/// run as. Sites can look into neither.
+fn prepare_folders(config: &Config) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let data = config.data_dir();
+    let mode = |path: &std::path::Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    std::fs::create_dir_all(&data)?;
+    for dir in ["backups", "logs", "certs", "tmp", "uploads", "updates", "secrets", "run", "versions"] {
+        let path = data.join(dir);
+        let new = !path.exists();
+        std::fs::create_dir_all(&path)?;
+        if new {
+            pro_core::owner::settle(&path, &data);
+        }
+    }
+    std::fs::create_dir_all(config.run_dir())?;
+    pro_core::owner::settle(&config.run_dir(), &data);
+    if config.tenants.isolation == pro_core::config::Isolation::Systemd {
+        std::fs::create_dir_all(config.tenants_dir())?;
+        mode(&config.tenants_dir(), 0o711)?;
+        mode(&data, 0o750)?;
+    }
     Ok(())
 }

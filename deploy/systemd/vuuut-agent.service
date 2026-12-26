@@ -1,0 +1,19 @@
+# Runs the sites and does all work on their files. Root, because it gives
+# every site a user of its own; it listens to nobody but the panel and the edge.
+[Unit]
+Description=Vuuut Pro agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=@RUN@/data/platform/vuuut-pro agent
+WorkingDirectory=@RUN@
+Environment=PRO_ENV=production
+Restart=always
+RestartSec=2
+TimeoutStopSec=60
+# What it is in the middle of is another program's work too.
+OOMScoreAdjust=-600
+
+[Install]
+WantedBy=multi-user.target

@@ -20,5 +20,5 @@ pub mod dns_api;
 pub mod forward;
 pub mod router;
 
-pub use forward::{client_ip, client_scheme, Forwarder};
+pub use forward::{client_ip, client_scheme, to_panel, Forwarder};
 pub use router::{target, Route, Router, Target};

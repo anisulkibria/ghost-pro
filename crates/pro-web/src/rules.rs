@@ -130,8 +130,8 @@ impl Book {
         Ok(ready)
     }
 
-    pub fn forget(&self, tenant_id: &str) {
-        self.0.write().unwrap_or_else(|p| p.into_inner()).remove(tenant_id);
+    pub fn forget(&self) {
+        self.0.write().unwrap_or_else(|p| p.into_inner()).clear();
     }
 }
 
@@ -143,8 +143,12 @@ pub async fn load(state: &AppState, tenant_id: &str) -> Result<Rules> {
 }
 
 pub async fn save(state: &AppState, tenant_id: &str, rules: &Rules) -> Result<()> {
-    pro_db::toolbox::save_rules(&state.db, tenant_id, &serde_json::to_value(rules)?).await?;
-    state.tools.rules.forget(tenant_id);
+    let value = serde_json::to_value(rules)?;
+    if value.to_string().chars().count() > 15_000 {
+        return Err(ProError::BadRequest("That is more than fits. Use ranges of addresses, or redirects that end with *.".into()));
+    }
+    pro_db::toolbox::save_rules(&state.db, tenant_id, &value).await?;
+    state.tell(crate::state::News::Rules);
     Ok(())
 }
 
