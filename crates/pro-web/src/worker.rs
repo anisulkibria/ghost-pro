@@ -44,6 +44,10 @@ pub async fn run_jobs(state: AppState) {
         tracing::error!("could not recover interrupted jobs: {e}");
     }
 
+    if let Err(e) = crate::selling::fill_in_prices(&state).await {
+        tracing::error!("could not note what subscriptions cost: {e}");
+    }
+
     // Reconcile existing sites with file/owner/dashboard settings after deployment or a restart.
     if let Err(e) = pro_db::jobs::enqueue_unique(&state.db, "sync_tenant_mail", None, serde_json::json!({})).await {
         tracing::error!("could not queue tenant mail reconciliation: {e}");
@@ -551,6 +555,14 @@ pub async fn housekeeping_pass(state: &AppState) -> Result<()> {
         )
         .await;
         tracing::info!(tenant = %tenant.slug, "trial ended");
+    }
+
+    // ---- extras nobody pays for, and sites over their allowances ---------
+    if let Err(e) = crate::selling::drop_unpaid(state).await {
+        tracing::error!("could not end unpaid extras: {e}");
+    }
+    if let Err(e) = crate::overuse::round(state).await {
+        tracing::error!("could not check the sites' allowances: {e}");
     }
 
     // ---- demos back to their clean copy ----------------------------------

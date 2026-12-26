@@ -23,20 +23,13 @@ use crate::{
 pub struct Paddle {
     api_key: String,
     webhook_secret: Option<String>,
-    sandbox: bool,
+    pub(crate) api: String,
 }
 
 impl Paddle {
     pub fn new(api_key: String, webhook_secret: Option<String>, sandbox: bool) -> Self {
-        Self { api_key, webhook_secret, sandbox }
-    }
-
-    fn api(&self) -> &'static str {
-        if self.sandbox {
-            "https://sandbox-api.paddle.com"
-        } else {
-            "https://api.paddle.com"
-        }
+        let api = if sandbox { "https://sandbox-api.paddle.com" } else { "https://api.paddle.com" };
+        Self { api_key, webhook_secret, api: api.into() }
     }
 
     async fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
@@ -46,7 +39,7 @@ impl Paddle {
             .map_err(ProError::internal)?;
 
         let mut builder = client
-            .request(method, format!("{}{path}", self.api()))
+            .request(method, format!("{}{path}", self.api))
             .bearer_auth(&self.api_key)
             .header("Paddle-Version", "1");
         if let Some(body) = body {
@@ -96,10 +89,9 @@ impl Provider for Paddle {
             ))
         })?;
 
-        // A transaction with a checkout url, which is Paddle Billing's
-        // server-side equivalent of a Stripe Checkout Session. `custom_data`
-        // travels onto the subscription, so later events can be matched to an
-        // account.
+        // A transaction, which Paddle's own script opens on a page of ours:
+        // Paddle hosts no checkout page. `custom_data` travels onto the
+        // subscription, so later events can be matched to an account.
         let mut custom = json!({
             "account_id": req.account_id,
             "plan_slug": req.plan.slug,
@@ -108,13 +100,18 @@ impl Provider for Paddle {
             custom["tenant_id"] = json!(tenant);
         }
 
-        let body = json!({
+        if let Some((code, _)) = req.coupon {
+            custom["coupon"] = json!(code);
+        }
+        let mut body = json!({
             "items": [ { "price_id": price, "quantity": 1 } ],
-            "customer": { "email": req.account_email },
             "custom_data": custom,
-            "checkout": { "url": req.success_url },
+            "checkout": { "url": req.pay_page },
             "collection_mode": "automatic",
         });
+        if let Some((_, id)) = req.coupon {
+            body["discount_id"] = json!(id);
+        }
 
         let response = self.request(reqwest::Method::POST, "/transactions", Some(body)).await?;
         let url = response
@@ -189,6 +186,10 @@ impl Provider for Paddle {
                     canceled_at: normalise_date(data.get("canceled_at")),
                     account_id: data["custom_data"]["account_id"].as_str().map(str::to_string),
                     tenant_id: data["custom_data"]["tenant_id"].as_str().map(str::to_string),
+                    amount: data.pointer("/items/0/price/unit_price/amount").map(cents).filter(|n| *n > 0),
+                    currency: data.pointer("/items/0/price/unit_price/currency_code").and_then(words),
+                    interval: data.pointer("/billing_cycle/interval").and_then(crate::every),
+                    coupon: words(&data["custom_data"]["coupon"]),
                     ..Default::default()
                 }))
             }
@@ -280,48 +281,50 @@ impl Provider for Paddle {
                 "this subscription has no Paddle id".into(),
             ));
         };
-        // Paddle Billing's scheduled change is the period-end form: the
-        // subscription stays live until `next_billed_at`, then ends and says
-        // so in a webhook. An immediate `POST …/cancel` exists too, and is
-        // what the platform falls back to if the schedule is refused.
-        let body = serde_json::json!({
-            "scheduled_change": {"action": "cancel"}
-        });
-        match self
-            .request(
-                reqwest::Method::PATCH,
-                &format!("/subscriptions/{id}"),
-                Some(body),
-            )
-            .await
-        {
-            Ok(response) => {
-                let scheduled = response
-                    .pointer("/data/scheduled_change/action")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if scheduled == "cancel" {
-                    return Ok(true);
-                }
-                Err(ProError::Internal(
-                    "Paddle did not schedule the cancellation".into(),
-                ))
-            }
-            Err(e) => {
-                // A subscription already past its final period, or a
-                // product configuration that cannot be scheduled, is told to
-                // end now instead — a refusal to schedule is not a refusal
-                // to cancel.
-                self.request(
-                    reqwest::Method::POST,
-                    &format!("/subscriptions/{id}/cancel"),
-                    None,
-                )
-                .await?;
-                let _ = e;
-                Ok(false)
-            }
+        // At the end of what was paid for. Paddle notes it as a scheduled
+        // change and says so again when it happens. One that is past due has
+        // no next period, and ends now.
+        let body = json!({"effective_from": "next_billing_period"});
+        let response = self.request(reqwest::Method::POST, &format!("/subscriptions/{id}/cancel"), Some(body)).await?;
+        Ok(response.pointer("/data/scheduled_change/action").and_then(Value::as_str) == Some("cancel"))
+    }
+
+    async fn change_plan(&self, subscription: &Subscription, plan: &Plan) -> Result<()> {
+        let id = subscription.provider_subscription_id.as_deref().ok_or_else(|| ProError::BadRequest("this subscription has no Paddle id".into()))?;
+        let price = plan.price_id("paddle").ok_or_else(|| ProError::Config(format!("plan {:?} has no Paddle price id", plan.slug)))?;
+        if subscription.cancel_at_period_end {
+            // Nothing can be changed on one that is set to end.
+            self.request(reqwest::Method::PATCH, &format!("/subscriptions/{id}"), Some(json!({"scheduled_change": null}))).await?;
         }
+        self.request(reqwest::Method::PATCH, &format!("/subscriptions/{id}"), Some(json!({
+            "items": [{"price_id": price, "quantity": 1}],
+            // During a trial there is nothing to settle.
+            "proration_billing_mode": if subscription.is_trialing() { "do_not_bill" } else { "prorated_immediately" },
+        })))
+        .await?;
+        Ok(())
+    }
+
+    async fn make_discount(&self, d: &crate::Discount) -> Result<String> {
+        let mut body = json!({
+            "description": d.name,
+            "type": if d.percent.is_some() { "percentage" } else { "flat" },
+            "amount": d.percent.unwrap_or(d.amount).to_string(),
+            "enabled_for_checkout": false,
+            "recur": d.payments != Some(1),
+        });
+        if d.percent.is_none() { body["currency_code"] = json!(d.currency.to_uppercase()); }
+        if let Some(n) = d.payments.filter(|n| *n > 1) { body["maximum_recurring_intervals"] = json!(n); }
+        if let Some(n) = d.max_uses { body["usage_limit"] = json!(n); }
+        if let Some(at) = &d.ends_at { body["expires_at"] = json!(at); }
+        let made = self.request(reqwest::Method::POST, "/discounts", Some(body)).await?;
+        words(&made["data"]["id"]).ok_or_else(|| ProError::Unavailable("Paddle did not say what the discount is called".into()))
+    }
+
+    async fn invoice_url(&self, payment_id: &str) -> Result<Option<String>> {
+        let id = percent_encoding::utf8_percent_encode(payment_id, percent_encoding::NON_ALPHANUMERIC).to_string().replace("%5F", "_");
+        let answer = self.request(reqwest::Method::GET, &format!("/transactions/{id}/invoice"), None).await?;
+        Ok(words(&answer["data"]["url"]).filter(|u| u.starts_with("https://")))
     }
 }
 
@@ -342,9 +345,9 @@ mod tests {
 
     #[test]
     fn uses_the_sandbox_when_asked() {
-        assert_eq!(paddle().api(), "https://sandbox-api.paddle.com");
+        assert_eq!(paddle().api, "https://sandbox-api.paddle.com");
         assert_eq!(
-            Paddle::new("k".into(), None, false).api(),
+            Paddle::new("k".into(), None, false).api,
             "https://api.paddle.com"
         );
     }

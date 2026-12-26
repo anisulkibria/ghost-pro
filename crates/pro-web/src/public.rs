@@ -161,11 +161,86 @@ pub async fn home(State(state): State<AppState>, headers: HeaderMap) -> Response
     let theme = auth::theme(&headers);
     let live = state.live();
     let mut html = LANDING_HTML.replace("{{theme}}", &format!("{} data-theme=\"{}\"", theme.html_class(), theme.as_str()));
-    for slug in ["starter","creator","business","starter-yearly","creator-yearly","business-yearly"] {
-        let allowance = live.plan(slug).map(|p|p.email_allowance()).unwrap_or(0);
-        html = html.replace(&format!("{{{{email_{slug}}}}}"),&view::number(allowance));
-    }
+    let (cards, switch, meter) = landing_plans(&live);
+    html = html.replace("{{plans}}", &cards).replace("{{switch}}", &switch).replace("{{meter}}", &meter);
+    let least = live.plans().into_iter().filter(|p| !p.hidden).min_by_key(|p| p.per_month());
+    let (from, meta) = match &least {
+        Some(p) => {
+            let each = pro_core::plans::price_display(p.per_month(), &p.currency);
+            (format!(r#"{} / month<span class="billing-note">Billed {}ly</span>"#, esc(&each), esc(&p.interval)), format!("From {} a month, billed {}ly.", esc(&each), esc(&p.interval)))
+        }
+        None => Default::default(),
+    };
+    html = html.replace("{{from}}", &from).replace("{{from-meta}}", &meta);
     reply::landing(html)
+}
+
+/// The plans on the front page: a card for each name, with its monthly and its
+/// yearly price. Also the switch between the two, when there are two, and one
+/// line about the middle plan's emails.
+fn landing_plans(live: &pro_core::Effective) -> (String, String, String) {
+    let mut plans = live.purchasable_plans();
+    if plans.is_empty() {
+        // Not sold yet, but no secret either.
+        plans = live.plans().into_iter().filter(|p| !p.hidden).collect();
+    }
+    let mut names: Vec<String> = Vec::new();
+    for p in &plans {
+        if !names.contains(&p.name) {
+            names.push(p.name.clone());
+        }
+    }
+    let money = pro_core::plans::price_display;
+    let mut most = 0;
+    let cards = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let of = |every: &str| plans.iter().find(|p| p.name == *name && p.interval == every);
+            let (month, year) = (of("month"), of("year"));
+            let mut faces = String::new();
+            let mut buttons = String::new();
+            // One sold only one way shows the same under both switches.
+            for (class, p) in [("p-month", month.or(year)), ("p-year", year.or(month))] {
+                let Some(p) = p else { continue };
+                let yearly = p.interval == "year";
+                let note = match (yearly, month) {
+                    (true, Some(m)) if m.price_cents * 12 > p.price_cents => {
+                        let kept = m.price_cents * 12 - p.price_cents;
+                        most = most.max(kept * 100 / (m.price_cents * 12));
+                        format!("{} billed yearly, you keep {}", p.price_display(), money(kept, &p.currency))
+                    }
+                    (true, _) => format!("{} billed yearly", p.price_display()),
+                    _ => format!("{} a year, billed monthly", money(p.price_cents * 12, &p.currency)),
+                };
+                let each = if yearly { (p.price_cents + 6) / 12 } else { p.price_cents };
+                let shown = money(each, &p.currency);
+                let shown = match shown.chars().next().filter(|c| !c.is_ascii_digit()) {
+                    Some(sign) => format!(r#"<span class="cur">{sign}</span>{}"#, esc(&shown[sign.len_utf8()..])),
+                    None => esc(&shown),
+                };
+                faces.push_str(&format!(r#"<p class="price {class}">{}<span class="per">/month</span></p><p class="price-note {class}">{}</p>"#, shown, esc(&note)));
+                buttons.push_str(&format!(r#"<a class="lp-btn{} {class}" href="/signup?plan={}">Choose {}</a>"#, if i == 1 { "" } else { " lp-btn-tonal" }, view::attr(&p.slug), esc(name)));
+            }
+            let first = month.or(year);
+            let (by_month, by_year) = (month.or(year).map(|p| p.features()).unwrap_or_default(), year.or(month).map(|p| p.features()).unwrap_or_default());
+            let mut items: String = by_month.iter().map(|f| format!("<li{}>{}</li>", if by_year.contains(f) { "" } else { r#" class="p-month""# }, esc(f))).collect();
+            items.extend(by_year.iter().filter(|f| !by_month.contains(f)).map(|f| format!(r#"<li class="p-year">{}</li>"#, esc(f))));
+            format!(
+                r#"<article class="pro-plan {}"><header><h3>{}</h3><p class="plan-desc">{}</p></header>{faces}<ul class="feat">{items}</ul><p class="trial">Cancel anytime</p>{buttons}</article>"#,
+                if i == 1 { "feature" } else { "lp-glass" }, esc(name), esc(first.map(|p| p.description.as_str()).unwrap_or("")),
+            )
+        })
+        .collect();
+    let save = if most > 0 { format!(r#"<span class="save">Save up to {most}%</span>"#) } else { String::new() };
+    let both = ["month", "year"].iter().all(|e| plans.iter().any(|p| p.interval == *e));
+    let switch = if both {
+        format!(r#"      <div class="pro-seg lp-glass" role="group" aria-label="Billing period"><label for="bill-monthly">Monthly</label><label for="bill-yearly">Yearly{save}</label></div>"#)
+    } else {
+        String::new()
+    };
+    let meter = names.get(1).or(names.first()).and_then(|n| plans.iter().find(|p| p.name == *n)).map(|p| format!("{} / month on {}", view::number(p.email_allowance()), esc(&p.name))).unwrap_or_default();
+    (cards, switch, meter)
 }
 
 const LANDING_HTML: &str = include_str!("../landing/index.html");

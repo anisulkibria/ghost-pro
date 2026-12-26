@@ -1084,6 +1084,7 @@ a.choice:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
 .card .tick-list + .hint { margin-top: 16px; }
 table.tbl td.end > .btn { vertical-align: middle; }
 .starts { margin-bottom: 18px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+.ticks-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 4px 16px; margin-bottom: 8px; }
 .steps { margin: 0 0 14px; padding-left: 20px; line-height: 1.75; font-size: 14.5px; }
 .steps + .hint { margin: 0 0 22px; }
 .steps + .hint svg { width: 15px; height: 15px; vertical-align: -2px; }

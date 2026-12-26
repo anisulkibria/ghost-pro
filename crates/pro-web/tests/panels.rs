@@ -209,6 +209,55 @@ async fn seed_site(state: &pro_web::AppState, account_id: &str, slug: &str) -> p
     pro_db::tenants::get(&state.db, &tenant.id).await.unwrap()
 }
 
+/// Everything the first form that posts to `action` would send as it stands,
+/// the way a browser reads it.
+fn form_as_shown(page: &str, action: &str) -> Vec<(String, String)> {
+    let start = page.find(&format!(r#"action="{action}""#)).unwrap_or_else(|| panic!("no form for {action}"));
+    let form = &page[start..start + page[start..].find("</form>").unwrap()];
+    let of = |tag: &str, name: &str| {
+        let key = format!(r#"{name}=""#);
+        let at = tag.find(&format!(" {key}"))? + key.len() + 1;
+        Some(tag[at..].split('"').next().unwrap().replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", "\""))
+    };
+    let mut out = Vec::new();
+    for piece in form.split('<').skip(1) {
+        let tag = piece.split('>').next().unwrap();
+        match tag.split(char::is_whitespace).next().unwrap() {
+            "input" => {
+                let kind = of(tag, "type").unwrap_or_default();
+                if !matches!(kind.as_str(), "checkbox" | "radio") || tag.contains(" checked") {
+                    out.push((of(tag, "name").unwrap(), of(tag, "value").unwrap_or_default()));
+                }
+            }
+            "select" => out.push((of(tag, "name").unwrap(), String::new())),
+            "option" if tag.contains(" selected") => out.last_mut().unwrap().1 = of(tag, "value").unwrap(),
+            "textarea" => out.push((of(tag, "name").unwrap(), piece.split('>').nth(1).unwrap_or("").to_string())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Open a plan, change some fields, and save it. `-name` takes a tick away.
+async fn change_plan(state: &pro_web::AppState, cookie: &str, slug: &str, changes: &[(&str, &str)]) -> String {
+    let at = format!("/owner/plans/{slug}");
+    let (status, page) = get(state, &at, Some(cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut fields = form_as_shown(&page, &at);
+    for (name, value) in changes {
+        match name.strip_prefix('-') {
+            Some(gone) => fields.retain(|(k, _)| k != gone),
+            None => match fields.iter_mut().find(|(k, _)| k == name) {
+                Some(f) => f.1 = value.to_string(),
+                None => fields.push((name.to_string(), value.to_string())),
+            },
+        }
+    }
+    let body = fields.iter().map(|(k, v)| format!("{k}={}", v.replace('%', "%25").replace('&', "%26").replace('+', "%2B").replace(' ', "+"))).collect::<Vec<_>>().join("&");
+    let (_, headers, _) = send(state, "POST", &at, Some(cookie), Some(&body)).await;
+    flash(&headers).replace("%20", " ")
+}
+
 /// What makes a page the Material 3 shell rather than a bare document.
 fn assert_m3_shell(body: &str, where_: &str) {
     assert!(body.contains(r#"<aside class="rail">"#), "{where_}: no nav rail");
@@ -646,65 +695,35 @@ async fn plan_product_ids_are_settable_without_a_restart() {
 
     let (status, body) = get(&state, "/owner/plans", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
-    assert_m3_shell(&body, "/owner/settings");
-    // It says plainly that the platform cannot sell, which is the whole point
-    // of the screen existing.
-    assert!(body.contains("Nothing can be bought yet"), "got no warning");
-    // A field per plan, named for the plan and the provider, and labelled with
-    // what Polar actually calls the thing.
-    assert!(body.contains(r#"name="id.starter.polar""#), "got {body}");
-    assert!(body.contains("Product ID"));
-    // And the endpoint the operator has to paste into Polar.
-    assert!(body.contains("/webhooks/polar"));
-    assert!(body.contains("subscription.created, subscription.updated"), "the events to enable");
+    assert_m3_shell(&body, "/owner/plans");
+    assert!(body.contains("Nothing can be bought yet"), "it says that it cannot sell");
+    let (_, body) = get(&state, "/owner/plans/starter", Some(&cookie)).await;
+    assert!(body.contains(r#"name="id.polar""#) && body.contains("Product ID"), "in Polar's own words");
+    let (_, body) = get(&state, "/owner/plans/webhooks", Some(&cookie)).await;
+    assert!(body.contains("/webhooks/polar") && body.contains("subscription.created, subscription.updated"));
 
-    // Set one, the way the form posts it.
-    let (status, _, _) = send(
-        &state,
-        "POST",
-        "/owner/plans",
-        Some(&cookie),
-        Some("id.starter.polar=07521167-2b19-420a-9714-754d4b1d84ac&id.creator.polar="),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-
-    // Live immediately — no restart, which is the requirement.
+    let id = "07521167-2b19-420a-9714-754d4b1d84ac";
+    let said = change_plan(&state, &cookie, "starter", &[("id.polar", id)]).await;
+    assert!(said.contains("ok=Saved"), "{said}");
+    // Live immediately, without a restart.
     let live = state.live();
-    assert_eq!(
-        live.plan("starter").unwrap().price_id("polar"),
-        Some("07521167-2b19-420a-9714-754d4b1d84ac"),
-        "the id is in the live catalogue"
-    );
+    assert_eq!(live.plan("starter").unwrap().price_id("polar"), Some(id));
     assert_eq!(live.purchasable_plans().len(), 1, "and that plan is now on sale");
-    // The blank one was not invented.
     assert_eq!(live.plan("creator").unwrap().price_id("polar"), None);
-
-    // The webhook path can now resolve a plan from that product, which is
-    // what makes a renewal apply the right limits.
-    assert_eq!(
-        pro_billing::plan_for_price(&live.plans(), "polar", "07521167-2b19-420a-9714-754d4b1d84ac")
-            .map(|p| p.slug.clone()),
-        Some("starter".to_string())
-    );
-
-    // The screen now reflects it, and stops warning.
+    assert_eq!(live.plan("starter").unwrap().version, 1, "an ID alone is not another plan");
+    // A renewal finds its plan by that product.
+    assert_eq!(pro_billing::plan_for_price(&live.sold(), "polar", id).map(|p| p.slug.as_str()), Some("starter"));
     let (_, body) = get(&state, "/owner/plans", Some(&cookie)).await;
-    assert!(body.contains(r#"value="07521167-2b19-420a-9714-754d4b1d84ac""#));
-    assert!(!body.contains("Nothing can be bought yet"));
-    assert!(body.contains("On sale"));
+    assert!(!body.contains("Nothing can be bought yet") && body.contains("On sale"));
 
-    // Clearing it removes the id rather than storing a blank that masks the
-    // config file.
-    let (status, _, _) = send(
-        &state,
-        "POST",
-        "/owner/plans",
-        Some(&cookie),
-        Some("id.starter.polar="),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
+    // Another product from now on: who pays for the first is still known.
+    let next = "2f0c6c5e-0000-4000-8000-000000000000";
+    change_plan(&state, &cookie, "starter", &[("id.polar", next)]).await;
+    let live = state.live();
+    for id in [id, next] {
+        assert_eq!(pro_billing::plan_for_price(&live.sold(), "polar", id).map(|p| p.slug.as_str()), Some("starter"));
+    }
+    change_plan(&state, &cookie, "starter", &[("id.polar", "")]).await;
     assert_eq!(state.live().plan("starter").unwrap().price_id("polar"), None);
 }
 
@@ -712,45 +731,80 @@ async fn plan_product_ids_are_settable_without_a_restart() {
 /// owner's alone — and the check is the handler's, not the disabled attribute
 /// the page happens to render.
 #[tokio::test]
-async fn only_an_owner_may_set_product_ids() {
+async fn only_an_owner_may_change_a_plan() {
     let (state, _dir) = platform().await;
     let cookie = as_operator(&state, StaffRole::Admin).await;
-
-    let (status, body) = get(&state, "/owner/plans", Some(&cookie)).await;
+    let (status, body) = get(&state, "/owner/plans/starter", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK, "an admin may look");
     assert!(body.contains("can only be changed by the Owner"), "and is told why not");
-
-    let (status, _, _) = send(
-        &state,
-        "POST",
-        "/owner/plans",
-        Some(&cookie),
-        Some("id.starter.polar=07521167-2b19-420a-9714-754d4b1d84ac"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "refused, back to the page");
-    assert_eq!(
-        state.live().plan("starter").unwrap().price_id("polar"),
-        None,
-        "nothing was written"
-    );
+    let said = change_plan(&state, &cookie, "starter", &[("price", "1"), ("id.polar", "x")]).await;
+    assert!(said.contains("err="), "{said}");
+    for (path, body) in [("/owner/plans", "name=X"), ("/owner/plans/starter/retire", ""), ("/owner/plans/extras", "name=X"), ("/owner/plans/coupons", "code=X")] {
+        let (_, headers, _) = send(&state, "POST", path, Some(&cookie), Some(body)).await;
+        assert!(flash(&headers).contains("err="), "{path}");
+    }
+    assert_eq!(state.live().plan("starter").unwrap().price_cents, 900);
+    assert!(pro_db::plans::load(&state.db).await.unwrap().is_none(), "nothing was written");
 }
 
-/// A crafted field must not invent a plan or a provider.
+/// A plan is changed for new customers. Whoever bought it keeps it, until the
+/// owner decides otherwise.
 #[tokio::test]
-async fn the_plans_form_refuses_what_it_does_not_know() {
+async fn a_changed_plan_leaves_those_who_bought_it_alone() {
     let (state, _dir) = platform().await;
+    let (account, _) = as_customer(&state).await;
     let cookie = as_operator(&state, StaffRole::Owner).await;
+    let site = seed_site(&state, &account.id, "journal").await;
+    let of = async |id: &str| state.live().plan_for(&pro_db::tenants::get(&state.db, id).await.unwrap()).unwrap();
 
-    for hostile in ["id.no-such-plan.polar=x", "id.starter.notaprovider=x"] {
-        let (status, _, _) =
-            send(&state, "POST", "/owner/plans", Some(&cookie), Some(hostile)).await;
-        assert_eq!(status, StatusCode::SEE_OTHER, "{hostile}");
+    // Saving what is there changes nothing at all.
+    change_plan(&state, &cookie, "starter", &[]).await;
+    assert_eq!((state.live().plan("starter").unwrap().version, state.live().old_plans().len()), (1, 0));
+
+    let said = change_plan(&state, &cookie, "starter", &[("price", "12"), ("staff", "5"), ("traffic", "100"), ("-app.lms", ""), ("-staging", "")]).await;
+    assert!(said.contains("keep it as it was"), "{said}");
+    let now = state.live().plan("starter").unwrap();
+    assert_eq!((now.version, now.price_cents, now.max_staff, now.max_traffic_bytes, now.staging), (2, 1200, Some(5), Some(100 << 30), false));
+    assert_eq!(now.apps.as_ref().map(Vec::len), Some(pro_core::plans::APPS.len() - 1));
+    let theirs = of(&site.id).await;
+    assert_eq!((theirs.version, theirs.price_cents, theirs.max_staff, theirs.max_traffic_bytes, theirs.staging), (1, 900, Some(3), None, true));
+    // The yearly one went along, at its own price.
+    let yearly = state.live().plan("starter-yearly").unwrap();
+    assert_eq!((yearly.max_staff, yearly.price_cents, yearly.interval.as_str()), (Some(5), 8400, "year"));
+
+    // A new site gets today's.
+    let (_, page) = get(&state, "/", None).await;
+    assert!(page.contains("100 GB traffic / month"));
+    let (_, page) = get(&state, "/owner/plans/starter", Some(&cookie)).await;
+    assert!(page.contains("On an earlier version") && page.contains(&format!("move?site={}", site.id)));
+
+    // For everybody: the limits, never the price.
+    change_plan(&state, &cookie, "starter", &[("staff", "6"), ("who", "all"), ("-twin", "")]).await;
+    let theirs = of(&site.id).await;
+    assert_eq!((theirs.version, theirs.price_cents, theirs.max_staff), (1, 900, Some(6)));
+    assert_eq!(state.live().plan("starter").unwrap().version, 2, "no third version for that");
+    assert_eq!(state.live().plan("starter-yearly").unwrap().max_staff, Some(5));
+    assert!(pro_db::jobs::is_queued(&state.db, "apply_tenant_mail", &site.id).await.unwrap(), "and the site is told");
+
+    send(&state, "POST", &format!("/owner/plans/starter/move?site={}", site.id), Some(&cookie), Some("")).await;
+    assert_eq!(of(&site.id).await.version, 2);
+
+    // Not sold any more, and still theirs.
+    send(&state, "POST", "/owner/plans/starter/retire", Some(&cookie), Some("")).await;
+    assert!(state.live().plan("starter").is_none());
+    assert_eq!(of(&site.id).await.max_staff, Some(6));
+    let (_, page) = get(&state, "/owner/plans", Some(&cookie)).await;
+    assert!(page.contains("which is no longer sold"));
+
+    let mut fields = form_as_shown(&get(&state, "/owner/plans/new?like=creator", Some(&cookie)).await.1, "/owner/plans");
+    for (k, v) in &mut fields {
+        match k.as_str() { "name" => *v = "Studio".into(), "price" => *v = "29.50".into(), _ => {} }
     }
-    // And the catalogue is untouched.
-    let live = state.live();
-    assert!(live.plan("no-such-plan").is_none());
-    assert_eq!(live.plan("starter").unwrap().price_id("notaprovider"), None);
+    let body = fields.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+    let (_, headers, _) = send(&state, "POST", "/owner/plans", Some(&cookie), Some(&body)).await;
+    assert!(flash(&headers).starts_with("/owner/plans/studio?ok="), "{}", flash(&headers));
+    let studio = state.live().plan("studio").unwrap();
+    assert_eq!((studio.price_cents, studio.max_staff, studio.memory_mb), (2950, Some(7), Some(1536)));
 }
 
 /// Saving the settings form must round-trip through the console and change the
@@ -1478,28 +1532,19 @@ async fn console_managed_mail_updates_existing_sites_and_releases_them() {
 
 #[tokio::test]
 async fn plan_email_allowances_are_editable_and_update_public_content() {
-    let (state,_dir)=platform().await;
-    let cookie=as_operator(&state,StaffRole::Owner).await;
-    let (_,html)=get(&state,"/owner/plans",Some(&cookie)).await;
-    for plan in state.live().plans() {assert!(html.contains(&format!(r#"name="emails.{}""#,plan.slug)));}
-    let (status,_,_)=send(&state,"POST","/owner/plans",Some(&cookie),Some("emails.starter=7000&emails.starter-yearly=8000")).await;
-    assert_eq!(status,StatusCode::SEE_OTHER);
-    assert_eq!(state.live().plan("starter").unwrap().email_allowance(),7000);
-    assert_eq!(state.live().plan("starter-yearly").unwrap().email_allowance(),8000);
-    let (_,homepage)=get(&state,"/",None).await;
-    assert!(homepage.contains("7,000 emails / month"));assert!(homepage.contains("8,000 emails / month"));
-    assert!(!homepage.contains("no send quota"));assert!(!homepage.contains("{{email_"));
+    let (state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Owner).await;
+    change_plan(&state, &cookie, "starter", &[("emails", "7000")]).await;
+    assert_eq!(state.live().plan("starter").unwrap().email_allowance(), 7000);
+    assert_eq!(state.live().plan("starter-yearly").unwrap().email_allowance(), 7000, "the yearly one goes along");
+    change_plan(&state, &cookie, "starter-yearly", &[("emails", "8000"), ("-twin", "")]).await;
+    let (_, homepage) = get(&state, "/", None).await;
+    assert!(homepage.contains("7,000 emails / month") && homepage.contains("8,000 emails / month"));
+    assert!(!homepage.contains("no send quota") && !homepage.contains("{{email_"));
     assert!(homepage.contains("Email sending included"));
-    let jobs:i64=sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind='sync_tenant_mail'").fetch_one(&state.db).await.unwrap();
-    assert!(jobs>0);
-    let _=send(&state,"POST","/owner/plans",Some(&cookie),Some("emails.starter=-1&emails.creator=9000")).await;
-    assert_eq!(state.live().plan("starter").unwrap().email_allowance(),7000);
-    assert_eq!(state.live().plan("creator").unwrap().email_allowance(),25000);
-    if let Some(dir)=std::env::var_os("VUUUT_EMAIL_PREVIEW_DIR") {
-        let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("homepage.html"),homepage).unwrap();
-        let (_,plans)=get(&state,"/owner/plans",Some(&cookie)).await;std::fs::write(dir.join("plans.html"),plans).unwrap();
-    }
+    let said = change_plan(&state, &cookie, "starter", &[("emails", "-1")]).await;
+    assert!(said.contains("err="), "{said}");
+    assert_eq!(state.live().plan("starter").unwrap().email_allowance(), 7000);
 }
 
 #[tokio::test]
@@ -2277,7 +2322,7 @@ async fn a_subscriber_can_be_found_and_known() {
     for (tab, needles) in [
         ("", vec!["$41", "Prefers email &lt;b&gt;", "agency, press", "92%", "trial ends"]),
         ("/usage", vec!["Against the plan", "Emails this month is 92% used."]),
-        ("/payments", vec!["$20.50", "$1.50 tax", "https://pay.example/i", "dashboard.stripe.com/invoices/"]),
+        ("/payments", vec!["$20.50", "$1.50 tax", "Stripe’s invoice", "/pdf", "dashboard.stripe.com/invoices/"]),
         ("/history", vec!["Signed in", "Paid", "Note", "Grace Hopper"]),
         ("/manage", vec!["More time", "Delete the account"]),
     ] {
@@ -2668,15 +2713,12 @@ async fn a_customers_site_is_built_in_steps_and_can_be_given_up() {
 async fn the_backups_of_a_plan_are_set_with_the_plan() {
     let (state, _dir) = platform().await;
     let cookie = as_operator(&state, StaffRole::Owner).await;
-    let (_, page) = get(&state, "/owner/plans", Some(&cookie)).await;
-    assert!(page.contains(r#"name="hours.starter""#) && page.contains(r#"name="kept.business""#));
-    send(&state, "POST", "/owner/plans", Some(&cookie), Some("hours.starter=6&kept.starter=30")).await;
+    change_plan(&state, &cookie, "starter", &[("hours", "6"), ("kept", "30")]).await;
     let plan = state.live().plan("starter").unwrap();
     assert_eq!((plan.backup_every(), plan.backups_to_keep()), (6, 30));
     let business = state.live().plan("business").unwrap();
     assert_eq!((business.backup_every(), business.backups_to_keep()), (12, 20), "the others keep theirs");
-    let (_, headers, _) = send(&state, "POST", "/owner/plans", Some(&cookie), Some("kept.starter=0")).await;
-    assert!(flash(&headers).contains("err="));
+    assert!(change_plan(&state, &cookie, "starter", &[("kept", "0")]).await.contains("err="));
 }
 
 /// A build from another machine is kept, and goes to the sites in stages.
@@ -2754,13 +2796,12 @@ async fn a_build_is_received_and_brought_to_the_sites_in_stages() {
 async fn memory_and_processor_are_set_with_the_plan() {
     let (state, _dir) = platform().await;
     let cookie = as_operator(&state, StaffRole::Owner).await;
-    let (_, page) = get(&state, "/owner/plans", Some(&cookie)).await;
-    assert!(page.contains(r#"name="memory.starter""#) && page.contains("Not enforced on this server"));
-    send(&state, "POST", "/owner/plans", Some(&cookie), Some("memory.starter=512&cpu.starter=0")).await;
+    let (_, page) = get(&state, "/owner/plans/starter", Some(&cookie)).await;
+    assert!(page.contains("Not enforced on this server"));
+    change_plan(&state, &cookie, "starter", &[("memory", "512"), ("cpu", "0")]).await;
     assert_eq!(state.live().plan("starter").unwrap().share(), (Some(512), None));
     assert_eq!(state.live().plan("business").unwrap().share(), (Some(3072), Some(200)));
-    let (_, headers, _) = send(&state, "POST", "/owner/plans", Some(&cookie), Some("memory.starter=64")).await;
-    assert!(flash(&headers).contains("256"));
+    assert!(change_plan(&state, &cookie, "starter", &[("memory", "64")]).await.contains("256"));
     assert_eq!(pro_core::plans::internal_plan().share(), (None, None), "the owner's own have no limit");
 }
 

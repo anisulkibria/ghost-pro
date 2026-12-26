@@ -154,6 +154,7 @@ pub async fn measure(state: &AppState, tenant: &Tenant) -> Result<i64> {
                 &pro_core::plans::bytes_display(used),
                 &pro_core::plans::bytes_display(max),
                 level == 100,
+                &crate::overuse::offer(&state.live(), tenant, pro_core::extras::Kind::Storage),
                 &state.url(&format!("/dashboard/sites/{}", tenant.id)),
             ))
             .await;

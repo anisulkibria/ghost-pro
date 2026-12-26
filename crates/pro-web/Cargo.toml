@@ -28,6 +28,12 @@ form_urlencoded = { workspace = true }
 percent-encoding = { workspace = true }
 reqwest = { workspace = true }
 http-body = { workspace = true }
+# Invoices and receipts as PDF (invoice_pdf.rs): writing, font subsetting and
+# glyph metrics, and stream compression.
+pdf-writer = "0.15"
+subsetter = "0.2"
+ttf-parser = "0.25"
+flate2 = "1"
 
 [dev-dependencies]
 hmac = { workspace = true }

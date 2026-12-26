@@ -28,6 +28,10 @@ pub struct Payment {
     pub invoice_number: Option<String>,
     pub invoice_url: Option<String>,
     pub paid_at: String,
+    /// Our own, counting up. 0 on ones from before there were any.
+    pub number: i64,
+    /// Who it was made out to at the time, as JSON.
+    pub billed_to: Option<String>,
 }
 
 impl Payment {
@@ -56,7 +60,7 @@ pub struct New {
 }
 
 const COLS: &str = "id, account_id, tenant_id, provider, provider_payment_id, provider_subscription_id, kind, status, \
-                    amount, tax, discount, currency, invoice_number, invoice_url, paid_at";
+                    amount, tax, discount, currency, invoice_number, invoice_url, paid_at, number, billed_to";
 
 fn map(r: &AnyRow) -> Payment {
     Payment {
@@ -75,6 +79,8 @@ fn map(r: &AnyRow) -> Payment {
         invoice_number: r.get("invoice_number"),
         invoice_url: r.get("invoice_url"),
         paid_at: r.get("paid_at"),
+        number: r.get("number"),
+        billed_to: r.get("billed_to"),
     }
 }
 
@@ -114,8 +120,17 @@ pub async fn record(pool: &Db, provider: &str, account_id: &str, tenant_id: Opti
         .db_err()?;
         return Ok(());
     }
+    let billed_to: Option<String> = sqlx::query_scalar("SELECT billing_details FROM accounts WHERE id = ?")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .db_err()?
+        .flatten();
+    // The number is taken in the statement itself, so two at once do not
+    // read the same last one.
     let done = sqlx::query(&format!(
-        "INSERT INTO payments ({COLS}, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO payments ({COLS}, created_at) \
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(number), 0) + 1, ?, ? FROM payments"
     ))
     .bind(ids::object_id())
     .bind(account_id)
@@ -132,6 +147,7 @@ pub async fn record(pool: &Db, provider: &str, account_id: &str, tenant_id: Opti
     .bind(&new.invoice_number)
     .bind(&new.invoice_url)
     .bind(&new.paid_at)
+    .bind(billed_to)
     .bind(now_iso())
     .execute(pool)
     .await;
@@ -145,6 +161,26 @@ pub async fn record(pool: &Db, provider: &str, account_id: &str, tenant_id: Opti
 pub async fn for_account(pool: &Db, account_id: &str) -> Result<Vec<Payment>> {
     let rows = sqlx::query(&format!("SELECT {COLS} FROM payments WHERE account_id = ? ORDER BY paid_at DESC, id DESC"))
         .bind(account_id)
+        .fetch_all(pool)
+        .await
+        .db_err()?;
+    Ok(rows.iter().map(map).collect())
+}
+
+pub async fn get(pool: &Db, id: &str) -> Result<Payment> {
+    let row = sqlx::query(&format!("SELECT {COLS} FROM payments WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .db_err()?
+        .ok_or_else(|| pro_core::ProError::NotFound("No such payment.".into()))?;
+    Ok(map(&row))
+}
+
+/// Everybody's, from one moment on.
+pub async fn since(pool: &Db, from: &str) -> Result<Vec<Payment>> {
+    let rows = sqlx::query(&format!("SELECT {COLS} FROM payments WHERE paid_at >= ? ORDER BY paid_at DESC, id DESC"))
+        .bind(from)
         .fetch_all(pool)
         .await
         .db_err()?;
@@ -195,6 +231,9 @@ mod tests {
         record(&pool, "stripe", &a.id, None, &New { amount: 900, ..refund }).await.unwrap();
         let rows = for_account(&pool, &a.id).await.unwrap();
         assert_eq!(rows.len(), 2);
+        let mut numbers: Vec<i64> = rows.iter().map(|p| p.number).collect();
+        numbers.sort();
+        assert_eq!(numbers, [1, 2]);
         assert_eq!(net(&rows)["USD"], 1000);
         assert_eq!(totals(&pool).await.unwrap()[&a.id]["USD"], 1000);
     }

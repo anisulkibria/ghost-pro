@@ -94,7 +94,7 @@ pub async fn bulk_table(state: &AppState, sites: &[&Tenant], can_write: bool, ba
         let kind = match (own, t.purpose) {
             (true, Some(p)) => esc(p.label()),
             (true, None) => String::new(),
-            _ => format!("{}{}", esc(&state.live().plan(&t.plan_slug).map(|p| p.name).unwrap_or_else(|| t.plan_slug.clone())), match t.billing_mode {
+            _ => format!("{}{}", esc(&state.live().plan_for(t).map(|p| p.name).unwrap_or_else(|| t.plan_slug.clone())), match t.billing_mode {
                 pro_core::BillingMode::Complimentary => r#"<span class="sub">Free of charge</span>"#,
                 _ => "",
             }),
@@ -319,7 +319,7 @@ pub async fn new_form(State(state): State<AppState>, headers: HeaderMap, Query(q
             s6 = view::section("Options"),
             title = view::field("title", "Site name", "text", "", None, true),
             slug = view::field_full("slug", "Address", "text", "", None,
-                r#" required pattern="[a-z0-9-]+" maxlength="63" autocapitalize="none" spellcheck="false""#),
+                r#" required pattern="[a-z0-9\-]+" maxlength="63" autocapitalize="none" spellcheck="false""#),
             zone = esc(&zone),
             demo_note = demo_zone.as_ref().map(|z| format!(", or <code>name.{}</code> for a theme demo", esc(z))).unwrap_or_default(),
             copy = if copies.is_empty() { String::new() } else { format!(

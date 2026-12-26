@@ -28,7 +28,10 @@ pub async fn part(state: &AppState, here: &Here) -> Result<String> {
     let can = here.can(StaffRole::Admin);
     let mut out = crate::restores::progress(state, here, &format!("{base}/staging")).await?;
     let Some(copy) = pro_db::tenants::staging_of(&state.db, &t.id).await? else {
-        out.push_str(&if t.is_demo() {
+        let has = here.is_owner_side() || state.live().plan_for(t).is_none_or(|p| p.staging);
+        out.push_str(&if !has {
+            view::empty("Not in your plan", "A staging copy, to try changes on before they are live, comes with a larger plan.", Some(("See the plans", "/dashboard/billing#plans")))
+        } else if t.is_demo() {
             view::empty("A demo needs no staging copy", "It goes back to its clean copy every day.", None)
         } else if t.status != TenantStatus::Active {
             view::empty("Not right now", "This site has to be up before a copy of it can be made.", None)
@@ -142,6 +145,9 @@ async fn create(state: &AppState, here: &Here) -> Result<()> {
     let t = &here.tenant;
     if t.is_demo() {
         return Err(ProError::BadRequest("A demo has a clean copy of its own.".into()));
+    }
+    if !here.is_owner_side() && !state.live().plan_for(t).is_none_or(|p| p.staging) {
+        return Err(ProError::PlanLimit { message: "A staging copy comes with a larger plan.".into(), upgrade_url: Some("/dashboard/billing".into()) });
     }
     if pro_db::tenants::staging_of(&state.db, &t.id).await?.is_some() {
         return Err(ProError::Conflict("This site has a staging copy already.".into()));

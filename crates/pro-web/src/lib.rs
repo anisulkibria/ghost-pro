@@ -45,17 +45,23 @@ pub mod dns_providers;
 pub mod domains;
 pub mod health;
 pub mod here;
+mod invoice_pdf;
+pub mod invoices;
 pub mod logs;
 pub mod offsite;
 pub mod metering;
 pub mod own;
 pub mod owner_site;
+pub mod overuse;
+pub mod plans_screen;
 pub mod public;
 pub mod reply;
 pub mod resources;
 pub mod restores;
+pub mod revenue;
 pub mod rules;
 pub mod search;
+pub mod selling;
 pub mod site;
 pub mod site_themes;
 pub mod sleep;
@@ -290,7 +296,30 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/customers/{id}/time", post(subscribers::give_time))
         .route("/owner/customers/{id}/close", post(subscribers::close))
         .route("/owner/customers/{id}/keep", post(subscribers::keep))
-        .route("/owner/plans", get(console::plans_page).post(console::save_plans))
+        .route("/owner/revenue", get(revenue::page))
+        .route("/owner/revenue/payments.csv", get(revenue::csv))
+        .route("/owner/payments/{id}/pdf", get(invoices::pdf))
+        .route("/owner/payments/{id}/invoice", get(invoices::theirs))
+        .route("/owner/plans", get(plans_screen::list).post(plans_screen::add))
+        .route("/owner/plans/new", get(plans_screen::edit))
+        .route("/owner/plans/extras", get(plans_screen::extras).post(plans_screen::save_extra))
+        .route("/owner/plans/coupons", get(plans_screen::coupon_list).post(plans_screen::add_coupon))
+        .route("/owner/plans/coupons/{id}/{what}", post(plans_screen::switch_coupon))
+        .route("/owner/plans/webhooks", get(plans_screen::webhooks))
+        .route("/owner/plans/{slug}", get(plans_screen::edit).post(plans_screen::save))
+        .route("/owner/plans/{slug}/{what}", post(plans_screen::act))
+        .route("/owner/sites/{id}/extras", post(selling::owner_give))
+        .route("/owner/sites/{id}/extras/{extra}/remove", post(selling::owner_take))
+        .route("/owner/customers/{id}/themes", post(site_themes::give))
+        .route("/owner/customers/{id}/themes/{right}/remove", post(site_themes::take))
+        .route("/dashboard/billing/extras", post(selling::buy_extra))
+        .route("/dashboard/billing/extras/{id}/cancel", post(selling::cancel_extra))
+        .route("/dashboard/billing/details", post(invoices::save_details))
+        .route("/dashboard/billing/payments/{id}/pdf", get(invoices::pdf))
+        .route("/dashboard/billing/payments/{id}/invoice", get(invoices::theirs))
+        .route("/dashboard/themes/find", post(site_themes::find))
+        .route("/checkout/paddle", get(selling::paddle_page))
+        .route("/checkout/paddle.js", get(selling::paddle_script))
         .route("/owner/settings", get(console::settings).post(console::save_settings))
         .route("/owner/settings/backups/check", post(offsite::check))
         .route("/owner/settings/backups/platform", post(offsite::platform_now))
@@ -667,6 +696,9 @@ async fn tenant_answer(
         s.slowest_ms = s.slowest_ms.max(ms);
     });
     let mut response = response.map(|body| state.metering.counted(&tenant.id, body, true));
+    if tenant.slowed_at.is_some() {
+        response = response.map(|body| state.tools.slow.body(&tenant.id, body, state.live().slow_speed()));
+    }
     if tenant.noindex {
         // Every kind of answer, images included: a page can keep itself out
         // of a search engine with a tag, a picture cannot.

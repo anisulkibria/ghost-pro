@@ -87,6 +87,47 @@ pub struct SubscriptionState {
     pub tenant_id: Option<String>,
     /// Provider revision for full subscription snapshots.
     pub provider_version: Option<String>,
+    /// What it costs every `interval`, in the smallest unit, before tax.
+    pub amount: Option<i64>,
+    pub currency: Option<String>,
+    /// `month` or `year`.
+    pub interval: Option<String>,
+    /// The coupon it was bought with, as passed through checkout.
+    pub coupon: Option<String>,
+}
+
+/// `month` or `year`, whatever the provider calls it.
+fn every(value: &serde_json::Value) -> Option<String> {
+    let v = value.as_str()?.to_ascii_lowercase();
+    if v.starts_with("year") || v == "annually" {
+        Some("year".into())
+    } else if v.starts_with("month") {
+        Some("month".into())
+    } else {
+        None
+    }
+}
+
+/// A coupon as a provider is asked to make it.
+#[derive(Debug, Clone, Default)]
+pub struct Discount {
+    pub name: String,
+    pub percent: Option<i64>,
+    /// In the smallest unit, when it is not a percentage.
+    pub amount: i64,
+    pub currency: String,
+    /// Payments it counts for; `None` is all of them.
+    pub payments: Option<i64>,
+    pub max_uses: Option<i64>,
+    pub ends_at: Option<String>,
+}
+
+/// Something bought once, such as a theme.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Order {
+    pub id: String,
+    pub product: String,
+    pub email: String,
 }
 
 /// Money that moved, as a provider reported it.
@@ -139,6 +180,10 @@ pub struct CheckoutRequest<'a> {
     /// Trial days, if the plan grants them and the platform is not demanding
     /// payment up front.
     pub trial_days: i64,
+    /// A coupon: its code, and what it is called at this provider.
+    pub coupon: Option<(&'a str, &'a str)>,
+    /// Our own page that opens a checkout, for a provider that has none.
+    pub pay_page: &'a str,
 }
 
 /// One payment provider.
@@ -197,7 +242,25 @@ pub trait Provider: Send + Sync {
         _subscription: &pro_core::Subscription,
         _plan: &pro_core::Plan,
     ) -> Result<()> {
-        Err(ProError::BadRequest("This provider does not support changing plans in place.".into()))
+        Err(ProError::BadRequest(
+            "The plan of this subscription is changed where you pay for it: use the link in your receipt.".into(),
+        ))
+    }
+
+    /// Make a coupon there, and return what it is called.
+    async fn make_discount(&self, _discount: &Discount) -> Result<String> {
+        Err(ProError::BadRequest("Coupons cannot be made at this provider from here.".into()))
+    }
+
+    /// The provider's own invoice for a payment, when it has to be asked for.
+    async fn invoice_url(&self, _payment_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Whether this provider sells to the customer itself and passes the money
+    /// on. The invoice that counts for tax is then the provider's.
+    fn is_seller(&self) -> bool {
+        true
     }
 
     /// End this subscription.
@@ -259,43 +322,51 @@ pub fn active(settings: &Effective) -> Option<Box<dyn Provider>> {
 /// after new signups move to Paddle, and dropping those would mean missing
 /// renewals and cancellations for every existing customer.
 pub fn build(name: &str, settings: &Effective) -> Option<Box<dyn Provider>> {
+    let config = settings.config();
+    let stand_in = config.billing.test_api.as_deref().filter(|_| config.host_is_local()).map(|base| format!("{}/{name}", base.trim_end_matches('/')));
     match name {
         "stripe" => {
             let cfg = settings.stripe();
-            cfg.secret_key.map(|key| {
-                Box::new(stripe::Stripe::new(key, cfg.webhook_secret)) as Box<dyn Provider>
-            })
+            let mut p = stripe::Stripe::new(cfg.secret_key?, cfg.webhook_secret);
+            p.api = stand_in.unwrap_or(p.api);
+            Some(Box::new(p))
         }
         "paddle" => {
             let cfg = settings.paddle();
-            cfg.api_key.map(|key| {
-                Box::new(paddle::Paddle::new(key, cfg.webhook_secret, cfg.sandbox))
-                    as Box<dyn Provider>
-            })
+            let mut p = paddle::Paddle::new(cfg.api_key?, cfg.webhook_secret, cfg.sandbox);
+            p.api = stand_in.unwrap_or(p.api);
+            Some(Box::new(p))
         }
         "polar" => {
             let cfg = settings.polar();
-            Some(Box::new(polar::Polar::new(
+            let mut p = polar::Polar::new(
                 cfg.access_token.filter(|v| !v.trim().is_empty())?,
                 cfg.webhook_secret.filter(|v| !v.trim().is_empty())?,
                 cfg.sandbox,
-            )) as Box<dyn Provider>)
+            );
+            p.api = stand_in.unwrap_or(p.api);
+            Some(Box::new(p))
         }
         // The ping token is required, not optional: Gumroad signs nothing, so
         // a Gumroad built without one would refuse every ping it received.
         // Refusing to build is the visible version of the same outcome.
         "gumroad" => {
             let cfg = settings.gumroad();
-            match (cfg.access_token, cfg.ping_token) {
-                (Some(token), Some(ping)) => {
-                    Some(Box::new(gumroad::Gumroad::new(token, cfg.subdomain, Some(ping)))
-                        as Box<dyn Provider>)
-                }
-                _ => None,
-            }
+            Some(Box::new(gumroad::Gumroad::new(cfg.access_token?, cfg.subdomain, Some(cfg.ping_token?))))
         }
         _ => None,
     }
+}
+
+/// The Polar organisation the themes are sold from, when one is known.
+pub fn theme_shop(settings: &Effective) -> Option<polar::Polar> {
+    let (token, sandbox) = settings.theme_shop()?;
+    let mut p = polar::Polar::new(token, String::new(), sandbox);
+    let config = settings.config();
+    if let Some(base) = config.billing.test_api.as_deref().filter(|_| config.host_is_local()) {
+        p.api = format!("{}/polar", base.trim_end_matches('/'));
+    }
+    Some(p)
 }
 
 /// Map a provider's status onto the six this platform stores.

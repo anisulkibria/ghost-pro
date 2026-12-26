@@ -6,6 +6,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use chrono::Utc;
+use pro_core::extras::Kind;
 use pro_core::plans::{bytes_display, Plan};
 use pro_core::{Result, Tenant, TenantStatus};
 use pro_db::metrics::{self, Site};
@@ -33,14 +34,23 @@ impl Limit {
     }
 }
 
-pub fn limits(t: &Tenant, plan: Option<&Plan>, last: Option<&Sample>) -> Vec<Limit> {
+/// `traffic` is what the hourly look at the allowances found, see `overuse`.
+pub fn limits(t: &Tenant, plan: Option<&Plan>, last: Option<&Sample>, traffic: i64) -> Vec<Limit> {
     let Some(plan) = plan else { return Vec::new() };
     let of = |f: fn(&Sample) -> i64| last.map(f).unwrap_or(0);
-    vec![
+    let mut out = vec![
         Limit { name: "Storage", used: t.storage_bytes, max: plan.max_storage_bytes, show: bytes_display },
         Limit { name: "Members", used: of(|s| s.members), max: plan.max_members, show: view::number },
         Limit { name: "Emails this month", used: of(|s| s.emails_sent), max: plan.email_limit(), show: view::number },
-    ]
+    ];
+    if plan.max_traffic_bytes.is_some() {
+        out.push(Limit { name: "Traffic this month", used: traffic, max: plan.max_traffic_bytes, show: bytes_display });
+    }
+    out
+}
+
+pub fn traffic_of(all: &[pro_db::overuse::Overuse]) -> i64 {
+    all.iter().find(|o| o.what == "traffic").map(|o| o.used).unwrap_or(0)
 }
 
 /// The limit a site is closest to, when it is close to any.
@@ -59,7 +69,7 @@ pub async fn body(state: &AppState, tenants: &[Tenant], range: Range, base: &str
     for t in &there {
         let last = pro_db::usage::latest(&state.db, &t.id).await?;
         let plan = live.plan_for(t);
-        let limits = limits(t, plan.as_ref(), last.as_ref());
+        let limits = limits(t, plan.as_ref(), last.as_ref(), traffic_of(&pro_db::overuse::for_tenant(&state.db, &t.id).await?));
         let near = closest(&limits).filter(|(p, _)| *p >= 80.0);
         out.push_str(&format!(
             r#"<div class="card padded site-use"><h2 class="site-name"><a href="{sites_at}/{id}/resources">{name}</a></h2><p class="sub">{plan}{measured}</p><div class="tiles c3">{meters}</div>{near}</div>"#,
@@ -69,8 +79,12 @@ pub async fn body(state: &AppState, tenants: &[Tenant], range: Range, base: &str
             measured = esc(&last.as_ref().map(|l| format!(", measured {}", view::when(Some(&l.sampled_at)))).unwrap_or_else(|| ", not measured yet".into())),
             meters = limits.iter().map(|l| view::meter(l.name, l.used, l.max, l.show)).collect::<String>(),
             near = match near {
-                Some((p, what)) if p >= 100.0 => view::banner(view::BannerKind::Error, &format!("{} is used up.", esc(what))),
-                Some((p, what)) => view::banner(view::BannerKind::Warn, &format!("{} is {p:.0}% used.", esc(what))),
+                Some((p, what)) => {
+                    let kind = match what { "Storage" => Some(Kind::Storage), "Members" => None, w if w.starts_with("Traffic") => Some(Kind::Traffic), _ => Some(Kind::Emails) };
+                    let more = kind.map(|k| crate::overuse::offer(&live, t, k)).unwrap_or_default();
+                    let said = if p >= 100.0 { format!("{what} is used up.") } else { format!("{what} is {p:.0}% used.") };
+                    view::banner(if p >= 100.0 { view::BannerKind::Error } else { view::BannerKind::Warn }, &esc(format!("{said} {more}").trim_end()))
+                }
                 None => String::new(),
             },
         ));

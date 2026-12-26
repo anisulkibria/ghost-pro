@@ -407,6 +407,10 @@ pub struct BillingConfig {
     pub polar: PolarConfig,
     #[serde(default)]
     pub gumroad: GumroadConfig,
+    /// Where a stand-in for the providers' APIs answers, for trying payments
+    /// out without a provider. Only read on a platform at a local address.
+    #[serde(default)]
+    pub test_api: Option<String>,
 }
 
 impl Default for BillingConfig {
@@ -419,6 +423,7 @@ impl Default for BillingConfig {
             paddle: PaddleConfig::default(),
             polar: PolarConfig::default(),
             gumroad: GumroadConfig::default(),
+            test_api: None,
         }
     }
 }

@@ -251,11 +251,13 @@ async fn new_site_form_inner(
         .or_else(|| plans.first().cloned())
         .ok_or_else(|| ProError::Config("no plan to select".into()))?;
 
-    let plan_options: String = plans
+    let coupons = crate::selling::has_coupons(state).await?;
+    let further = crate::selling::further_site(state, &account).await?;
+    let mut plan_options: String = plans
         .iter()
         .map(|p| {
             format!(
-                r#"<option value="{}"{}>{} — {} / {}</option>"#,
+                r#"<option value="{}"{}>{}, {} / {}</option>"#,
                 view::attr(&p.slug),
                 view::flag("selected", p.slug == chosen.slug),
                 esc(&p.name),
@@ -264,6 +266,9 @@ async fn new_site_form_inner(
             )
         })
         .collect();
+
+    // First in the list: it is the cheaper way to the same thing.
+    plan_options.insert_str(0, &further.iter().map(|(e, p)| format!(r#"<option value="{}{}">{} (your {} plan), {}</option>"#, pro_core::extras::PREFIX, view::attr(&e.slug), esc(&e.name), esc(&p.name), esc(&e.price_text()))).collect::<String>());
 
     let start = crate::building::start_part(state, &account, query).await?;
     let suggested = pro_core::ids::slugify(&account.name);
@@ -315,7 +320,7 @@ continue. The site stays closed to the public until the payment for
 <p class="hint" style="margin-top:-10px;margin-bottom:16px">Your address will be
 <code>{suggested_host}</code>. Lowercase letters, numbers and hyphens; you can add your own
 domain afterwards.</p>
-{plan}
+{plan}{coupon}
 {people}
 {note}
 <button class="btn block" type="submit">{rocket} {action}</button></div></form>
@@ -330,10 +335,11 @@ password — it signs you in to the publication's admin.</p>"#,
                 "text",
                 &suggested,
                 None,
-                r#" required pattern="[a-z0-9-]+" maxlength="63" autocapitalize="none" spellcheck="false""#,
+                r#" required pattern="[a-z0-9\-]+" maxlength="63" autocapitalize="none" spellcheck="false""#,
             ),
             suggested_host = esc(&format!("{suggested}.{zone}")),
             plan = view::select("plan", "Plan", &plan_options, None, false),
+            coupon = if payment_first && coupons { crate::selling::coupon_field(query.get("coupon").map(String::as_str).unwrap_or("")) } else { String::new() },
             rocket = view::svg("rocket"),
         )
     };
@@ -375,8 +381,13 @@ async fn create_site_inner(
         ));
     }
 
-    let plan = live.plan(&form.get("plan"))
-        .ok_or_else(|| ProError::BadRequest("Choose a plan.".into()))?;
+    // A plan, or one more site at its own price.
+    let asked = form.get("plan");
+    let (plan, sold_as) = match asked.strip_prefix(pro_core::extras::PREFIX) {
+        Some(extra) => crate::selling::further_site(state, &account).await?.into_iter().find(|(e, _)| e.slug == extra).map(|(e, p)| (p, Some(e))),
+        None => live.plans().into_iter().find(|p| p.slug == asked).map(|p| (p, None)),
+    }
+    .ok_or_else(|| ProError::BadRequest("Choose a plan.".into()))?;
 
     let title = form.get("title");
     let title = title.as_str();
@@ -404,7 +415,7 @@ async fn create_site_inner(
     let payment_first = live.require_payment_up_front() && live.billing_provider() != "none";
     let provider = if payment_first {
         let provider = pro_billing::require(&live)?;
-        if !plan.is_purchasable(provider.name()) {
+        if sold_as.is_none() && !plan.is_purchasable(provider.name()) {
             return Err(ProError::BadRequest("That plan is not available for checkout.".into()));
         }
         Some(provider)
@@ -450,6 +461,15 @@ async fn create_site_inner(
         }
     };
 
+    let tenant = match &sold_as {
+        Some(e) => {
+            pro_db::tenants::set_sold_as(&state.db, &tenant.id, Some(&e.slug)).await?;
+            pro_db::tenants::get(&state.db, &tenant.id).await?
+        }
+        None => tenant,
+    };
+    let coupon = form.get("coupon");
+
     // The edge caches hostname lookups, and this tenant's subdomain is new.
     state.tell(crate::state::News::Hosts);
     state.tell(crate::state::News::Certs);
@@ -468,10 +488,10 @@ async fn create_site_inner(
     // the checkout, rather than getting a working site and a bill later.
     if let (Some(provider), true) = (&provider, in_steps) {
         // It is closed once it is built, unless the payment is quicker.
-        return to_checkout(state, provider.as_ref(), &account, &plan, &tenant, "site creation").await;
+        return to_checkout(state, provider.as_ref(), &account, &plan, &tenant, "site creation", &coupon).await;
     }
     if let Some(provider) = provider {
-        return start_paid_site(state, provider, &account, &plan, &tenant).await;
+        return start_paid_site(state, provider, &account, &plan, &tenant, &coupon).await;
     }
 
     // A trial subscription so the plan's periodic limits have a start date and
@@ -541,13 +561,14 @@ async fn start_paid_site(
     account: &Account,
     plan: &pro_core::Plan,
     tenant: &Tenant,
+    coupon: &str,
 ) -> Result<Response> {
     crate::agent::suspend_site(state, tenant,
         pro_core::suspension::AWAITING_PAYMENT,
     )
     .await?;
 
-    to_checkout(state, provider.as_ref(), account, plan, tenant, "site creation").await
+    to_checkout(state, provider.as_ref(), account, plan, tenant, "site creation", coupon).await
 }
 
 /// Hand the customer to the provider's checkout for this site's own plan.
@@ -562,27 +583,23 @@ async fn to_checkout(
     plan: &pro_core::Plan,
     tenant: &Tenant,
     reason: &'static str,
+    coupon: &str,
 ) -> Result<Response> {
     let here = format!("/dashboard/sites/{}", tenant.id);
-    let success = state.url(&format!(
-        "{here}?ok={}",
-        view::urlencode("Thank you — your site opens as soon as the payment is confirmed.")
-    ));
-    let cancel = state.url(&here);
+    let done = format!("{here}?ok={}", view::urlencode(if tenant.status == TenantStatus::Active { "Thank you. Your subscription appears here as soon as the payment is confirmed." } else { "Thank you. Your site opens as soon as the payment is confirmed." }));
 
-    let checkout = provider
-        .create_checkout(pro_billing::CheckoutRequest {
-            account_id: &account.id,
-            account_email: &account.email,
-            tenant_id: Some(&tenant.id),
-            plan,
-            success_url: &success,
-            cancel_url: &cancel,
-            // No trial. Demanding payment before the site opens is the whole
-            // of what this setting means, and a trial is the opposite of it.
-            trial_days: 0,
-        })
-        .await;
+    let checkout = crate::selling::checkout(state, provider, crate::selling::Start {
+        account,
+        tenant,
+        plan,
+        coupon,
+        // None for one that waits for its payment, and what is left of it for
+        // one that is on it.
+        trial_days: if tenant.status == TenantStatus::Active { crate::selling::trial_left(state, tenant, plan).await? } else { 0 },
+        done: &done,
+        back: &here,
+    })
+    .await;
 
     pro_db::audit::record(
         &state.db,
@@ -600,7 +617,9 @@ async fn to_checkout(
     .await;
 
     match checkout {
-        Ok(checkout) => Ok(reply::redirect(&checkout.url)),
+        Ok(checkout) => Ok(reply::leave(&checkout.url)),
+        // About the coupon, say: the customer can put that right.
+        Err(e) if e.status() == 400 => Ok(redirect_with(&here, Flash::err(e.public_message()))),
         // Recoverable, not fatal. The site exists and is closed, so the
         // customer is shown it with the banner that offers the payment again.
         // Failing the request outright would leave them a site they could
@@ -627,13 +646,14 @@ pub async fn pay_site(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: String,
 ) -> Response {
     let chrome = state.chrome(&headers);
     let back = format!("/dashboard/sites/{id}");
-    reply::or_redirect(&back, &chrome, pay_site_inner(&state, &headers, &id).await)
+    reply::or_redirect(&back, &chrome, pay_site_inner(&state, &headers, &id, Fields::parse(&body).get("coupon")).await)
 }
 
-async fn pay_site_inner(state: &AppState, headers: &HeaderMap, id: &str) -> Result<Response> {
+async fn pay_site_inner(state: &AppState, headers: &HeaderMap, id: &str, coupon: String) -> Result<Response> {
     auth::require_same_origin(headers, &state.config.host())?;
     let account = auth::account(state, headers).await?;
     let tenant = auth::owned_tenant(state, &account, id).await?;
@@ -660,7 +680,7 @@ async fn pay_site_inner(state: &AppState, headers: &HeaderMap, id: &str) -> Resu
                 ProError::Unavailable("Polar is unavailable. Contact support for help with billing.".into())
             })?;
             if let Some(url) = billing.management_url(&subscription).await? {
-                return Ok(reply::redirect(&url));
+                return Ok(reply::leave(&url));
             }
         } else if provider.name() == "polar" {
             return Err(ProError::Conflict(
@@ -668,11 +688,13 @@ async fn pay_site_inner(state: &AppState, headers: &HeaderMap, id: &str) -> Resu
             ));
         }
     }
+    // What is sold now; one that is no longer sold can still be paid for.
     let plan = live
         .plan(&tenant.plan_slug)
+        .or_else(|| live.plan_at(&tenant.plan_slug, tenant.plan_version))
         .ok_or_else(|| ProError::Config(format!("plan {:?} is gone", tenant.plan_slug)))?;
 
-    to_checkout(state, provider.as_ref(), &account, &plan, &tenant, "resumed").await
+    to_checkout(state, provider.as_ref(), &account, &plan, &tenant, "resumed", &coupon).await
 }
 
 // ---------------------------------------------------------------------------
@@ -841,6 +863,7 @@ async fn site_inner(
 
     // ---- usage ------------------------------------------------------------
     if part == Part::Overview {
+    body.push_str(&crate::overuse::banners(state, &tenant).await?);
     let members = usage.as_ref().map(|u| u.members).unwrap_or(0);
     let posts = usage.as_ref().map(|u| u.posts).unwrap_or(0);
     body.push_str(&view::section("This month"));
@@ -859,6 +882,9 @@ async fn site_inner(
         plan.max_emails_per_period,
         view::number,
     ));
+    if plan.max_traffic_bytes.is_some() {
+        body.push_str(&view::meter("Traffic", crate::usage::traffic_of(&pro_db::overuse::for_tenant(&state.db, &tenant.id).await?), plan.max_traffic_bytes, pro_core::plans::bytes_display));
+    }
     body.push_str("</div>");
     body.push_str(&match &usage {
         Some(u) => format!(
@@ -889,9 +915,8 @@ creating a site.</p>"#
         &if tenant.billing_mode == pro_core::BillingMode::Complimentary {
             crate::dashboard::free_of_charge(&tenant)
         } else { format!(
-            "{price} / {interval} · {sub}",
-            price = esc(&plan.price_display()),
-            interval = esc(&plan.interval),
+            "{price}, {sub}",
+            price = esc(&what_it_costs(&live, &tenant, &plan, subscription.as_ref())),
             sub = esc(&match &subscription {
                 Some(s) if s.is_trialing() =>
                     format!("trial ends {}", view::when(s.trial_ends_at.as_deref())),
@@ -1147,6 +1172,15 @@ certificate is issued as soon as the records are visible.</p></div>"#,
 #[derive(Deserialize)]
 pub struct AddDomainForm {
     pub domain: String,
+}
+
+/// What a site costs: what the provider charges when it said so, or else the
+/// price it would be sold for.
+pub(crate) fn what_it_costs(live: &pro_core::Effective, tenant: &pro_core::Tenant, plan: &pro_core::Plan, sub: Option<&pro_core::Subscription>) -> String {
+    match sub.filter(|s| s.provider != "manual").and_then(|s| Some((s.amount?, s.currency.as_deref()?, s.billing_interval.as_deref()?))) {
+        Some((n, currency, every)) => format!("{} / {every}", crate::subscribers::amount(n, currency)),
+        None => crate::plans_screen::price_of(&crate::selling::as_sold(live, tenant, plan)),
+    }
 }
 
 /// What a site that was given to its customer costs them, and until when.

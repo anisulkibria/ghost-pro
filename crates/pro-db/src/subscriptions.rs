@@ -35,13 +35,17 @@ fn map(row: &AnyRow) -> Subscription {
         past_due_since: row.get("past_due_since"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
+        amount: row.get("amount"),
+        currency: row.get("currency"),
+        billing_interval: row.get("billing_interval"),
+        coupon: row.get("coupon"),
     }
 }
 
 const COLS: &str = "id, account_id, tenant_id, plan_slug, provider, provider_subscription_id, \
                     provider_customer_id, provider_version, status, current_period_start, current_period_end, \
                     trial_ends_at, cancel_at_period_end, canceled_at, past_due_since, \
-                    created_at, updated_at";
+                    created_at, updated_at, amount, currency, billing_interval, coupon";
 
 /// What a webhook or a checkout tells us about a subscription.
 ///
@@ -63,6 +67,11 @@ pub struct Upsert<'a> {
     pub trial_ends_at: Option<&'a str>,
     pub cancel_at_period_end: Option<bool>,
     pub canceled_at: Option<&'a str>,
+    /// What it costs every `billing_interval`.
+    pub amount: Option<i64>,
+    pub currency: Option<&'a str>,
+    pub billing_interval: Option<&'a str>,
+    pub coupon: Option<&'a str>,
 }
 
 /// Create or update a subscription, keyed by `(provider, subscription id)`.
@@ -126,6 +135,10 @@ pub async fn upsert_with_version(
                     cancel_at_period_end = COALESCE(?, cancel_at_period_end), \
                     canceled_at = CASE WHEN ? IS NOT NULL THEN ? ELSE COALESCE(?, canceled_at) END, \
                     past_due_since = ?, \
+                    amount = COALESCE(?, amount), \
+                    currency = COALESCE(?, currency), \
+                    billing_interval = COALESCE(?, billing_interval), \
+                    coupon = COALESCE(?, coupon), \
                     updated_at = ? \
                  WHERE id = ? AND (? IS NULL OR provider_version IS NULL OR provider_version <= ?)",
             )
@@ -142,6 +155,10 @@ pub async fn upsert_with_version(
             .bind(up.canceled_at)
             .bind(up.canceled_at)
             .bind(past_due_since)
+            .bind(up.amount)
+            .bind(up.currency)
+            .bind(up.billing_interval)
+            .bind(up.coupon)
             .bind(&now)
             .bind(&current.id)
             .bind(provider_version)
@@ -149,7 +166,9 @@ pub async fn upsert_with_version(
             .execute(pool)
             .await
             .db_err()?;
-            get(pool, &current.id).await
+            let after = get(pool, &current.id).await?;
+            crate::revenue::subscription_changed(pool, Some(&current), &after).await?;
+            Ok(after)
         }
         None => {
             let id = ids::object_id();
@@ -158,8 +177,9 @@ pub async fn upsert_with_version(
                 "INSERT INTO subscriptions (id, account_id, tenant_id, plan_slug, provider, \
                  provider_subscription_id, provider_customer_id, status, current_period_start, \
                  current_period_end, trial_ends_at, cancel_at_period_end, canceled_at, \
-                 past_due_since, created_at, updated_at, provider_version) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 past_due_since, created_at, updated_at, provider_version, amount, currency, \
+                 billing_interval, coupon) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&id)
             .bind(up.account_id)
@@ -178,10 +198,16 @@ pub async fn upsert_with_version(
             .bind(&now)
             .bind(&now)
             .bind(provider_version)
+            .bind(up.amount)
+            .bind(up.currency)
+            .bind(up.billing_interval)
+            .bind(up.coupon)
             .execute(pool)
             .await
             .db_err()?;
-            get(pool, &id).await
+            let after = get(pool, &id).await?;
+            crate::revenue::subscription_changed(pool, None, &after).await?;
+            Ok(after)
         }
     }
 }
@@ -244,6 +270,20 @@ pub async fn list_for_account(pool: &Db, account_id: &str) -> Result<Vec<Subscri
 pub async fn all(pool: &Db) -> Result<Vec<Subscription>> {
     let rows = sqlx::query(&format!("SELECT {COLS} FROM subscriptions ORDER BY created_at DESC")).fetch_all(pool).await.db_err()?;
     Ok(rows.iter().map(map).collect())
+}
+
+/// Note what one costs that is from before this was kept. Not a change in what
+/// comes in, so it is not written down as one.
+pub async fn set_price(pool: &Db, id: &str, amount: i64, currency: &str, interval: &str) -> Result<()> {
+    sqlx::query("UPDATE subscriptions SET amount = ?, currency = ?, billing_interval = ? WHERE id = ?")
+        .bind(amount)
+        .bind(currency)
+        .bind(interval)
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
+    Ok(())
 }
 
 /// Let a trial that this platform granted run until `until`, whether or not

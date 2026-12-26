@@ -16,7 +16,7 @@ use crate::{
 pub struct Polar {
     access_token: String,
     webhook_secret: String,
-    api: &'static str,
+    pub(crate) api: String,
 }
 
 impl Polar {
@@ -25,9 +25,9 @@ impl Polar {
             access_token,
             webhook_secret,
             api: if sandbox {
-                "https://sandbox-api.polar.sh/v1"
+                "https://sandbox-api.polar.sh/v1".into()
             } else {
-                "https://api.polar.sh/v1"
+                "https://api.polar.sh/v1".into()
             },
         }
     }
@@ -38,14 +38,13 @@ impl Polar {
         path: &str,
         body: Value,
     ) -> Result<T> {
-        let response = reqwest::Client::builder()
+        let request = |b: reqwest::RequestBuilder| if body.is_null() { b } else { b.json(&body) };
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(ProError::internal)?
-            .request(method, format!("{}{path}", self.api))
-            .bearer_auth(&self.access_token)
-            .json(&body)
+            .map_err(ProError::internal)?;
+        let response = request(client.request(method, format!("{}{path}", self.api)).bearer_auth(&self.access_token))
             .send()
             .await
             .map_err(|e| ProError::Unavailable(format!("Could not reach Polar: {e}")))?;
@@ -66,6 +65,47 @@ impl Polar {
     }
 }
 
+/// The name of a product as it is sold, without what it is.
+fn order_of(data: &Value) -> Option<crate::Order> {
+    Some(crate::Order {
+        id: words(&data["id"])?,
+        product: words(&data["product"]["name"])?,
+        email: words(&data["customer"]["email"]).unwrap_or_default().to_lowercase(),
+    })
+}
+
+impl Polar {
+    /// What somebody bought once, going by their email address, and did not
+    /// give back.
+    pub async fn orders_of(&self, email: &str) -> Result<Vec<crate::Order>> {
+        let q = percent_encoding::utf8_percent_encode(email, percent_encoding::NON_ALPHANUMERIC);
+        let people: Value = self.request(Method::GET, &format!("/customers/?email={q}&limit=10"), Value::Null).await?;
+        let mut out = Vec::new();
+        for id in people["items"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str()) {
+            let id = percent_encoding::utf8_percent_encode(id, PATH_ID);
+            let orders: Value = self.request(Method::GET, &format!("/orders/?customer_id={id}&limit=100"), Value::Null).await?;
+            out.extend(orders["items"].as_array().into_iter().flatten().filter(|o| {
+                o["subscription_id"].is_null() && o["paid"].as_bool() != Some(false) && cents(&o["refunded_amount"]) == 0
+            }).filter_map(order_of));
+        }
+        Ok(out)
+    }
+}
+
+/// A webhook about something bought once: the order, and whether the money
+/// went back. `None` for anything else.
+pub fn single_order(body: &Value) -> Option<(crate::Order, bool)> {
+    let back = match body["type"].as_str()? {
+        "order.paid" => false,
+        "order.refunded" => true,
+        _ => return None,
+    };
+    let data = &body["data"];
+    data["subscription_id"].is_null().then(|| order_of(data)).flatten().map(|o| (o, back))
+}
+
+const PATH_ID: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-');
+
 fn product_id(plan: &Plan) -> Result<&str> {
     plan.price_id("polar").ok_or_else(|| {
         ProError::Config(format!(
@@ -80,7 +120,6 @@ fn subscription_path(subscription: &Subscription) -> Result<String> {
         .provider_subscription_id
         .as_deref()
         .ok_or_else(|| ProError::BadRequest("This subscription has no Polar ID.".into()))?;
-    const PATH_ID: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-');
     let id = percent_encoding::utf8_percent_encode(id, PATH_ID);
     Ok(format!("/subscriptions/{id}"))
 }
@@ -114,9 +153,15 @@ impl Provider for Polar {
             "success_url": req.success_url,
             "return_url": req.cancel_url,
             "allow_trial": req.trial_days > 0,
+            // Codes are entered and checked in our own form.
+            "allow_discount_codes": false,
         });
         if let Some(tenant_id) = req.tenant_id {
             body["metadata"] = json!({ "tenant_id": tenant_id });
+        }
+        if let Some((code, id)) = req.coupon {
+            body["discount_id"] = json!(id);
+            body["metadata"]["coupon"] = json!(code);
         }
         if req.trial_days > 0 {
             body["trial_interval"] = json!("day");
@@ -207,6 +252,10 @@ impl Provider for Polar {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             provider_version,
+            amount: data["amount"].as_i64(),
+            currency: words(&data["currency"]),
+            interval: crate::every(&data["recurring_interval"]),
+            coupon: words(&data["metadata"]["coupon"]),
         }))
     }
 
@@ -268,6 +317,40 @@ impl Provider for Polar {
             )
             .await?;
         Ok(())
+    }
+
+    async fn make_discount(&self, d: &crate::Discount) -> Result<String> {
+        let mut body = json!({"name": d.name});
+        match d.percent {
+            Some(p) => { body["type"] = json!("percentage"); body["basis_points"] = json!(p * 100); }
+            None => { body["type"] = json!("fixed"); body["amount"] = json!(d.amount); body["currency"] = json!(d.currency.to_lowercase()); }
+        }
+        match d.payments {
+            None => body["duration"] = json!("forever"),
+            Some(1) => body["duration"] = json!("once"),
+            Some(n) => { body["duration"] = json!("repeating"); body["duration_in_months"] = json!(n); }
+        }
+        if let Some(n) = d.max_uses { body["max_redemptions"] = json!(n); }
+        if let Some(at) = &d.ends_at { body["ends_at"] = json!(at); }
+        let made: Value = self.request(Method::POST, "/discounts/", body).await?;
+        words(&made["id"]).ok_or_else(|| ProError::Unavailable("Polar did not say what the discount is called.".into()))
+    }
+
+    /// Polar draws an invoice the first time somebody asks for it.
+    async fn invoice_url(&self, payment_id: &str) -> Result<Option<String>> {
+        let path = format!("/orders/{}/invoice", percent_encoding::utf8_percent_encode(payment_id, PATH_ID));
+        for wait in [0, 700, 1500, 2500] {
+            if wait == 700 {
+                let _: Result<Value> = self.request(Method::POST, &path, Value::Null).await;
+            }
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            if let Ok(answer) = self.request::<Value>(Method::GET, &path, Value::Null).await {
+                if let Some(url) = words(&answer["url"]).filter(|u| u.starts_with("https://")) {
+                    return Ok(Some(url));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn cancel_subscription(&self, subscription: &Subscription) -> Result<bool> {

@@ -64,6 +64,7 @@ pub async fn create_site(
         config.tenants.port_ceiling,
     )
     .await?;
+    pro_db::tenants::set_plan(pool, &tenant.id, &new.plan.slug, new.plan.version).await?;
 
     match build_and_start(pool, config, supervisor, mail, &tenant, &new).await {
         Ok(()) => {
@@ -234,7 +235,7 @@ pub async fn apply_plan(
         config_file::apply_host_settings(body, plan.host_settings(&tenant.period_start, &config.billing_url()));
     }).await?;
 
-    pro_db::tenants::set_plan(pool, &tenant.id, &plan.slug).await?;
+    pro_db::tenants::set_plan(pool, &tenant.id, &plan.slug, plan.version).await?;
 
     // Only restart what was running. Starting a hibernating tenant just to
     // apply a plan would wake every site on a platform-wide plan change — and

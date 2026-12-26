@@ -93,16 +93,12 @@ async fn billing_inner(
                 .iter()
                 .filter(|s| s.tenant_id.as_deref() == Some(tenant.id.as_str()))
                 .max_by_key(|s| (s.is_entitled(), s.provider != "manual", &s.created_at));
-            let plan = live.plan(&tenant.plan_slug);
+            let plan = live.plan_for(tenant);
             let plan_name = plan
                 .as_ref()
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| tenant.plan_slug.clone());
-            let price = plan
-                .as_ref()
-                .map(|p| p.price_display())
-                .unwrap_or_else(|| "—".into());
-            let interval = plan.as_ref().map(|p| p.interval.clone()).unwrap_or_default();
+            let price = plan.as_ref().map(|p| dashboard::what_it_costs(&live, tenant, p, subscription)).unwrap_or_else(|| "—".into());
 
             let (state_label, detail) = match subscription {
                 Some(s) if s.is_trialing() => (
@@ -212,7 +208,7 @@ async fn billing_inner(
                 && subscription.is_some_and(|sub| {
                     sub.provider == "manual" && matches!(sub.status.as_str(), "trialing" | "past_due")
                 })
-                && plan.as_ref().is_some_and(|plan| plan.is_purchasable("polar"))
+                && plan.as_ref().is_some_and(|plan| crate::selling::as_sold(&live, tenant, plan).is_purchasable("polar"))
             {
                 view::action_button(
                     &format!("/dashboard/sites/{}/pay", tenant.id),
@@ -229,11 +225,10 @@ async fn billing_inner(
                 "blue",
                 &tenant.name,
                 &format!(
-                    "{label} {plan_name} · {price} / {interval}{detail}",
+                    "{label} {plan_name}, {price}{detail}",
                     label = state_label,
                     plan_name = esc(&plan_name),
                     price = esc(&price),
-                    interval = esc(&interval),
                     detail = if detail.is_empty() {
                         String::new()
                     } else {
@@ -277,6 +272,16 @@ async fn billing_inner(
             .collect();
 
         let current_plan = selected_site.map(|t| t.plan_slug.clone()).unwrap_or_default();
+        if let Some(site) = selected_site {
+            let paying = subscriptions.iter().filter(|s| s.tenant_id.as_deref() == Some(&site.id)).max_by_key(|s| (s.is_entitled(), s.provider != "manual"));
+            body.push_str(&crate::selling::customer_part(state, site, paying).await?);
+        }
+        let runs = selected_site.is_some_and(|site| subscriptions.iter().any(|s| s.tenant_id.as_deref() == Some(&site.id) && s.is_entitled() && s.provider != "manual"));
+        let coupon = if !runs && crate::selling::has_coupons(state).await? {
+            format!(r#"{}"#, crate::selling::coupon_field(query.get("coupon").map(String::as_str).unwrap_or("")))
+        } else {
+            String::new()
+        };
 
         let cards: String = plans
             .iter()
@@ -317,7 +322,7 @@ async fn billing_inner(
         body.push_str(&format!(
             r#"<p class="section" id="plans">Plans</p>
 <form method="post" action="/dashboard/billing/change">
-<div class="card padded" style="margin-bottom:16px">{site}</div>
+<div class="card padded" style="margin-bottom:16px">{site}{coupon}</div>
 <div class="plans">{cards}</div>
 </form>"#,
             site = view::select(
@@ -336,6 +341,9 @@ async fn billing_inner(
         body.push_str(&view::section("Payments"));
         body.push_str(&crate::subscribers::payment_table(&paid, &tenants, false));
     }
+    if live.billing_provider() != "none" || !paid.is_empty() {
+        body.push_str(&crate::invoices::details_form(&account));
+    }
 
     Ok(shell(
         state,
@@ -352,6 +360,8 @@ async fn billing_inner(
 pub struct ChangePlanForm {
     pub tenant_id: String,
     pub plan: String,
+    #[serde(default)]
+    pub coupon: String,
 }
 
 /// Start a plan change.
@@ -388,7 +398,10 @@ async fn change_plan_inner(
     let tenant = auth::owned_tenant(state, &account, &form.tenant_id).await?;
     let live = state.live();
 
-    let plan = live.plan(form.plan.trim())
+    // With what was added to this site on top.
+    let plan = Some(form.plan.trim())
+        .filter(|p| live.plan(p).is_some_and(|p| !p.hidden))
+        .and_then(|p| live.plan_on(&tenant, p))
         .ok_or_else(|| ProError::BadRequest("That plan is not available.".into()))?;
 
     if plan.slug == tenant.plan_slug {
@@ -438,64 +451,42 @@ async fn change_plan_inner(
         return Err(ProError::BadRequest("That plan is not available for checkout.".into()));
     }
 
-    // End the subscription this site already has before starting another,
-    // or a plan change becomes two live subscriptions and a double bill. The
-    // old one is asked to run to its period end, so a customer who abandons
-    // the new checkout keeps what they have already paid for rather than
-    // losing the site mid-change.
+    // A subscription that runs is changed where it is. Starting another
+    // beside it would charge twice.
     if let Some(existing) = pro_db::subscriptions::for_tenant(&state.db, &tenant.id).await? {
-        let live_sub = existing.is_entitled() && existing.provider_subscription_id.is_some();
-        if live_sub && (existing.provider == "polar" || provider.name() == "polar") {
-            if existing.provider == provider.name() {
-                provider.change_plan(&existing, &plan).await?;
-                return Ok(redirect_with(
-                    "/dashboard/billing",
-                    Flash::ok("Your subscription plan is being updated by Polar."),
+        if existing.is_entitled() && existing.provider_subscription_id.is_some() {
+            if existing.provider != provider.name() {
+                return Err(ProError::Conflict(
+                    "This site still has a subscription with another provider. Contact support to move it.".into(),
                 ));
             }
-            return Err(ProError::Conflict(
-                "This site still has a subscription with another provider. Contact support to move it.".into(),
-            ));
-        }
-        if live_sub
-            && existing.provider == provider.name()
-            && existing.provider_subscription_id.is_some()
-            && !existing.cancel_at_period_end
-        {
-            provider.cancel_subscription(&existing).await?;
+            provider.change_plan(&existing, &plan).await?;
             pro_db::audit::record(
                 &state.db,
                 &format!("account:{}", account.id),
-                "subscription.cancelled_for_plan_change",
+                "subscription.plan_changed",
                 Some(&tenant.id),
                 Some(&account.id),
-                serde_json::json!({
-                    "from": tenant.plan_slug,
-                    "to": plan.slug,
-                    "provider": existing.provider,
-                }),
+                serde_json::json!({"from": tenant.plan_slug, "to": plan.slug, "provider": existing.provider}),
             )
             .await;
+            return Ok(redirect_with(
+                &format!("/dashboard/billing?site={}", tenant.id),
+                Flash::ok(format!("Your plan is being changed to {}. It applies here as soon as {} confirms it.", plan.name, crate::owner_site::capital(&existing.provider))),
+            ));
         }
     }
 
-    let success = state.url(&format!(
-        "/dashboard/billing?ok={}",
-        view::urlencode("Thank you — your plan is being updated.")
-    ));
-    let cancel = state.url("/dashboard/billing");
-
-    let checkout = provider
-        .create_checkout(pro_billing::CheckoutRequest {
-            account_id: &account.id,
-            account_email: &account.email,
-            tenant_id: Some(&tenant.id),
-            plan: &plan,
-            success_url: &success,
-            cancel_url: &cancel,
-            trial_days: if live.require_payment_up_front() { 0 } else { plan.trial_days },
-        })
-        .await?;
+    let checkout = crate::selling::checkout(state, provider.as_ref(), crate::selling::Start {
+        account: &account,
+        tenant: &tenant,
+        plan: &plan,
+        coupon: &form.coupon,
+        trial_days: crate::selling::trial_left(state, &tenant, &plan).await?,
+        done: &format!("/dashboard/billing?ok={}", view::urlencode("Thank you. Your plan is changed as soon as the payment is confirmed.")),
+        back: &format!("/dashboard/billing?site={}", tenant.id),
+    })
+    .await?;
 
     pro_db::audit::record(
         &state.db,
@@ -507,7 +498,7 @@ async fn change_plan_inner(
     )
     .await;
 
-    Ok(reply::redirect(&checkout.url))
+    Ok(reply::leave(&checkout.url))
 }
 
 /// Send the customer to their provider's own management page.
@@ -541,7 +532,7 @@ pub async fn manage_subscription(
         })?;
 
         match provider.management_url(&subscription).await? {
-            Some(url) => Ok(reply::redirect(&url)),
+            Some(url) => Ok(reply::leave(&url)),
             None => Err(ProError::Unavailable(
                 "That provider has no self-service page. Please contact support.".into(),
             )),
@@ -601,6 +592,7 @@ pub async fn cancel_subscription(
                     trial_ends_at: subscription.trial_ends_at.as_deref(),
                     cancel_at_period_end: Some(at_period_end),
                     canceled_at: (!at_period_end).then(pro_core::now_iso).as_deref(),
+                    ..Default::default()
                 },
             )
             .await?;

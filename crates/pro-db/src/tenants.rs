@@ -42,6 +42,10 @@ fn map(row: &AnyRow) -> Tenant {
         staging_of: row.get("staging_of"),
         version_id: row.get("version_id"),
         update_hour: row.get("update_hour"),
+        plan_version: row.get("plan_version"),
+        extras: row.get("extras"),
+        sold_as: row.get("sold_as"),
+        slowed_at: row.get("slowed_at"),
         notes: row.get("notes"),
     }
 }
@@ -50,7 +54,8 @@ const COLS: &str = "id, slug, name, account_id, plan_slug, status, port, period_
                     created_at, updated_at, last_request_at, suspended_at, suspended_reason, \
                     delete_after, storage_bytes, notes, next_wake_at, storage_warned, \
                     billing_mode, purpose, complimentary_until, always_on, noindex, labels, theme, \
-                    setup, reset_at, support_until, staging_of, version_id, update_hour";
+                    setup, reset_at, support_until, staging_of, version_id, update_hour, \
+                    plan_version, extras, sold_as, slowed_at";
 
 /// Create a tenant row, allocating its port.
 ///
@@ -245,12 +250,14 @@ pub async fn staging_of(pool: &Db, id: &str) -> Result<Option<Tenant>> {
 /// Make a new site the staging copy of another. Nobody pays for it.
 pub async fn make_staging(pool: &Db, id: &str, of: &Tenant, setup: &str) -> Result<()> {
     let mode = if of.is_own() { BillingMode::Internal } else { BillingMode::Complimentary };
-    sqlx::query("UPDATE tenants SET staging_of = ?, version_id = ?, billing_mode = ?, noindex = 1, theme = ?, setup = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE tenants SET staging_of = ?, version_id = ?, billing_mode = ?, noindex = 1, theme = ?, setup = ?, plan_version = ?, extras = ?, updated_at = ? WHERE id = ?")
         .bind(&of.id)
         .bind(&of.version_id)
         .bind(mode.as_str())
         .bind(&of.theme)
         .bind(setup)
+        .bind(of.plan_version)
+        .bind(&of.extras)
         .bind(now_iso())
         .bind(id)
         .execute(pool)
@@ -435,14 +442,59 @@ pub async fn set_status(pool: &Db, id: &str, status: TenantStatus) -> Result<()>
 /// `hostSettings` is written and the tenant process restarted — which is
 /// `pro_provision::apply_plan`'s job, and is why that is the function callers
 /// should reach for rather than this one.
-pub async fn set_plan(pool: &Db, id: &str, plan_slug: &str) -> Result<()> {
-    sqlx::query("UPDATE tenants SET plan_slug = ?, updated_at = ? WHERE id = ?")
+pub async fn set_plan(pool: &Db, id: &str, plan_slug: &str, version: i64) -> Result<()> {
+    // The special price of an additional site goes with the plan it was for.
+    // First, because MySQL has already changed a column by the next one.
+    sqlx::query(
+        "UPDATE tenants SET sold_as = CASE WHEN plan_slug = ? THEN sold_as ELSE NULL END, \
+         plan_slug = ?, plan_version = ?, updated_at = ? WHERE id = ?",
+    )
         .bind(plan_slug)
+        .bind(plan_slug)
+        .bind(version)
         .bind(now_iso())
         .bind(id)
         .execute(pool)
         .await
         .db_err()?;
+    Ok(())
+}
+
+/// How many sites are on each version of each plan.
+pub async fn count_by_plan(pool: &Db) -> Result<Vec<(String, i64, i64)>> {
+    sqlx::query_as(
+        "SELECT plan_slug, plan_version, COUNT(*) FROM tenants WHERE status <> 'deleted' AND staging_of IS NULL \
+         AND billing_mode <> 'internal' GROUP BY plan_slug, plan_version",
+    )
+    .fetch_all(pool)
+    .await
+    .db_err()
+}
+
+/// The sites on one plan, whatever the version.
+pub async fn on_plan(pool: &Db, slug: &str) -> Result<Vec<Tenant>> {
+    let rows = sqlx::query(&format!("SELECT {COLS} FROM tenants WHERE plan_slug = ? AND status <> 'deleted' ORDER BY created_at"))
+        .bind(slug)
+        .fetch_all(pool)
+        .await
+        .db_err()?;
+    Ok(rows.iter().map(map).collect())
+}
+
+/// What was added to a site's plan, added up. `None` is nothing.
+pub async fn set_extras(pool: &Db, id: &str, extras: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE tenants SET extras = ? WHERE id = ?").bind(extras).bind(id).execute(pool).await.db_err()?;
+    Ok(())
+}
+
+/// The extra an additional site is sold as.
+pub async fn set_sold_as(pool: &Db, id: &str, extra: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE tenants SET sold_as = ? WHERE id = ?").bind(extra).bind(id).execute(pool).await.db_err()?;
+    Ok(())
+}
+
+pub async fn set_slowed(pool: &Db, id: &str, at: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE tenants SET slowed_at = ? WHERE id = ?").bind(at).bind(id).execute(pool).await.db_err()?;
     Ok(())
 }
 
@@ -829,7 +881,7 @@ mod tests {
     async fn moves_plan_and_period() {
         let (pool, account) = fixture().await;
         let t = create(&pool, &account, "p", "P", "starter", "2026-01-01T00:00:00Z", 21000, 21010).await.unwrap();
-        set_plan(&pool, &t.id, "team").await.unwrap();
+        set_plan(&pool, &t.id, "team", 2).await.unwrap();
         set_period_start(&pool, &t.id, "2026-02-01T00:00:00Z").await.unwrap();
         set_storage_bytes(&pool, &t.id, 4096).await.unwrap();
         rename(&pool, &t.id, "Renamed").await.unwrap();

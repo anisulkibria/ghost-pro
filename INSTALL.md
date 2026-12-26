@@ -268,11 +268,13 @@ production deployment.
 ### Polar billing
 
 1. In the Polar organization, create a recurring product for each plan and
-   billing interval you sell. In **Owner → Plans**, put the product UUID in the
-   corresponding **Polar Product ID** field. The config-file equivalent is
+   billing interval you sell. In **Owner → Revenue → Plans**, open each plan and
+   put the product UUID in **Product ID at Polar**. The config-file equivalent is
    `plans[].priceIds.polar`.
 2. Create a Polar organization access token with `checkouts:write`,
-   `customer_sessions:write`, and `subscriptions:write`. In
+   `customer_sessions:write`, `subscriptions:write`, `discounts:write` (coupons),
+   and `orders:read`, `orders:write` and `customers:read` (invoices, and themes
+   bought in the shop). In
    **Owner → Settings → Billing**, expand **Polar** under **Payment processor
    credentials**. Enter the token, set the environment, and enter the signing
    secret for `POST /webhooks/polar`. Subscribe the
@@ -562,7 +564,7 @@ downloaded for a spreadsheet. A subscriber's page has their sites, usage,
 payments, every email they were sent, a history, and notes only staff see.
 
 Payments and refunds are written down as the payment provider reports them,
-so its webhook must be subscribed to the events listed under **Plans**. Refunds
+so its webhook must be subscribed to the events listed under **Revenue → Payment messages**. Refunds
 are made at the provider. A trial can be lengthened and a site made free of
 charge under **Manage**, for a site nobody pays for through a provider.
 
@@ -775,6 +777,49 @@ remain write-only and role restrictions apply. Search links to individual
 fields. The directory also links to Staff, Plans, and History.
 
 
+## Plans, extras, coupons and revenue
+
+Everything about money is under **Revenue** in the owner dashboard.
+
+- **Plans.** `pro.json` only says what to start with. The first change on the
+  Plans screen moves the plans into the database, and from then on they are
+  edited there. A change is for new customers; whoever bought the plan keeps
+  the version they bought, unless you choose “Everybody on this plan” or move
+  them from the plan's page. What somebody pays never changes from here: that
+  is the price at the payment provider. When you change a price, make a new
+  price or product there and enter its ID. The earlier one is still recognised.
+- **Limits.** Storage, traffic, emails, staff, domains, members, memory,
+  processor, backups, a staging copy, paid themes, and which apps are included.
+  No plan has a traffic limit until you set one. An app that is not included
+  cannot be opened in the site's admin (this needs the CMS of 2026-12-26 or
+  later); what the site already published with it stays online.
+- **Extras.** More storage, traffic, emails or domains for one site, or one more
+  site at a lower price. Each is a recurring product of its own at the provider.
+  Staff can give extras free of charge in a site's settings.
+- **Coupons.** Made here and at the provider at once, checked here. Gumroad has
+  no way to make them from outside: create the same code on the product there.
+- **Too much use.** The customer is told at 80% and again at 100%, with what the
+  next plan has. Emails stop until the next billing month, uploads wait for
+  room, and a site over its traffic is slowed down after the days set in
+  **Settings → Limits**. No site is closed for it.
+- **Paid themes.** Starter has none, Creator one per site, Business all. What
+  somebody bought in the theme shop is found by their confirmed email address:
+  at once through the webhook when the shop is the same Polar organization, or
+  when they press **Look for my themes**. A shop in another organization needs
+  its token in **Settings → Theme shop**. Products are matched by the theme's
+  name.
+- **Receipts and invoices.** Every payment has a PDF. Polar, Paddle and Gumroad
+  sell to the customer themselves, so theirs is the invoice for the tax office
+  and ours is a receipt; with Stripe ours is the invoice. Enter your name,
+  address and tax number in **Settings → Invoices**.
+
+Paddle has no payment page of its own: it opens over `/checkout/paddle`, which
+needs the **Client-side token** in Settings, and this platform's domain approved
+in Paddle.
+
+To try payments without a provider, on a platform at a local address only, set
+`billing.testApi` in `pro.json` to the address of a stand-in for their APIs.
+
 ## Monthly email allowances and usage
 
 Every monthly and yearly plan includes custom integrations and API access,
@@ -782,8 +827,8 @@ social web and custom fields, paid memberships via Stripe, and analytics.
 
 Every public plan includes a monthly allowance: Starter **5,000**, Creator
 **25,000**, and Business **100,000** emails. The same monthly volumes apply to
-yearly subscriptions. Edit individual plan volumes at **Settings → Plans**;
-these changes are queued for existing sites as well as used for new sites.
+yearly subscriptions. Edit individual plan volumes at **Revenue → Plans**.
+A change is for new customers, or for everybody on the plan when you say so.
 Old catalogues without an email ceiling adopt the tier defaults.
 
 One newsletter recipient or one transactional message counts as one email.

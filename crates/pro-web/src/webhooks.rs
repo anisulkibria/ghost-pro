@@ -221,6 +221,10 @@ async fn apply(
     provider: &dyn Provider,
     parsed: &serde_json::Value,
 ) -> Result<String> {
+    // Something bought once: a theme, from the same Polar account.
+    if let Some((order, back)) = pro_billing::polar::single_order(parsed).filter(|_| provider.name() == "polar") {
+        return Ok(crate::site_themes::bought(state, &order, back).await?.unwrap_or_else(|| "nothing to do with hosting".into()));
+    }
     let summary = react(state, provider, parsed).await?;
     // Afterwards: the event may be the one that introduced the subscription.
     let kept = keep_money(state, provider, parsed).await?;
@@ -235,7 +239,10 @@ async fn keep_money(state: &AppState, provider: &dyn Provider, parsed: &serde_js
         return Ok(false);
     }
     let known = match &money.payment.provider_subscription_id {
-        Some(id) => pro_db::subscriptions::find_by_provider_id(&state.db, provider.name(), id).await?,
+        Some(id) => match pro_db::subscriptions::find_by_provider_id(&state.db, provider.name(), id).await? {
+            Some(s) => Some(s),
+            None => pro_db::extras::find_by_provider_id(&state.db, provider.name(), id).await?.map(|e| e.as_subscription()),
+        },
         None => None,
     };
     let account = match (&known, &money.account_id, &money.provider_customer_id) {
@@ -258,10 +265,15 @@ async fn react(
     parsed: &serde_json::Value,
 ) -> Result<String> {
     let live = state.live();
-    let event = provider.interpret(parsed, &live.plans())?;
+    let event = provider.interpret(parsed, &live.sold())?;
 
     match event {
         BillingEvent::Ignored { event_type } => Ok(format!("ignored {event_type}")),
+
+        BillingEvent::PaymentFailed { provider_subscription_id }
+            if crate::selling::extra_paid(state, provider.name(), &provider_subscription_id, false).await? => Ok("an extra was not paid".into()),
+        BillingEvent::PaymentSucceeded { provider_subscription_id }
+            if crate::selling::extra_paid(state, provider.name(), &provider_subscription_id, true).await? => Ok("an extra was paid".into()),
 
         BillingEvent::PaymentFailed { provider_subscription_id } => {
             let Some(subscription) = pro_db::subscriptions::find_by_provider_id(
@@ -275,6 +287,11 @@ async fn react(
                 // worth noting, not worth retrying.
                 return Ok(format!("no subscription {provider_subscription_id}"));
             };
+            // Money taken back for one that has ended already does not make it
+            // a late one, which would count as running.
+            if !subscription.is_entitled() {
+                return Ok(format!("{provider_subscription_id} had ended"));
+            }
 
             pro_db::subscriptions::upsert(
                 &state.db,
@@ -347,7 +364,7 @@ async fn react(
                     // payment-first platform: its suspension is
                     // `AWAITING_PAYMENT`, and this is the payment.
                     if tenant.is_suspended_for_billing() {
-                        if let Some(plan) = live.plan(&tenant.plan_slug) {
+                        if let Some(plan) = live.plan_for(&tenant) {
                             crate::agent::unsuspend_site(state, &tenant,
                                 &plan,
                             )
@@ -387,9 +404,12 @@ async fn react(
 async fn apply_subscription(
     state: &AppState,
     provider: &dyn Provider,
-    incoming: SubscriptionState,
+    mut incoming: SubscriptionState,
 ) -> Result<String> {
     let live = state.live();
+    if let Some(done) = crate::selling::extra_changed(state, provider.name(), &incoming).await? {
+        return Ok(done);
+    }
 
     let existing = pro_db::subscriptions::find_by_provider_id(
         &state.db,
@@ -398,6 +418,20 @@ async fn apply_subscription(
     )
     .await?;
     let is_polar = provider.name() == "polar";
+    // One more site at a lower price: the plan is the one the site was made
+    // on, not the name of the price.
+    let price = incoming.plan_slug.as_deref().and_then(|s| live.sold().into_iter().find(|p| p.slug == s));
+    if incoming.plan_slug.as_deref().is_some_and(|s| s.starts_with(pro_core::extras::PREFIX)) {
+        let site = match existing.as_ref().and_then(|s| s.tenant_id.as_ref()).or(incoming.tenant_id.as_ref()) {
+            Some(id) => pro_db::tenants::get(&state.db, id).await.ok(),
+            None => None,
+        };
+        incoming.plan_slug = site.map(|t| t.plan_slug).or_else(|| existing.as_ref().map(|s| s.plan_slug.clone()));
+    }
+    // The first message of some providers does not say what it costs.
+    if let (None, Some(p)) = (incoming.amount, price.filter(|_| existing.as_ref().is_none_or(|s| s.amount.is_none()))) {
+        (incoming.amount, incoming.currency, incoming.interval) = (Some(p.price_cents), Some(p.currency), Some(p.interval));
+    }
     if is_polar && existing.is_none() && incoming.plan_slug.is_none() {
         return if incoming.tenant_id.is_some() {
             Err(ProError::BadRequest("Polar subscription has no matching plan product ID".into()))
@@ -470,6 +504,10 @@ async fn apply_subscription(
             trial_ends_at: incoming.trial_ends_at.as_deref(),
             cancel_at_period_end: incoming.cancel_at_period_end,
             canceled_at: incoming.canceled_at.as_deref(),
+            amount: incoming.amount,
+            currency: incoming.currency.as_deref(),
+            billing_interval: incoming.interval.as_deref(),
+            coupon: incoming.coupon.as_deref(),
         },
         incoming.provider_version.as_deref(),
     )
@@ -483,6 +521,10 @@ async fn apply_subscription(
     }
 
     let mut summary = format!("subscription {}", stored.status);
+    if let Some(id) = tenant_id.as_deref().filter(|_| stored.is_entitled() && stored.provider != "manual") {
+        // The trial they had from us is over: this pays for the site now.
+        pro_db::subscriptions::close_manual(&state.db, id).await?;
+    }
     if let Some(tenant_id) = &tenant_id {
         if let Ok(mut tenant) = pro_db::tenants::get(&state.db, tenant_id).await {
             // One of the owner's own sites: whatever a payment provider says,
@@ -506,13 +548,18 @@ async fn apply_subscription(
             // Apply the plan to the site, if the subscription names one and it
             // differs.
             if let Some(plan_slug) = &incoming.plan_slug {
-                if &tenant.plan_slug != plan_slug && stored.is_entitled() {
-                    if let Some(plan) = live.plan(plan_slug) {
+                // Somebody who starts paying gets the plan as it is sold now;
+                // after that it stays what they bought.
+                let moved = &tenant.plan_slug != plan_slug
+                    || (existing.is_none() && live.plan(plan_slug).is_some_and(|p| p.version != tenant.plan_version));
+                if moved && stored.is_entitled() {
+                    if let Some(plan) = live.plan_on(&tenant, plan_slug) {
                         crate::agent::apply_plan(state, &tenant,
                             &plan,
                         )
                         .await?;
                         summary = format!("moved {} to {}", tenant.slug, plan.name);
+                        tenant = pro_db::tenants::get(&state.db, tenant_id).await?;
                     }
                 }
             }
@@ -536,7 +583,8 @@ async fn apply_subscription(
                 // The plan this is paying for, which on a plan change is the
                 // incoming one rather than the row's.
                 let slug = incoming.plan_slug.as_deref().unwrap_or(&tenant.plan_slug);
-                if let Some(plan) = live.plan(slug) {
+                let plan = if slug == tenant.plan_slug { live.plan_for(&tenant) } else { live.plan_on(&tenant, slug) };
+                if let Some(plan) = plan {
                     crate::agent::unsuspend_site(state, &tenant,
                         &plan,
                     )

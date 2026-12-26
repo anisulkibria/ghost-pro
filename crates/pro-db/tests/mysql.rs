@@ -719,3 +719,76 @@ mysql_test!(measurements_payments_and_notes_work, |pool| {
     assert!(pro_db::accounts::find_by_email(&pool, "o@example.com").await.unwrap().is_none());
     assert_eq!(payments::for_account(&pool, &a.id).await.unwrap().len(), 2, "the books stay");
 });
+
+// Selling: plans in versions, extras, coupons, revenue, themes, allowances.
+mysql_test!(what_is_sold_is_kept, |pool| {
+    use pro_db::{coupons, extras, overuse, payments, plans, revenue, subscriptions, tenants, theme_rights};
+    let a = pro_db::accounts::create(&pool, "o@example.com", "O", "h").await.unwrap();
+    let t = tenants::create(&pool, &a.id, "alice", "Alice", "starter", "2026-01-01T00:00:00Z", 21000, 21010).await.unwrap();
+    assert_eq!((t.plan_version, t.extras.is_none(), t.sold_as.is_none()), (1, true, true));
+
+    let all = pro_core::plans::default_plans();
+    plans::begin(&pool, &all).await.unwrap();
+    let mut next = all[0].clone();
+    (next.version, next.apps) = (2, Some(vec!["events".into()]));
+    for _ in 0..2 {
+        plans::put(&pool, &next, "staff:1").await.unwrap();
+    }
+    plans::rewrite(&pool, &all[0]).await.unwrap();
+    plans::retire(&pool, "business").await.unwrap();
+    let (now, old) = plans::load(&pool).await.unwrap().unwrap();
+    assert_eq!((now.len(), old.len()), (5, 2));
+
+    tenants::set_sold_as(&pool, &t.id, Some("second")).await.unwrap();
+    tenants::set_plan(&pool, &t.id, "starter", 2).await.unwrap();
+    assert_eq!(tenants::get(&pool, &t.id).await.unwrap().sold_as.as_deref(), Some("second"), "the same plan keeps its price");
+    tenants::set_plan(&pool, &t.id, "creator", 1).await.unwrap();
+    assert!(tenants::get(&pool, &t.id).await.unwrap().sold_as.is_none());
+    assert_eq!(tenants::count_by_plan(&pool).await.unwrap(), [("creator".to_string(), 1, 1)]);
+    assert_eq!(tenants::on_plan(&pool, "creator").await.unwrap().len(), 1);
+
+    let row = extras::save(&pool, &extras::SiteExtra {
+        tenant_id: t.id.clone(), account_id: a.id.clone(), slug: "st".into(), name: "More".into(), kind: "storage".into(), adds: 5 << 30, provider: "polar".into(),
+        provider_subscription_id: Some("s1".into()), status: "active".into(), amount: 500, currency: "USD".into(), billing_interval: "month".into(), ..Default::default()
+    }).await.unwrap();
+    assert!(extras::add_up(&pool, &t.id).await.unwrap() && !extras::add_up(&pool, &t.id).await.unwrap());
+    assert_eq!(extras::find_by_provider_id(&pool, "polar", "s1").await.unwrap().unwrap().id, row.id);
+    extras::save(&pool, &extras::SiteExtra { status: "past_due".into(), past_due_since: Some("2020-01-01T00:00:00Z".into()), ..row.clone() }).await.unwrap();
+    assert_eq!(extras::past_due_beyond(&pool, 14).await.unwrap().len(), 1);
+    assert_eq!((extras::for_account(&pool, &a.id).await.unwrap().len(), extras::all(&pool).await.unwrap().len()), (1, 1));
+
+    let sub = subscriptions::upsert(&pool, subscriptions::Upsert {
+        account_id: &a.id, tenant_id: Some(&t.id), plan_slug: Some("creator"), provider: "polar", provider_subscription_id: Some("p1"), status: Some("active"),
+        amount: Some(1500), currency: Some("usd"), billing_interval: Some("month"), coupon: Some("SPRING"), ..Default::default()
+    }).await.unwrap();
+    assert_eq!((sub.per_month(), sub.coupon.as_deref()), (1500, Some("SPRING")));
+    subscriptions::set_price(&pool, &sub.id, 1400, "USD", "month").await.unwrap();
+    assert_eq!(revenue::since(&pool, "").await.unwrap().len(), 2);
+
+    let id = coupons::add(&pool, &coupons::Coupon { code: "spring".into(), percent: Some(20), currency: "USD".into(), lasts: "once".into(), provider_ids: "{}".into(), ..Default::default() }).await.unwrap();
+    let c = coupons::get(&pool, &id).await.unwrap();
+    coupons::set_id_at(&pool, &c, "polar", "d1").await.unwrap();
+    coupons::set_on(&pool, &id, false).await.unwrap();
+    assert_eq!((coupons::list(&pool).await.unwrap()[0].is_on, coupons::uses(&pool).await.unwrap()["SPRING"]), (0, 1));
+
+    assert!(theme_rights::add(&pool, &a.id, None, "halogen", "bought", "o1").await.unwrap());
+    assert!(!theme_rights::add(&pool, &a.id, None, "halogen", "bought", "o1").await.unwrap());
+    assert_eq!(theme_rights::take_back(&pool, "o1").await.unwrap(), 1);
+
+    let mut o = overuse::Overuse { tenant_id: t.id.clone(), what: "traffic".into(), period: "2026-12-01".into(), used: 9, allowed: 10, level: 80, over_since: None };
+    overuse::save(&pool, &o).await.unwrap();
+    o.level = 100;
+    overuse::save(&pool, &o).await.unwrap();
+    assert_eq!(overuse::for_tenant(&pool, &t.id).await.unwrap(), [o]);
+    assert_eq!(overuse::all(&pool).await.unwrap().len(), 1);
+
+    pro_db::accounts::set_billed_to(&pool, &a.id, &pro_core::BilledTo { company: "Ltd".into(), ..Default::default() }).await.unwrap();
+    for n in ["a", "b"] {
+        let pay = payments::New { provider_payment_id: n.into(), amount: 100, paid: true, currency: "usd".into(), paid_at: pro_core::now_iso(), ..Default::default() };
+        payments::record(&pool, "polar", &a.id, None, &pay).await.unwrap();
+    }
+    let mut numbers: Vec<i64> = payments::since(&pool, "").await.unwrap().iter().map(|p| p.number).collect();
+    numbers.sort();
+    assert_eq!(numbers, [1, 2]);
+    assert!(payments::for_account(&pool, &a.id).await.unwrap()[0].billed_to.as_deref().unwrap().contains("Ltd"));
+});

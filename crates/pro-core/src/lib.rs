@@ -35,6 +35,7 @@ pub mod checkout;
 pub mod config;
 pub mod database;
 pub mod error;
+pub mod extras;
 pub mod ids;
 pub mod models;
 pub mod owner;
@@ -47,7 +48,7 @@ pub use database::{Engine, Target as DbTarget, TenantStore};
 pub use error::{DbErrorExt, ProError, Result};
 pub use models::{BillingMode, Purpose,
     suspension, Account, AuditEvent, Domain, DomainKind, DomainStatus, Staff, StaffRole,
-    Subscription, Tenant, TenantStatus,
+    BilledTo, Subscription, Tenant, TenantStatus,
 };
 pub use plans::Plan;
 pub use settings::Effective;

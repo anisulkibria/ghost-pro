@@ -17,7 +17,8 @@
 //! * flags — `customIntegrations`, `customThemes`, `limitStripeConnect`,
 //!   `limitAnalytics`, `limitSocialWeb`, `limitCustomFields`,
 //!   `publicSiteAccess`
-//! * allowlists — `customThemes` with a list of permitted theme names
+//! * allowlists — `customThemes` with a list of permitted theme names, and
+//!   `limitApps` with the apps that may be used
 //!
 //! `customThemes` appears twice on purpose: as a flag it means "no themes but
 //! the official ones", and as an allowlist it means "these themes only". The
@@ -155,13 +156,92 @@ pub struct Plan {
     /// usual, 0 is no limit.
     #[serde(default)]
     pub cpu_percent: Option<i64>,
+    /// Traffic one site may have in a billing month, in bytes. A site that
+    /// stays over it is slowed down, never closed. `None` is no limit.
+    #[serde(default)]
+    pub max_traffic_bytes: Option<i64>,
+    /// Whether a staging copy may be made.
+    #[serde(default = "yes")]
+    pub staging: bool,
+    /// The apps that can be used, by key (see [`APPS`]). `None` is all.
+    #[serde(default)]
+    pub apps: Option<Vec<String>>,
+    /// Paid themes a site may choose at no extra cost; -1 is all of them.
+    #[serde(default)]
+    pub paid_themes: i64,
+    /// Goes up when the plan changes for new customers only. Those who bought
+    /// an earlier one keep it; see `Effective::plan_for`.
+    #[serde(default = "first")]
+    pub version: i64,
 }
 
 fn yes() -> bool {
     true
 }
 
+fn first() -> i64 {
+    1
+}
+
+/// The CMS's apps, by the key its admin knows them by.
+pub const APPS: &[(&str, &str)] = &[
+    ("ecom", "Store"),
+    ("booking", "Booking"),
+    ("events", "Events"),
+    ("lms", "Courses"),
+    ("ims", "Institute"),
+    ("forums", "Forum"),
+    ("communities", "Social networking"),
+    ("jobs", "Jobs"),
+    ("directories", "Directory"),
+    ("properties", "Properties"),
+    ("podcast", "Podcast"),
+    ("portfolio", "Portfolio"),
+    ("docs", "Docs"),
+];
+
 impl Plan {
+    /// Everything, without limits: what the others are described against.
+    pub fn open(slug: &str, name: &str) -> Plan {
+        Plan {
+            slug: slug.into(),
+            name: name.into(),
+            description: String::new(),
+            price_cents: 0,
+            interval: "month".into(),
+            currency: "USD".into(),
+            price_ids: BTreeMap::new(),
+            max_members: None,
+            max_staff: None,
+            max_newsletters: None,
+            max_automations: None,
+            max_emails_per_period: None,
+            max_upload_bytes: None,
+            custom_themes: true,
+            theme_allowlist: vec![],
+            custom_integrations: true,
+            paid_memberships: true,
+            analytics: true,
+            social_web: true,
+            custom_fields: true,
+            public_site_access: true,
+            max_custom_domains: i64::MAX,
+            max_storage_bytes: None,
+            trial_days: 0,
+            sort_order: 0,
+            hidden: false,
+            backup_hours: None,
+            backups_kept: None,
+            memory_mb: None,
+            cpu_percent: None,
+            max_traffic_bytes: None,
+            staging: true,
+            apps: None,
+            paid_themes: -1,
+            version: 1,
+        }
+    }
+
     /// Old catalogues with an unset allowance adopt the tier default.
     pub fn email_allowance(&self) -> i64 {
         self.max_emails_per_period.unwrap_or_else(|| {
@@ -289,6 +369,14 @@ impl Plan {
         // `disabled: false` and an absent key mean the same thing to the site,
         // and leaving it absent keeps the config readable — what is listed is
         // what is restricted.
+        if let Some(apps) = &self.apps {
+            // An empty list would read as no limit at all.
+            let allowed: Vec<&str> = if apps.is_empty() { vec!["none"] } else { apps.iter().map(String::as_str).collect() };
+            limits.insert(
+                "limitApps".into(),
+                json!({"allowlist": allowed, "error": format!("Your {} plan does not include this app.", self.name)}),
+            );
+        }
         let mut flag = |name: &str, included: bool, message: &str| {
             if !included {
                 limits.insert(name.into(), json!({"disabled": true, "error": message}));
@@ -362,17 +450,36 @@ impl Plan {
 
     /// Price formatted for display: `$12` or `$12.50`.
     pub fn price_display(&self) -> String {
-        let symbol = match self.currency.to_uppercase().as_str() {
-            "USD" => "$",
-            "EUR" => "€",
-            "GBP" => "£",
-            other => return format!("{:.2} {other}", self.price_cents as f64 / 100.0),
+        price_display(self.price_cents, &self.currency)
+    }
+
+    /// What it brings in a month, in cents.
+    pub fn per_month(&self) -> i64 {
+        per_month(self.price_cents, &self.interval)
+    }
+
+    /// The same limits and features, whatever it is called and costs. Decides
+    /// whether a change to a plan matters to those already on it.
+    pub fn same_terms(&self, other: &Plan) -> bool {
+        let bare = |p: &Plan| {
+            let mut p = p.clone();
+            (p.name, p.description, p.price_ids) = Default::default();
+            (p.sort_order, p.hidden, p.trial_days, p.version) = (0, false, 0, 1);
+            serde_json::to_value(p).unwrap_or_default()
         };
-        if self.price_cents % 100 == 0 {
-            format!("{symbol}{}", self.price_cents / 100)
-        } else {
-            format!("{symbol}{:.2}", self.price_cents as f64 / 100.0)
+        bare(self) == bare(other)
+    }
+
+    /// The plan with what was added to it for one site.
+    pub fn with_extras(mut self, extras: &BTreeMap<String, i64>) -> Plan {
+        let of = |kind: &str| extras.get(kind).copied().unwrap_or(0).max(0);
+        self.max_storage_bytes = self.max_storage_bytes.map(|n| n.saturating_add(of("storage")));
+        self.max_traffic_bytes = self.max_traffic_bytes.map(|n| n.saturating_add(of("traffic")));
+        if of("emails") > 0 && self.slug != INTERNAL {
+            self.max_emails_per_period = Some(self.email_allowance().saturating_add(of("emails")));
         }
+        self.max_custom_domains = self.max_custom_domains.saturating_add(of("domains"));
+        self
     }
 
     /// How often a site on this plan is backed up, in hours.
@@ -418,12 +525,29 @@ impl Plan {
             n => format!("{n} custom domains"),
         });
         if let Some(bytes) = self.max_storage_bytes {
-            out.push(format!("{} storage", bytes_display(bytes)));
+            out.push(format!("{} storage", gigabytes(bytes)));
         }
+        if let Some(bytes) = self.max_traffic_bytes {
+            out.push(format!("{} traffic / month", gigabytes(bytes)));
+        }
+        out.push(match &self.apps {
+            None => "Every app: store, booking, courses, events and more".into(),
+            Some(keys) if keys.is_empty() => "Publishing only, without the apps".into(),
+            Some(keys) => APPS.iter().filter(|(k, _)| keys.iter().any(|x| x == k)).map(|(_, n)| *n).collect::<Vec<_>>().join(", "),
+        });
         out.push(match self.backup_every() {
             24 => format!("Daily backups, {} kept", self.backups_to_keep()),
             n => format!("Backups every {n} hours, {} kept", self.backups_to_keep()),
         });
+        if self.staging {
+            out.push("Staging copy".into());
+        }
+        match self.paid_themes {
+            0 => {}
+            1 => out.push("1 paid theme included".into()),
+            n if n < 0 => out.push("Every paid theme included".into()),
+            n => out.push(format!("{n} paid themes included")),
+        }
         if self.paid_memberships {
             out.push("Paid memberships via Stripe".into());
         }
@@ -450,7 +574,26 @@ impl Plan {
     }
 }
 
-fn thousands(n: i64) -> String {
+/// `$12`, or `$12.50`.
+pub fn price_display(cents: i64, currency: &str) -> String {
+    let symbol = match currency.to_uppercase().as_str() {
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        other => return format!("{:.2} {other}", cents as f64 / 100.0),
+    };
+    if cents % 100 == 0 {
+        format!("{symbol}{}", cents / 100)
+    } else {
+        format!("{symbol}{:.2}", cents as f64 / 100.0)
+    }
+}
+
+pub fn per_month(cents: i64, interval: &str) -> i64 {
+    if interval == "year" { cents / 12 } else { cents }
+}
+
+pub fn thousands(n: i64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -460,6 +603,16 @@ fn thousands(n: i64) -> String {
         out.push(c);
     }
     out
+}
+
+/// An allowance: whole gigabytes without a decimal, as it is sold.
+pub fn gigabytes(bytes: i64) -> String {
+    const GB: i64 = 1 << 30;
+    match bytes / GB {
+        n if n > 0 && bytes % GB == 0 && n % 1024 == 0 => format!("{} TB", n / 1024),
+        n if n > 0 && bytes % GB == 0 => format!("{} GB", thousands(n)),
+        _ => bytes_display(bytes),
+    }
 }
 
 /// Bytes as the nearest sensible unit. Used for quotas and backup sizes.
@@ -498,200 +651,58 @@ pub fn bytes_display(bytes: i64) -> String {
 /// Member lists are unlimited. Each tier has a monthly email allowance shared
 /// by newsletter and transactional sends, including on yearly subscriptions.
 pub fn default_plans() -> Vec<Plan> {
-    vec![
-        Plan {
-            slug: "starter".into(),
-            name: "Starter".into(),
-            description: "A publication for one person, on your own domain.".into(),
-            price_cents: 900,
-            interval: "month".into(),
-            currency: "USD".into(),
-            price_ids: BTreeMap::new(),
-            max_members: None,
-            max_staff: Some(3),
-            max_newsletters: Some(1),
-            max_automations: Some(3),
-            max_emails_per_period: Some(5000),
-            max_upload_bytes: Some(10 << 20),
-            custom_themes: true,
-            theme_allowlist: vec![],
-            custom_integrations: true,
-            paid_memberships: true,
-            analytics: true,
-            social_web: true,
-            custom_fields: true,
-            public_site_access: true,
-            max_custom_domains: 1,
-            max_storage_bytes: Some(5 << 30),
-            trial_days: 14,
-            sort_order: 1,
-            hidden: false,
-            backup_hours: None,
-            backups_kept: None,
-            memory_mb: None,
-            cpu_percent: None,
-        },
-        Plan {
-            slug: "creator".into(),
-            name: "Creator".into(),
-            description: "A growing publication with a small team behind it.".into(),
-            price_cents: 1500,
-            interval: "month".into(),
-            currency: "USD".into(),
-            price_ids: BTreeMap::new(),
-            max_members: None,
-            max_staff: Some(7),
-            max_newsletters: Some(3),
-            max_automations: Some(10),
-            max_emails_per_period: Some(25000),
-            max_upload_bytes: Some(50 << 20),
-            custom_themes: true,
-            theme_allowlist: vec![],
-            custom_integrations: true,
-            paid_memberships: true,
-            analytics: true,
-            social_web: true,
-            custom_fields: true,
-            public_site_access: true,
-            max_custom_domains: 3,
-            max_storage_bytes: Some(15 << 30),
-            trial_days: 14,
-            sort_order: 2,
-            hidden: false,
-            backup_hours: None,
-            backups_kept: Some(10),
-            memory_mb: Some(1536),
-            cpu_percent: Some(150),
-        },
-        Plan {
-            slug: "business".into(),
-            name: "Business".into(),
-            description: "Unlimited hands, every feature, priority support.".into(),
-            price_cents: 4900,
-            interval: "month".into(),
-            currency: "USD".into(),
-            price_ids: BTreeMap::new(),
-            max_members: None,
-            max_staff: None,
-            max_newsletters: None,
-            max_automations: None,
-            max_emails_per_period: Some(100000),
-            max_upload_bytes: Some(100 << 20),
-            custom_themes: true,
-            theme_allowlist: vec![],
-            custom_integrations: true,
-            paid_memberships: true,
-            analytics: true,
-            social_web: true,
-            custom_fields: true,
-            public_site_access: true,
-            max_custom_domains: 10,
-            max_storage_bytes: Some(50 << 30),
-            trial_days: 14,
-            sort_order: 3,
-            hidden: false,
-            backup_hours: Some(12),
-            backups_kept: Some(20),
-            memory_mb: Some(3072),
-            cpu_percent: Some(200),
-        },
-        Plan {
-            slug: "starter-yearly".into(),
-            name: "Starter".into(),
-            description: "A publication for one person, on your own domain.".into(),
-            price_cents: 8400,
-            interval: "year".into(),
-            currency: "USD".into(),
-            price_ids: BTreeMap::new(),
-            max_members: None,
-            max_staff: Some(3),
-            max_newsletters: Some(1),
-            max_automations: Some(3),
-            max_emails_per_period: Some(5000),
-            max_upload_bytes: Some(10 << 20),
-            custom_themes: true,
-            theme_allowlist: vec![],
-            custom_integrations: true,
-            paid_memberships: true,
-            analytics: true,
-            social_web: true,
-            custom_fields: true,
-            public_site_access: true,
-            max_custom_domains: 1,
-            max_storage_bytes: Some(5 << 30),
-            trial_days: 14,
-            sort_order: 1,
-            hidden: false,
-            backup_hours: None,
-            backups_kept: None,
-            memory_mb: None,
-            cpu_percent: None,
-        },
-        Plan {
-            slug: "creator-yearly".into(),
-            name: "Creator".into(),
-            description: "A growing publication with a small team behind it.".into(),
-            price_cents: 13200,
-            interval: "year".into(),
-            currency: "USD".into(),
-            price_ids: BTreeMap::new(),
-            max_members: None,
-            max_staff: Some(7),
-            max_newsletters: Some(3),
-            max_automations: Some(10),
-            max_emails_per_period: Some(25000),
-            max_upload_bytes: Some(50 << 20),
-            custom_themes: true,
-            theme_allowlist: vec![],
-            custom_integrations: true,
-            paid_memberships: true,
-            analytics: true,
-            social_web: true,
-            custom_fields: true,
-            public_site_access: true,
-            max_custom_domains: 3,
-            max_storage_bytes: Some(15 << 30),
-            trial_days: 14,
-            sort_order: 2,
-            hidden: false,
-            backup_hours: None,
-            backups_kept: Some(10),
-            memory_mb: Some(1536),
-            cpu_percent: Some(150),
-        },
-        Plan {
-            slug: "business-yearly".into(),
-            name: "Business".into(),
-            description: "Unlimited hands, every feature, priority support.".into(),
-            price_cents: 39600,
-            interval: "year".into(),
-            currency: "USD".into(),
-            price_ids: BTreeMap::new(),
-            max_members: None,
-            max_staff: None,
-            max_newsletters: None,
-            max_automations: None,
-            max_emails_per_period: Some(100000),
-            max_upload_bytes: Some(100 << 20),
-            custom_themes: true,
-            theme_allowlist: vec![],
-            custom_integrations: true,
-            paid_memberships: true,
-            analytics: true,
-            social_web: true,
-            custom_fields: true,
-            public_site_access: true,
-            max_custom_domains: 10,
-            max_storage_bytes: Some(50 << 30),
-            trial_days: 14,
-            sort_order: 3,
-            hidden: false,
-            backup_hours: Some(12),
-            backups_kept: Some(20),
-            memory_mb: Some(3072),
-            cpu_percent: Some(200),
-        },
-    ]
+    const GB: i64 = 1 << 30;
+    let starter = Plan {
+        description: "A publication for one person, on your own domain.".into(),
+        price_cents: 900,
+        max_staff: Some(3),
+        max_newsletters: Some(1),
+        max_automations: Some(3),
+        max_emails_per_period: Some(5_000),
+        max_upload_bytes: Some(10 << 20),
+        max_custom_domains: 1,
+        max_storage_bytes: Some(5 * GB),
+        trial_days: 14,
+        sort_order: 1,
+        paid_themes: 0,
+        ..Plan::open("starter", "Starter")
+    };
+    let creator = Plan {
+        description: "A growing publication with a small team behind it.".into(),
+        price_cents: 1_500,
+        max_staff: Some(7),
+        max_newsletters: Some(3),
+        max_automations: Some(10),
+        max_emails_per_period: Some(25_000),
+        max_upload_bytes: Some(50 << 20),
+        max_custom_domains: 3,
+        max_storage_bytes: Some(15 * GB),
+        trial_days: 14,
+        sort_order: 2,
+        backups_kept: Some(10),
+        memory_mb: Some(1_536),
+        cpu_percent: Some(150),
+        paid_themes: 1,
+        ..Plan::open("creator", "Creator")
+    };
+    let business = Plan {
+        description: "Unlimited hands, every feature, priority support.".into(),
+        price_cents: 4_900,
+        max_emails_per_period: Some(100_000),
+        max_upload_bytes: Some(100 << 20),
+        max_custom_domains: 10,
+        max_storage_bytes: Some(50 * GB),
+        trial_days: 14,
+        sort_order: 3,
+        backup_hours: Some(12),
+        backups_kept: Some(20),
+        memory_mb: Some(3_072),
+        cpu_percent: Some(200),
+        ..Plan::open("business", "Business")
+    };
+    let yearly = |p: &Plan, price_cents| Plan { slug: format!("{}-yearly", p.slug), price_cents, interval: "year".into(), ..p.clone() };
+    let years = [yearly(&starter, 8_400), yearly(&creator, 13_200), yearly(&business, 39_600)];
+    [starter, creator, business].into_iter().chain(years).collect()
 }
 
 /// The plan the owner's own sites are on.
@@ -700,38 +711,7 @@ pub const INTERNAL: &str = "internal";
 /// Everything, without limits. Built in rather than in the catalogue, so it is
 /// never sold, listed or edited by accident.
 pub fn internal_plan() -> Plan {
-    Plan {
-        slug: INTERNAL.into(),
-        name: "Own site".into(),
-        description: "For the platform's own sites.".into(),
-        price_cents: 0,
-        interval: "month".into(),
-        currency: "USD".into(),
-        price_ids: BTreeMap::new(),
-        max_members: None,
-        max_staff: None,
-        max_newsletters: None,
-        max_automations: None,
-        max_emails_per_period: None,
-        max_upload_bytes: None,
-        custom_themes: true,
-        theme_allowlist: vec![],
-        custom_integrations: true,
-        paid_memberships: true,
-        analytics: true,
-        social_web: true,
-        custom_fields: true,
-        public_site_access: true,
-        max_custom_domains: i64::MAX,
-        max_storage_bytes: None,
-        trial_days: 0,
-        sort_order: 0,
-        hidden: true,
-        backup_hours: None,
-        backups_kept: None,
-        memory_mb: None,
-        cpu_percent: None,
-    }
+    Plan { description: "For the platform's own sites.".into(), hidden: true, ..Plan::open(INTERNAL, "Own site") }
 }
 
 /// The plan a site is put on when its subscription lapses.
@@ -742,21 +722,13 @@ pub fn internal_plan() -> Plan {
 /// deleted — which is the difference between suspended and cancelled.
 pub fn suspended_plan() -> Plan {
     Plan {
-        slug: "suspended".into(),
-        name: "Suspended".into(),
         description: "Billing needs attention.".into(),
-        price_cents: 0,
-        interval: "month".into(),
-        currency: "USD".into(),
-        price_ids: BTreeMap::new(),
         max_members: Some(0),
-        max_staff: None,
         max_newsletters: Some(0),
         max_automations: Some(0),
         max_emails_per_period: Some(0),
         max_upload_bytes: Some(0),
         custom_themes: false,
-        theme_allowlist: vec![],
         custom_integrations: false,
         paid_memberships: false,
         analytics: false,
@@ -766,13 +738,10 @@ pub fn suspended_plan() -> Plan {
         public_site_access: false,
         max_custom_domains: 0,
         max_storage_bytes: Some(0),
-        trial_days: 0,
+        paid_themes: 0,
         sort_order: 99,
         hidden: true,
-        backup_hours: None,
-        backups_kept: None,
-        memory_mb: None,
-        cpu_percent: None,
+        ..Plan::open("suspended", "Suspended")
     }
 }
 
@@ -792,7 +761,7 @@ mod tests {
             "newsletters",
             "limitAutomations",
             "emails",
-            "uploads", "storage",
+            "uploads", "storage", "limitApps",
             "customIntegrations",
             "customThemes",
             "limitStripeConnect",
@@ -978,11 +947,43 @@ mod tests {
     }
 
     #[test]
+    fn extras_add_to_what_the_plan_has_and_never_limit_the_unlimited() {
+        let extras: BTreeMap<String, i64> = [("storage", 10i64 << 30), ("emails", 5_000), ("domains", 2), ("traffic", 1 << 30)].map(|(k, v)| (k.to_string(), v)).into();
+        let p = default_plans()[0].clone().with_extras(&extras);
+        assert_eq!((p.max_storage_bytes, p.email_allowance(), p.max_custom_domains, p.max_traffic_bytes), (Some(15 << 30), 10_000, 3, None));
+        assert_eq!(internal_plan().with_extras(&extras).email_limit(), None);
+    }
+
+    #[test]
+    fn a_plan_without_some_apps_says_which_it_has() {
+        let mut p = default_plans()[0].clone();
+        let limit = |p: &Plan| p.host_settings("2026-01-01", "")["limits"]["limitApps"]["allowlist"].clone();
+        assert!(limit(&p).is_null());
+        p.apps = Some(vec!["events".into()]);
+        assert_eq!(limit(&p), json!(["events"]));
+        assert!(p.features().contains(&"Events".to_string()));
+        p.apps = Some(vec![]);
+        assert_eq!(limit(&p), json!(["none"]), "an empty list would be no limit");
+    }
+
+    #[test]
+    fn a_name_or_a_price_id_is_not_new_terms_and_a_limit_is() {
+        let was = default_plans()[0].clone();
+        let mut now = was.clone();
+        (now.name, now.hidden, now.version) = ("First".into(), true, 4);
+        now.price_ids.insert("polar".into(), "x".into());
+        assert!(was.same_terms(&now));
+        now.max_staff = Some(4);
+        assert!(!was.same_terms(&now));
+    }
+
+    #[test]
     fn formats_money_and_bytes() {
         let p = &default_plans()[0];
         assert_eq!(p.price_display(), "$9");
         assert_eq!(bytes_display(2 << 30), "2.0 GB");
         assert_eq!(thousands(1_000_000), "1,000,000");
+        assert_eq!((gigabytes(5 << 30), gigabytes(1 << 40), gigabytes(1 << 29)), ("5 GB".into(), "1 TB".into(), "512 MB".into()));
     }
 
     #[test]

@@ -40,7 +40,7 @@ pub fn amount(cents: i64, currency: &str) -> String {
 }
 
 /// Several currencies are never added up into one.
-fn amounts(net: &BTreeMap<String, i64>) -> String {
+pub fn amounts(net: &BTreeMap<String, i64>) -> String {
     let all: Vec<String> = net.iter().filter(|(_, n)| **n != 0).map(|(c, n)| amount(*n, c)).collect();
     if all.is_empty() { "—".into() } else { all.join(" + ") }
 }
@@ -170,6 +170,7 @@ pub async fn everybody(state: &AppState) -> Result<Vec<Subscriber>> {
         subscriptions.entry(s.account_id.clone()).or_default().push(s);
     }
     let last = pro_db::usage::latest_all(&state.db).await?;
+    let over = pro_db::overuse::all(&state.db).await?;
     let mut paid = money::totals(&state.db).await?;
     let mut labels = kept::labels(&state.db).await?;
     Ok(pro_db::accounts::list(&state.db, None, 100_000, 0)
@@ -180,7 +181,7 @@ pub async fn everybody(state: &AppState) -> Result<Vec<Subscriber>> {
             let closest = sites
                 .iter()
                 .filter(|t| t.status == TenantStatus::Active)
-                .filter_map(|t| crate::usage::closest(&crate::usage::limits(t, live.plan_for(t).as_ref(), last.get(&t.id))))
+                .filter_map(|t| crate::usage::closest(&crate::usage::limits(t, live.plan_for(t).as_ref(), last.get(&t.id), over.get(&(t.id.clone(), "traffic".to_string())).map(|o| o.used).unwrap_or(0))))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
             Subscriber {
                 closest,
@@ -274,7 +275,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query
         ));
 
         let rows: String = found.iter().skip((page - 1) * SHOWN).take(SHOWN).map(|s| {
-            let plans = s.sites.iter().filter(|t| t.billing_mode != BillingMode::Internal).map(|t| state.live().plan(&t.plan_slug).map(|p| p.name).unwrap_or_else(|| t.plan_slug.clone())).collect::<std::collections::BTreeSet<_>>();
+            let plans = s.sites.iter().filter(|t| t.billing_mode != BillingMode::Internal).map(|t| state.live().plan_for(t).map(|p| p.name).unwrap_or_else(|| t.plan_slug.clone())).collect::<std::collections::BTreeSet<_>>();
             format!(
                 r#"<tr><td><a class="lead" href="/owner/customers/{id}">{email}</a><span class="sub">{name}{labels}</span></td><td>{standing}</td><td>{plans}</td><td class="num">{sites}</td><td class="num">{paid}</td><td>{closest}</td><td class="muted">{seen}</td><td class="muted">{joined}</td></tr>"#,
                 id = attr(&s.account.id),
@@ -313,7 +314,7 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query
 
 /// A cell for a spreadsheet. One that starts with `=` would be run as a
 /// formula, and customers choose their own names.
-fn cell(text: &str) -> String {
+pub fn cell(text: &str) -> String {
     let risky = text.starts_with(['=', '+', '-', '@', '\t', '\r']) && text.parse::<f64>().is_err();
     format!("\"{}{}\"", if risky { "'" } else { "" }, text.replace('"', "\"\""))
 }
@@ -341,13 +342,13 @@ pub async fn csv(State(state): State<AppState>, headers: HeaderMap, Query(query)
     }.await)
 }
 
-fn file(name: &str, kind: &'static str, body: String) -> Response {
+pub fn file(name: &str, kind: &'static str, body: impl Into<axum::body::Body>) -> Response {
     ([
         (header::CONTENT_TYPE, kind.to_string()),
         (header::CONTENT_DISPOSITION, format!(r#"attachment; filename="{name}""#)),
         (header::CACHE_CONTROL, "private, no-store".into()),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
-    ], body).into_response()
+    ], body.into()).into_response()
 }
 
 pub async fn save_list(State(state): State<AppState>, headers: HeaderMap, Form(form): Form<HashMap<String, String>>) -> Response {
@@ -454,7 +455,7 @@ async fn overview_part(state: &AppState, member: &Staff, a: &Account, tenants: &
     let mut rows = String::new();
     for t in &there {
         let last = pro_db::usage::latest(&state.db, &t.id).await?;
-        if let Some(c) = crate::usage::closest(&crate::usage::limits(t, live.plan_for(t).as_ref(), last.as_ref())) {
+        if let Some(c) = crate::usage::closest(&crate::usage::limits(t, live.plan_for(t).as_ref(), last.as_ref(), crate::usage::traffic_of(&pro_db::overuse::for_tenant(&state.db, &t.id).await?))) {
             if closest.is_none_or(|was| c.0 > was.0) {
                 closest = Some(c);
             }
@@ -482,8 +483,11 @@ async fn overview_part(state: &AppState, member: &Staff, a: &Account, tenants: &
 
     let current: Vec<&Subscription> = subs.iter().filter(|s| s.is_entitled()).collect();
     let mut per_month: BTreeMap<String, i64> = BTreeMap::new();
-    for p in current.iter().filter(|s| s.status == "active" && s.provider != "manual").filter_map(|s| live.plan(&s.plan_slug)) {
-        *per_month.entry(p.currency.to_uppercase()).or_insert(0) += if p.interval == "year" { p.price_cents / 12 } else { p.price_cents };
+    for s in &subs {
+        *per_month.entry(s.currency.clone().unwrap_or_else(|| "USD".into()).to_uppercase()).or_insert(0) += s.per_month();
+    }
+    for e in pro_db::extras::for_account(&state.db, &a.id).await? {
+        *per_month.entry(e.currency.to_uppercase()).or_insert(0) += e.per_month();
     }
     let next = current.iter().filter(|s| !s.cancel_at_period_end).filter_map(|s| if s.is_trialing() { s.trial_ends_at.clone().map(|d| (d, "trial ends")) } else if s.provider != "manual" { s.current_period_end.clone().map(|d| (d, "renews")) } else { None }).min();
     let ending = current.iter().filter(|s| s.cancel_at_period_end).filter_map(|s| s.current_period_end.clone()).min();
@@ -579,9 +583,13 @@ pub fn payment_table(list: &[Payment], sites: &[Tenant], owner: bool) -> String 
         };
         let site = p.tenant_id.as_ref().and_then(|id| sites.iter().find(|t| t.id == *id)).map(|t| t.name.as_str()).unwrap_or("—");
         let mut links = Vec::new();
-        // The address came from a payment provider, but it is still checked.
-        if let Some(url) = p.invoice_url.as_deref().filter(|u| u.starts_with("https://")) {
-            links.push(format!(r#"<a class="btn text small" href="{}" target="_blank" rel="noopener noreferrer">{}</a>"#, attr(url), if p.is_refund() { "Receipt" } else { "Invoice" }));
+        let base = if owner { "/owner/payments" } else { "/dashboard/billing/payments" };
+        if p.is_paid() {
+            links.push(format!(r#"<a class="btn text small" href="{base}/{}/pdf">PDF</a>"#, attr(&p.id)));
+        }
+        // Theirs is the one for the tax office, when they are the seller.
+        if p.invoice_url.is_some() || (p.is_paid() && !p.is_refund() && matches!(p.provider.as_str(), "polar" | "paddle")) {
+            links.push(format!(r#"<a class="btn text small" href="{base}/{}/invoice" target="_blank" rel="noopener">{}’s {}</a>"#, attr(&p.id), esc(&capital(&p.provider)), if p.is_refund() { "receipt" } else { "invoice" }));
         }
         if let Some(url) = at_provider(p).filter(|_| owner) {
             links.push(format!(r#"<a class="btn text small" href="{}" target="_blank" rel="noopener noreferrer">Open in {}</a>"#, attr(&url), esc(&capital(&p.provider))));
@@ -589,7 +597,7 @@ pub fn payment_table(list: &[Payment], sites: &[Tenant], owner: bool) -> String 
         format!(
             r#"<tr><td>{at}<span class="sub">{number}</span></td><td>{what}</td><td>{site}</td><td class="num">{amount}{extra}</td><td class="end">{links}</td></tr>"#,
             at = esc(&pro_core::parse_iso(&p.paid_at).map(|d| d.format("%-d %B %Y").to_string()).unwrap_or_default()),
-            number = esc(p.invoice_number.as_deref().unwrap_or("")),
+            number = esc(&if p.number > 0 { format!("No. {}", crate::invoices::number(p)) } else { p.invoice_number.clone().unwrap_or_default() }),
             site = esc(site),
             amount = esc(&amount(if p.is_refund() { -p.amount } else { p.amount }, &p.currency)),
             extra = {
@@ -627,7 +635,7 @@ async fn payments_part(state: &AppState, member: &Staff, a: &Account, tenants: &
                 format!(r#"<form method="post" action="/owner/subscriptions/{}/attach" class="inline" style="gap:6px;align-items:center">{}<button class="btn tonal small" type="submit">Attach</button></form>"#, attr(&s.id), view::selbox("tenant_id", &options, false, "Site"))
             }
         } else { String::new() };
-        let plan = live.plan(&s.plan_slug);
+        let plan = live.plan(&s.plan_slug).or_else(|| live.plan_at(&s.plan_slug, 1));
         let when = if s.is_trialing() { format!("Trial ends {}", view::when(s.trial_ends_at.as_deref())) }
             else if s.cancel_at_period_end { format!("Ends {}", view::when(s.current_period_end.as_deref())) }
             else if s.status == "past_due" { format!("Late since {}", view::when(s.past_due_since.as_deref())) }
@@ -636,7 +644,10 @@ async fn payments_part(state: &AppState, member: &Staff, a: &Account, tenants: &
         format!(
             r#"<tr><td><span class="lead">{plan}</span><span class="sub">{price}</span></td><td>{site}</td><td>{status}<span class="sub">{when}</span></td><td>{provider}<span class="sub mono wrap">{pid}</span></td><td class="muted">{since}</td><td class="end">{end}</td></tr>"#,
             plan = esc(&plan.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| s.plan_slug.clone())),
-            price = esc(&plan.as_ref().map(|p| format!("{} / {}", p.price_display(), p.interval)).unwrap_or_default()),
+            price = esc(&match (s.amount, s.billing_interval.as_deref()) {
+                (Some(n), Some(every)) => format!("{} / {every}{}", amount(n, s.currency.as_deref().unwrap_or("USD")), s.coupon.as_ref().map(|c| format!(", coupon {c}")).unwrap_or_default()),
+                _ => plan.as_ref().map(|p| format!("{} / {}", p.price_display(), p.interval)).unwrap_or_default(),
+            }),
             site = esc(s.tenant_id.as_ref().and_then(|id| tenants.iter().find(|t| t.id == *id)).map(|t| t.name.as_str()).unwrap_or("Not attached")),
             status = esc(&capital(&s.status.replace('_', " "))),
             when = esc(&when),
@@ -646,6 +657,19 @@ async fn payments_part(state: &AppState, member: &Staff, a: &Account, tenants: &
         )
     }).collect();
     out.push_str(&view::table(&["Plan", "Site", "Status", "Through", "Since", "end:"], &if rows.is_empty() { view::empty_row(6, "No subscriptions.") } else { rows }));
+    let extras = pro_db::extras::for_account(&state.db, &a.id).await?;
+    if !extras.is_empty() {
+        out.push_str(&view::section("Extras"));
+        let rows: String = extras.iter().map(|e| format!(
+            r#"<tr><td class="lead">{}</td><td>{}</td><td>{}</td><td class="num">{}</td><td class="muted">{}</td></tr>"#,
+            esc(&if e.name.is_empty() { pro_core::extras::adds_text(pro_core::extras::Kind::parse(&e.kind).unwrap_or(pro_core::extras::Kind::Storage), e.adds) } else { e.name.clone() }),
+            esc(tenants.iter().find(|t| t.id == e.tenant_id).map(|t| t.name.as_str()).unwrap_or("—")),
+            esc(&if e.is_given() && e.is_on() { "Free of charge".to_string() } else { capital(&e.status.replace('_', " ")) }),
+            esc(&if e.is_given() { "—".to_string() } else { format!("{} / {}", amount(e.amount, &e.currency), e.billing_interval) }),
+            esc(&view::when(Some(&e.created_at))),
+        )).collect();
+        out.push_str(&view::table(&["Extra", "Site", "Status", "num:Price", "Since"], &rows));
+    }
     out.push_str(&view::section("Payments"));
     out.push_str(&payment_table(&list, tenants, true));
     out.push_str(r#"<p class="hint">Written down as the payment provider reports them, from this version on. Refunds are made at the provider and then appear here.</p>"#);
@@ -729,6 +753,8 @@ async fn manage_part(state: &AppState, member: &Staff, a: &Account, tenants: &[T
             &esc(&format!("{}{}", state.live().plan_for(t).map(|p| format!("{} plan", p.name)).unwrap_or_default(), if t.status == TenantStatus::Suspended { ", suspended" } else { "" })),
             &format!(r#"<a class="btn outlined small" href="/owner/sites/{}/settings">Change plan or suspend</a>"#, attr(&t.id)))).collect()
     }));
+
+    out.push_str(&crate::site_themes::rights_part(state, &a.id, true).await?);
 
     out.push_str(&view::section("Account"));
     let mut rows = view::row("download", "blue", "Export their data", "One file with everything this platform knows about them: profile, sites, payments, emails and history. A site’s own content comes with its backup.",
@@ -859,7 +885,7 @@ pub async fn give_time(State(state): State<AppState>, headers: HeaderMap, Path(i
         }
         // Closed for money only: one shut for another reason stays shut.
         if t.is_suspended_for_billing() {
-            let plan = state.live().plan(&t.plan_slug).ok_or_else(|| ProError::Config("this site's plan is not in the catalogue".into()))?;
+            let plan = state.live().plan_for(&t).ok_or_else(|| ProError::Config("this site's plan is not in the catalogue".into()))?;
             let fresh = pro_db::tenants::get(&state.db, &t.id).await?;
             crate::agent::unsuspend_site(&state, &fresh, &plan).await?;
         }

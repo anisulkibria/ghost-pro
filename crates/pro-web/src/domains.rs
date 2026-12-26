@@ -758,7 +758,7 @@ async fn customer_list_inner(
         !matches!(t.status, pro_core::TenantStatus::Deleted | pro_core::TenantStatus::PendingDeletion)
     }) {
         any_site = true;
-        let allowance = live.plan(&t.plan_slug).map(|p| p.max_custom_domains).unwrap_or(0);
+        let allowance = live.plan_for(t).map(|p| p.max_custom_domains).unwrap_or(0);
         let used = listings
             .iter()
             .filter(|l| l.domain.tenant_id == t.id && l.domain.kind == DomainKind::Custom)

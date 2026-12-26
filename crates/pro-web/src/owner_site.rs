@@ -408,6 +408,7 @@ async fn settings_part(state: &AppState, can: bool, t: &Tenant) -> Result<String
         id = attr(&t.id),
         plan = view::select("plan", "Plan", &plans(&t.plan_slug), None, false),
     ));
+    out.push_str(&crate::selling::owner_part(state, t, can).await?);
     out.push_str(&view::section("Actions"));
     let mut rows = String::new();
     rows.push_str(&view::row("shield", if t.allows_support() { "green" } else { "slate" }, "Signing in to help",

@@ -226,6 +226,7 @@ pub fn storage_filling(
     used: &str,
     limit: &str,
     full: bool,
+    offer: &str,
     link: &str,
 ) -> Message {
     let title = if full { format!("{site} has run out of storage") } else { format!("{site} is running out of storage") };
@@ -234,13 +235,25 @@ pub fn storage_filling(
     } else {
         "When it is full, the site keeps working but nothing new can be uploaded."
     };
-    let body = format!("It uses {used} of the {limit} in your plan. {after} Delete files you no longer need, or move to a larger plan.");
+    let body = format!("It uses {used} of the {limit} in your plan. {after} Delete files you no longer need, or move to a larger plan. {offer}");
+    let body = body.trim_end();
     Message {
         to: to.into(),
         to_name: Some(name.into()),
         subject: title.clone(),
         text: format!("{title}.\n\n{body}\n\n{link}"),
-        html: Some(wrap(platform, &esc(&title), &format!("<p>{body}</p>"), Some(("Open your site", link)))),
+        html: Some(wrap(platform, &esc(&title), &format!("<p>{}</p>", esc(body)), Some(("Open your site", link)))),
+    }
+}
+
+/// Something about one site its owner should know, in a few sentences.
+pub fn about_a_site(platform: &str, to: &str, name: &str, title: &str, paragraphs: &[&str], label: &str, link: &str) -> Message {
+    Message {
+        to: to.into(),
+        to_name: Some(name.into()),
+        subject: title.into(),
+        text: format!("{title}.\n\n{}\n\n{link}", paragraphs.join("\n\n")),
+        html: Some(wrap(platform, &esc(title), &paragraphs.iter().map(|p| format!("<p>{}</p>", esc(p))).collect::<String>(), Some((label, link)))),
     }
 }
 

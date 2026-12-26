@@ -380,6 +380,7 @@ pub async fn start(state: &AppState, n: New<'_>) -> Result<Tenant> {
         state.config.tenants.port_floor, state.config.tenants.port_ceiling,
     )
     .await?;
+    pro_db::tenants::set_plan(&state.db, &tenant.id, &n.plan.slug, n.plan.version).await?;
     pro_db::domains::add(&state.db, &tenant.id, &host, DomainKind::Subdomain, true).await?;
     let whole = n.content.is_whole_site();
     let mut setup = Setup { content: n.content, owner_name: n.owner_name, owner_email: n.owner_email, pay_first: n.pay_first, ..Default::default() };

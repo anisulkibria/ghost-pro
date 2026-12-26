@@ -46,6 +46,8 @@ pub(crate) enum Tab {
     Updates,
     Account,
     Backups,
+    /// Revenue, plans, extras, coupons.
+    Money,
     /// None of them: it is not a place.
     Search,
 }
@@ -57,6 +59,7 @@ fn nav(active: Tab) -> Vec<NavItem> {
         NavItem::new("My sites", "/owner/mine", "rocket", "pink", active == Tab::Mine),
         NavItem::new("Customer sites", "/owner/sites", "sites", "green", active == Tab::Sites),
         NavItem::new("Subscribers", "/owner/customers", "people", "purple", active == Tab::Customers),
+        NavItem::new("Revenue", "/owner/revenue", "billing", "green", active == Tab::Money),
         NavItem::new("Domains", "/owner/domains", "globe", "blue", active == Tab::Domains),
         NavItem::new("Backups", "/owner/backups", "archive", "green", active == Tab::Backups),
         NavItem::new("Themes", "/owner/themes", "palette", "amber", active == Tab::Themes),
@@ -240,18 +243,8 @@ async fn overview_inner(
     let sub_count =
         |name: &str| subs.iter().find(|(s, _)| s == name).map(|(_, n)| *n).unwrap_or(0);
 
-    // Monthly recurring revenue from entitling subscriptions, which is the one
-    // number an operator checks first.
-    let by_plan = pro_db::subscriptions::paying_by_plan(&state.db).await?;
-    let mrr_cents: i64 = by_plan
-        .iter()
-        .filter_map(|(slug, n)| {
-            live.plan(slug).map(|p| {
-                let monthly = if p.interval == "year" { p.price_cents / 12 } else { p.price_cents };
-                monthly * n
-            })
-        })
-        .sum();
+    // The one number an operator checks first.
+    let monthly = crate::revenue::monthly(state).await?;
 
     let jobs = pro_db::jobs::count_by_status(&state.db).await?;
     let failed_jobs =
@@ -359,8 +352,8 @@ notification is refused and paid sites stay closed.
     ));
     body.push_str(&view::metric("Subscribers", &view::number(accounts), None));
     body.push_str(&view::metric(
-        "MRR",
-        &format!("${}", view::number(mrr_cents / 100)),
+        "Every month",
+        &if monthly.is_empty() { "$0".to_string() } else { crate::subscribers::amounts(&monthly) },
         Some("from paid subscriptions"),
     ));
     body.push_str("</div>");
@@ -533,9 +526,9 @@ pub async fn set_plan(
         if tenant.is_own() {
             return Err(ProError::BadRequest("Your own site needs no plan. Hand it over to a customer to give it one.".into()));
         }
-        let plan = live
-            .plan(form.plan.trim())
-            .filter(|p| p.slug != pro_core::plans::INTERNAL)
+        let plan = Some(form.plan.trim())
+            .filter(|p| *p != pro_core::plans::INTERNAL)
+            .and_then(|p| live.plan_on(&tenant, p))
             .ok_or_else(|| ProError::BadRequest("Unknown plan.".into()))?;
 
         crate::agent::apply_plan(&state, &tenant, &plan)
@@ -807,6 +800,9 @@ const SETTINGS_SECTIONS: &[SettingsSection] = &[
     SettingsSection { slug: "general", title: "General settings", group: "Platform", icon: "settings", tint: "pink", summary: "Platform name, support email, site hosting" },
     SettingsSection { slug: "signup", title: "Signup & security", group: "Signup", icon: "shield", tint: "teal", summary: "Account registration, email verification, disposable addresses" },
     SettingsSection { slug: "billing", title: "Billing", group: "Billing", icon: "billing", tint: "green", summary: "Payment providers, credentials, checkout, payment recovery" },
+    SettingsSection { slug: "invoices", title: "Invoices", group: "Invoices", icon: "billing", tint: "teal", summary: "Your name, address and tax number on invoices and receipts" },
+    SettingsSection { slug: "limits", title: "Limits", group: "Limits", icon: "speed", tint: "amber", summary: "What happens to a site over its traffic allowance" },
+    SettingsSection { slug: "themes", title: "Theme shop", group: "Theme shop", icon: "palette", tint: "purple", summary: "Where bought themes are looked up" },
     SettingsSection { slug: "email", title: "Email", group: "Mail", icon: "mail", tint: "blue", summary: "Transactional email, Amazon SES, Mailgun, usage limits" },
     SettingsSection { slug: "demos", title: "Theme demos", group: "Demos", icon: "palette", tint: "amber", summary: "Address, visitor sign-in, strip with the price, daily reset" },
     SettingsSection { slug: "backups", title: "Backups", group: "Backups", icon: "archive", tint: "green", summary: "Encrypted copies away from this server, Cloudflare R2 and other S3 storage" },
@@ -932,7 +928,7 @@ async fn settings_inner(
     }
     for (path, title, detail, icon, tint) in [
         ("/owner/staff", "Staff", "People, roles, console access", "people", "teal"),
-        ("/owner/plans", "Plans", "Email allowances, product IDs, pricing", "billing", "green"),
+        ("/owner/plans", "Plans", "Prices, limits, extras, coupons", "billing", "green"),
         ("/owner/activity", "History", "Platform activity, audit log", "history", "slate"),
     ] {
         if words.is_empty() || matches(&format!("{title} {detail}")) {
@@ -1051,7 +1047,7 @@ async fn settings_group_inner(
         body.push_str(&crate::offsite::settings_extra(state).await?);
     }
     if section.slug == "billing" {
-        let related = settings_link("/owner/plans", "Plans & email allowances", "Monthly email allowances and payment product IDs for every plan.", "key", "teal");
+        let related = settings_link("/owner/plans", "Plans", "Prices, limits and the product each plan is at the payment provider.", "key", "teal");
         body.push_str(&view::section("Related settings"));
         body.push_str(&format!(r#"<div class="card rows settings-directory">{related}</div>"#));
     }
@@ -1363,272 +1359,7 @@ async fn save_settings_inner(
 // Plans — which product each plan is, at each provider
 // ---------------------------------------------------------------------------
 
-/// The screen that makes a platform able to charge.
-///
-/// A plan's limits, price and name are deployment decisions and live in
-/// `pro.json`. Its *product id at a provider* is not: it is created in the
-/// provider's own dashboard, often after the platform is already running, and
-/// until it is set that plan cannot be bought. Leaving it in the config file
-/// meant an operator had to edit JSON on the server and restart to start
-/// selling — so it is here, saved as the `billing.priceIds` override.
-pub async fn plans_page(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    reply::or_page_or_signin(
-        "/owner/signin",
-        &chrome,
-        plans_inner(&state, chrome.theme, &headers, &query).await,
-    )
-}
-
-/// What each provider calls the thing a plan maps to, and where to find it.
-///
-fn price_id_hint(provider: &str) -> (&'static str, &'static str) {
-    match provider {
-        "stripe" => (
-            "Price ID",
-            "price_… from the product's pricing section. Not the product id (prod_…).",
-        ),
-        "paddle" => ("Price ID", "pri_… from Catalogue → Products → the price."),
-        "polar" => (
-            "Product ID",
-            "Copy the recurring product UUID from Polar. Use a separate product for each billing interval.",
-        ),
-        "gumroad" => (
-            "Product permalink",
-            "The part after /l/ in the product's url. Gumroad has no checkout API, so \
-             this is what the customer is sent to.",
-        ),
-        _ => ("Price ID", "The provider's id for this plan."),
-    }
-}
-
-async fn plans_inner(
-    state: &AppState,
-    theme: Theme,
-    headers: &HeaderMap,
-    query: &HashMap<String, String>,
-) -> Result<Response> {
-    let member = auth::staff(state, headers).await?;
-    let live = state.live();
-    let is_owner = member.can(StaffRole::Owner);
-    let active = live.billing_provider();
-
-    // Every provider with credentials, plus whichever is active even if it is
-    // half-configured — an operator fixing a broken provider needs to see its
-    // fields, not have them hidden because it does not work yet.
-    let mut providers = live.configured_providers();
-    if active != "none" && !providers.contains(&active) {
-        providers.push(active.clone());
-    }
-
-    let mut body = view::page_head(
-        "Plans",
-        &format!(
-            "Email allowances, backups and payment product ids. {}",
-            match active.as_str() {
-                "none" => "No provider is selected, so nothing is being charged.".to_string(),
-                other => format!(
-                    r#"New checkouts go to <strong>{}</strong>."#,
-                    esc(other)
-                ),
-            }
-        ),
-        "",
-    );
-
-    body.push_str(&view::banner(BannerKind::Info, r#"Newsletter recipients and transactional emails share one monthly allowance, including on yearly subscriptions. Configure the default auto-stop behavior in <a href="/owner/settings/email">Email settings</a>, or override it in a site's details."#));
-
-    if providers.is_empty() {
-        body.push_str(&view::banner(
-            BannerKind::Info,
-            r#"No payment provider is configured, so there are no product ids to set.
-<a href="/owner/settings/billing">Choose a provider</a> first."#,
-        ));
-    }
-
-    // The gap that stops a platform selling: the active provider is set, but
-    // no plan names a product at it. Said here, where it can be fixed.
-    let sellable: Vec<&pro_core::Plan> = live
-        .config()
-        .plans
-        .iter()
-        .filter(|p| live.plan(&p.slug).map(|x| x.is_purchasable(&active)).unwrap_or(false))
-        .collect();
-    if active != "none" && sellable.is_empty() {
-        body.push_str(&view::banner(
-            BannerKind::Error,
-            &format!(
-                "<strong>Nothing can be bought yet.</strong> No plan has a {} id, so every \
-                 checkout would fail. Fill one in below.",
-                esc(&active)
-            ),
-        ));
-    }
-
-    let plans = live.plans();
-    let mut cards = String::new();
-    for plan in &plans {
-        let fields: String = providers
-            .iter()
-            .map(|provider| {
-                let (label, hint) = price_id_hint(provider);
-                let value = plan.price_ids.get(provider).cloned().unwrap_or_default();
-                // The field name carries both halves of the key, so the
-                // handler can rebuild the map without a second source of
-                // truth about which plans and providers exist.
-                let name = format!("id.{}.{}", plan.slug, provider);
-                format!(
-                    r#"<div>{field}<p class="hint">{hint}</p></div>"#,
-                    field = view::field_full(
-                        &name,
-                        &format!("{} — {label}", title_case(provider)),
-                        "text",
-                        &value,
-                        None,
-                        &format!(
-                            r#" autocapitalize="none" spellcheck="false"{}"#,
-                            view::flag("disabled", !is_owner)
-                        ),
-                    ),
-                    hint = esc(hint),
-                )
-            })
-            .collect();
-
-        let status = if active == "none" {
-            view::status_pill("Not charged", PillKind::Idle)
-        } else if plan.is_purchasable(&active) {
-            view::status_pill("On sale", PillKind::Ok)
-        } else if plan.hidden {
-            view::status_pill("Hidden", PillKind::Idle)
-        } else {
-            view::status_pill("Cannot be bought", PillKind::Bad)
-        };
-
-        cards.push_str(&format!(
-            r#"<div class="card padded" style="margin-bottom:16px">
-<div class="toggle-row" style="margin-bottom:14px">
-<div class="label"><b>{name}</b><span>{price} / {interval}, <code>{slug}</code></span></div>
-{status}</div>
-<div class="grid2">{fields}</div></div>"#,
-            name = esc(&plan.name),
-            price = esc(&plan.price_display()),
-            interval = esc(&plan.interval),
-            slug = esc(&plan.slug),
-            status = status,
-            fields = format!(r#"<div>{email}<p class="hint">Newsletter recipients and transactional emails per month, including on yearly billing. 0 stops sending when auto-stop is enabled.</p></div>
-<div>{hours}</div><div>{kept}<p class="hint">Older ones are removed. Those made before a restore or an update are kept apart from these.</p></div>
-<div>{memory}<p class="hint">Memory one site may use, 0 for no limit. A site that needs more is stopped, and starts again on the next visit.{unkept}</p></div>
-<div>{cpu}<p class="hint">100 is one whole processor core, 0 is no limit.</p></div>{fields}"#,
-                memory=view::field_full(&format!("memory.{}",plan.slug),"Memory (MB)","number",&plan.share().0.unwrap_or(0).to_string(),None,&format!(r#" min="0" step="1"{}"#,view::flag("disabled",!is_owner))),
-                cpu=view::field_full(&format!("cpu.{}",plan.slug),"Processor (% of a core)","number",&plan.share().1.unwrap_or(0).to_string(),None,&format!(r#" min="0" max="6400" step="1"{}"#,view::flag("disabled",!is_owner))),
-                unkept=if state.config.tenants.isolation == pro_core::config::Isolation::Systemd { "" } else { " Not enforced on this server: sites are not kept apart here." },
-                hours=view::select(&format!("hours.{}",plan.slug),"Backups",&backup_options(plan.backup_every()),None,!is_owner),
-                kept=view::field_full(&format!("kept.{}",plan.slug),"Backups kept","number",&plan.backups_to_keep().to_string(),None,&format!(r#" min="1" max="90" step="1"{}"#,view::flag("disabled",!is_owner))),
-                email=view::field_full(&format!("emails.{}",plan.slug),"Monthly email allowance","number",&plan.email_allowance().to_string(),None,&format!(r#" min="0" max="1000000000" step="1"{}"#,view::flag("disabled",!is_owner)))),
-        ));
-    }
-
-    if !cards.is_empty() {
-        body.push_str(&format!(
-            r#"<form method="post" action="/owner/plans">{cards}
-<button class="btn" type="submit"{disabled}>{check} Save plans</button></form>"#,
-            cards = cards,
-            disabled = view::flag("disabled", !is_owner),
-            check = view::svg("check"),
-        ));
-    }
-
-    // Where each provider has to send its events, spelled out — this is the
-    // step most often got wrong, and nothing works without it.
-    body.push_str(&view::section("Webhook endpoints"));
-    body.push_str(&view::banner(
-        BannerKind::Info,
-        "A subscription is only kept in step by its provider's webhooks: renewals, \
-         cancellations and recovered payments all arrive that way. Add the endpoint for \
-         whichever provider you use, with its signing secret in Settings.",
-    ));
-    let hook_rows: String = BILLING_PROVIDERS
-        .iter()
-        .map(|provider| {
-            let url = state.url(&format!("/webhooks/{provider}"));
-            format!(
-                r#"<tr><td><span class="lead">{name}</span>{active_chip}</td>
-<td class="mono wrap">{url}</td><td class="wrap muted">{events}</td></tr>"#,
-                name = title_case(provider),
-                active_chip = if *provider == active {
-                    r#" <span class="chip tonal">Active</span>"#
-                } else {
-                    ""
-                },
-                url = esc(&if *provider == "gumroad" {
-                    // Gumroad signs nothing, so its token rides in the URL.
-                    format!("{url}?token=<your ping token>")
-                } else {
-                    url
-                }),
-                events = esc(webhook_events(provider)),
-            )
-        })
-        .collect();
-    body.push_str(&view::table(&["Provider", "Endpoint", "Events to enable"], &hook_rows));
-
-    if !is_owner {
-        body.push_str(&format!(
-            r#"<p class="footnote">Product ids can only be changed by the {} role.</p>"#,
-            esc(StaffRole::Owner.label())
-        ));
-    }
-
-    Ok(shell(
-        state,
-        theme,
-        "Plans",
-        Tab::Settings,
-        &member,
-        Flash::from_query(query).as_ref(),
-        &body,
-    ))
-}
-
-fn backup_options(now: i64) -> String {
-    let mut every = vec![(6, "Every 6 hours"), (12, "Twice a day"), (24, "Every day"), (72, "Every 3 days"), (168, "Every week")];
-    let other = format!("Every {now} hours");
-    if !every.iter().any(|(h, _)| *h == now) {
-        every.push((now, &other));
-    }
-    every.iter().map(|(h, l)| format!(r#"<option value="{h}"{}>{l}</option>"#, view::flag("selected", *h == now))).collect()
-}
-
-/// Which events each provider has to be told to send.
-///
-/// Not a complete list of what it *can* send — a list of what this platform
-/// acts on, so an operator ticking boxes in a provider dashboard knows when to
-/// stop. Anything else is acknowledged and ignored.
-fn webhook_events(provider: &str) -> &'static str {
-    match provider {
-        "stripe" => {
-            "customer.subscription.created, .updated, .deleted; \
-             invoice.payment_succeeded, invoice.payment_failed; charge.refunded"
-        }
-        "paddle" => {
-            "subscription.created, .updated, .canceled; \
-             transaction.completed, transaction.payment_failed; adjustment.updated"
-        }
-        "polar" => "subscription.created, subscription.updated; order.paid, order.refunded",
-        "gumroad" => {
-            "sale, refund, dispute, dispute_won, cancellation, subscription_updated, \
-             subscription_ended, subscription_restarted"
-        }
-        _ => "",
-    }
-}
-
-fn title_case(provider: &str) -> &'static str {
+pub(crate) fn title_case(provider: &str) -> &'static str {
     match provider {
         "stripe" => "Stripe",
         "paddle" => "Paddle",
@@ -1636,176 +1367,6 @@ fn title_case(provider: &str) -> &'static str {
         "gumroad" => "Gumroad",
         _ => "Provider",
     }
-}
-
-/// Save the product ids.
-///
-/// Parsed by hand like the settings form, and for the same reason: the field
-/// set is the plan catalogue crossed with the configured providers, which no
-/// struct can be written against. Each field is `id.<plan>.<provider>`.
-pub async fn save_plans(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    let chrome = state.chrome(&headers);
-    reply::or_redirect(
-        "/owner/plans",
-        &chrome,
-        save_plans_inner(&state, &headers, &body).await,
-    )
-}
-
-async fn save_plans_inner(
-    state: &AppState,
-    headers: &HeaderMap,
-    body: &str,
-) -> Result<Response> {
-    auth::require_same_origin(headers, &state.config.host())?;
-    // Owner only, like every other billing credential — and enforced here
-    // rather than relying on the fields having been rendered disabled.
-    let member = auth::staff_with(state, headers, StaffRole::Owner).await?;
-
-    let submitted: HashMap<String, String> = form_urlencoded::parse(body.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-
-    let live = state.live();
-    let known_providers = BILLING_PROVIDERS;
-
-    // Start from what is stored, so a submission that carries only the
-    // providers currently configured does not wipe the id of one that is
-    // temporarily switched off — a platform migrating away from Stripe still
-    // needs its price ids to keep billing existing customers.
-    let mut map: serde_json::Map<String, serde_json::Value> = live
-        .price_id_overrides()
-        .into_iter()
-        .map(|(slug, ids)| {
-            (
-                slug,
-                serde_json::Value::Object(
-                    ids.into_iter()
-                        .map(|(p, v)| (p, serde_json::Value::String(v)))
-                        .collect(),
-                ),
-            )
-        })
-        .collect();
-
-    let mut email_limits: serde_json::Map<String,serde_json::Value> = live.plans().iter().map(|plan|(plan.slug.clone(),serde_json::json!(plan.email_allowance()))).collect();
-    let mut limits_changed = false;
-    let mut touched = 0usize;
-    for (field,value) in &submitted {
-        if let Some(slug) = field.strip_prefix("emails.") {
-            let plan = live.plan(slug).ok_or_else(||ProError::BadRequest("Unknown plan in email allowances".into()))?;
-            let amount = value.parse::<i64>().ok().filter(|n|(0..=1_000_000_000).contains(n)).ok_or_else(||ProError::BadRequest("Email allowances must be whole numbers from 0 to 1000000000".into()))?;
-            if amount != plan.email_allowance() { limits_changed=true; touched+=1; }
-            email_limits.insert(slug.to_string(),serde_json::json!(amount));
-        }
-    }
-    let mut backup_rules = serde_json::Map::new();
-    let mut share_rules = serde_json::Map::new();
-    let mut shares_changed = false;
-    for plan in live.plans() {
-        let number = |field: &str, now: i64, least: i64, most: i64| match submitted.get(&format!("{field}.{}", plan.slug)) {
-            None => Ok(now),
-            Some(v) => v.trim().parse::<i64>().ok().filter(|n| (least..=most).contains(n))
-                .ok_or_else(|| ProError::BadRequest(format!("“{field}” of {} is a number from {least} to {most}.", plan.name))),
-        };
-        let (hours, kept) = (number("hours", plan.backup_every(), 1, 168)?, number("kept", plan.backups_to_keep(), 1, 90)?);
-        touched += usize::from(hours != plan.backup_every()) + usize::from(kept != plan.backups_to_keep());
-        backup_rules.insert(plan.slug.clone(), serde_json::json!({"hours": hours, "kept": kept}));
-        let (has_memory, has_cpu) = plan.share();
-        let (memory, cpu) = (number("memory", has_memory.unwrap_or(0), 0, 1 << 20)?, number("cpu", has_cpu.unwrap_or(0), 0, 6_400)?);
-        if memory > 0 && memory < 256 {
-            return Err(ProError::BadRequest(format!("A site needs at least 256 MB of memory. For {} write 256 or more, or 0 for no limit.", plan.name)));
-        }
-        if (memory, cpu) != (has_memory.unwrap_or(0), has_cpu.unwrap_or(0)) {
-            shares_changed = true;
-            touched += 1;
-        }
-        share_rules.insert(plan.slug.clone(), serde_json::json!({"memory": memory, "cpu": cpu}));
-    }
-    for (field, value) in &submitted {
-        let Some(rest) = field.strip_prefix("id.") else { continue };
-        // `id.<plan>.<provider>` — split from the right, because a plan slug
-        // may contain dots while a provider name never does.
-        let Some((slug, provider)) = rest.rsplit_once('.') else { continue };
-        if !known_providers.contains(&provider) {
-            return Err(ProError::BadRequest(format!("unknown provider: {provider}")));
-        }
-        // Only plans that exist, so a crafted field cannot invent one.
-        if state.config.plan(slug).is_none() {
-            return Err(ProError::BadRequest(format!("unknown plan: {slug}")));
-        }
-
-        let entry = map
-            .entry(slug.to_string())
-            .or_insert_with(|| serde_json::Value::Object(Default::default()));
-        let Some(ids) = entry.as_object_mut() else { continue };
-
-        let trimmed = value.trim();
-        let before = ids.get(provider).and_then(|v| v.as_str()).unwrap_or("");
-        if trimmed == before {
-            continue;
-        }
-        touched += 1;
-        if trimmed.is_empty() {
-            ids.remove(provider);
-        } else {
-            ids.insert(provider.to_string(), serde_json::Value::String(trimmed.to_string()));
-        }
-    }
-
-    if touched == 0 {
-        return Ok(redirect_with("/owner/plans", Flash::ok("Nothing to change.")));
-    }
-
-    state
-        .settings
-        .save(
-            &state.db,
-            &[("billing.priceIds".to_string(), Some(serde_json::Value::Object(map))),
-              ("billing.shareRules".to_string(), Some(serde_json::Value::Object(share_rules))),
-              ("billing.emailLimits".to_string(), Some(serde_json::Value::Object(email_limits))),
-              ("billing.backupRules".to_string(), Some(serde_json::Value::Object(backup_rules)))],
-            member.role,
-            &format!("staff:{}", member.id),
-        )
-        .await?;
-    state.tell(crate::state::News::Settings);
-    if shares_changed {
-        pro_db::jobs::enqueue_unique(&state.db, "renew_shares", None, serde_json::json!({})).await?;
-    }
-
-    pro_db::audit::record(
-        &state.db,
-        &format!("staff:{}", member.id),
-        "settings.plan_ids_changed",
-        None,
-        None,
-        // The count, not the ids: a price id is not a secret, but this table
-        // is not where the catalogue belongs either.
-        serde_json::json!({"changed": touched}),
-    )
-    .await;
-
-    if limits_changed { pro_db::jobs::enqueue(&state.db,"sync_tenant_mail",None,serde_json::json!({})).await?; }
-
-    // What the operator actually wants to know: can the platform sell now?
-    let live = state.live();
-    let provider = live.billing_provider();
-    let on_sale = live.purchasable_plans().len();
-    let message = if provider == "none" {
-        format!("Saved {touched} plan setting(s).")
-    } else if on_sale == 0 {
-        format!(
-            "Saved, but no plan has a {provider} id yet — nothing can be bought."
-        )
-    } else {
-        format!("Saved. {on_sale} plan(s) can now be bought through {provider}. Email allowance updates are queued when changed.")
-    };
-    Ok(redirect_with("/owner/plans", Flash::ok(message)))
 }
 
 // ---------------------------------------------------------------------------

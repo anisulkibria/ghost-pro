@@ -230,16 +230,22 @@ impl Provider for Gumroad {
             ))
         })?;
 
+        // A coupon is part of the address there, and has to exist at Gumroad
+        // under the same code.
+        let code = req.coupon.map(|(code, _)| format!("/{}", q(code))).unwrap_or_default();
         // `wanted=true` skips the product page and opens the checkout, which
         // is what a customer who already chose a plan expects.
         let mut url = format!(
-            "{base}?wanted=true&email={email}&url_params%5Baccount_id%5D={account}\
+            "{base}{code}?wanted=true&email={email}&url_params%5Baccount_id%5D={account}\
              &url_params%5Bplan_slug%5D={plan}",
             base = self.product_url(permalink),
             email = q(req.account_email),
             account = q(req.account_id),
             plan = q(&req.plan.slug),
         );
+        if let Some((code, _)) = req.coupon {
+            url.push_str(&format!("&url_params%5Bcoupon%5D={}", q(code)));
+        }
         if let Some(tenant) = req.tenant_id {
             url.push_str(&format!("&url_params%5Btenant_id%5D={}", q(tenant)));
         }
@@ -387,6 +393,10 @@ impl Provider for Gumroad {
                     canceled_at: None,
                     account_id: param(body, "account_id"),
                     tenant_id: param(body, "tenant_id"),
+                    amount: Some(cents(&body["price"])).filter(|n| *n > 0),
+                    currency: text(&body["currency"]),
+                    interval: crate::every(&body["recurrence"]),
+                    coupon: param(body, "coupon"),
                     ..Default::default()
                 }))
                 .map(|event| {
@@ -528,6 +538,12 @@ impl Provider for Gumroad {
         })
     }
 
+    /// Gumroad has no way to make one from outside, and needs none: the code is
+    /// what it is called there.
+    async fn make_discount(&self, d: &crate::Discount) -> Result<String> {
+        Ok(d.name.clone())
+    }
+
     async fn management_url(&self, _subscription: &Subscription) -> Result<Option<String>> {
         Ok(None)
     }
@@ -652,6 +668,8 @@ mod tests {
                 success_url: "https://pro.example.com/dashboard/billing",
                 cancel_url: "https://pro.example.com/dashboard/billing",
                 trial_days: 14,
+                coupon: None,
+                pay_page: "",
             })
             .await
             .unwrap();
@@ -686,6 +704,8 @@ mod tests {
                 success_url: "https://x/y",
                 cancel_url: "https://x/y",
                 trial_days: 0,
+                coupon: None,
+                pay_page: "",
             })
             .await
             .unwrap();
@@ -707,6 +727,8 @@ mod tests {
                 success_url: "https://x/y",
                 cancel_url: "https://x/y",
                 trial_days: 0,
+                coupon: None,
+                pay_page: "",
             })
             .await
             .unwrap_err();
@@ -1060,6 +1082,10 @@ mod tests {
             past_due_since: None,
             created_at: pro_core::now_iso(),
             updated_at: pro_core::now_iso(),
+            amount: None,
+            currency: None,
+            billing_interval: None,
+            coupon: None,
         };
         assert!(gr().management_url(&subscription).await.unwrap().is_none());
         let err = gr().cancel_subscription(&subscription).await.unwrap_err();

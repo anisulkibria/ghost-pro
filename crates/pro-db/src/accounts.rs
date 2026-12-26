@@ -46,11 +46,12 @@ fn map(row: &AnyRow) -> Account {
         billing_customer_id: row.get("billing_customer_id"),
         created_at: row.get("created_at"),
         last_login_at: row.get("last_login_at"),
+        billing_details: row.get("billing_details"),
     }
 }
 
 const COLS: &str = "id, email, name, password_hash, status, email_verified_at, \
-                    billing_provider, billing_customer_id, created_at, last_login_at";
+                    billing_provider, billing_customer_id, created_at, last_login_at, billing_details";
 
 pub async fn create(
     pool: &Db,
@@ -243,6 +244,17 @@ pub async fn set_email(pool: &Db, id: &str, email: &str) -> Result<()> {
                 ProError::Db(e.to_string())
             }
         })?;
+    Ok(())
+}
+
+/// Who invoices are made out to from now on.
+pub async fn set_billed_to(pool: &Db, id: &str, to: &pro_core::BilledTo) -> Result<()> {
+    sqlx::query("UPDATE accounts SET billing_details = ? WHERE id = ?")
+        .bind(serde_json::to_string(to)?)
+        .bind(id)
+        .execute(pool)
+        .await
+        .db_err()?;
     Ok(())
 }
 

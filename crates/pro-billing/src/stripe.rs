@@ -22,11 +22,12 @@ const API: &str = "https://api.stripe.com/v1";
 pub struct Stripe {
     secret_key: String,
     webhook_secret: Option<String>,
+    pub(crate) api: String,
 }
 
 impl Stripe {
     pub fn new(secret_key: String, webhook_secret: Option<String>) -> Self {
-        Self { secret_key, webhook_secret }
+        Self { secret_key, webhook_secret, api: API.into() }
     }
 
     fn client(&self) -> Result<reqwest::Client> {
@@ -45,13 +46,27 @@ impl Stripe {
     async fn post(&self, path: &str, form: &[(&str, String)]) -> Result<Value> {
         let response = self
             .client()?
-            .post(format!("{API}{path}"))
+            .post(format!("{}{path}", self.api))
             .basic_auth(&self.secret_key, Some(""))
             .form(form)
             .send()
             .await
             .map_err(|e| ProError::Unavailable(format!("could not reach Stripe: {e}")))?;
+        Self::read(response).await
+    }
 
+    async fn get(&self, path: &str) -> Result<Value> {
+        let response = self
+            .client()?
+            .get(format!("{}{path}", self.api))
+            .basic_auth(&self.secret_key, Some(""))
+            .send()
+            .await
+            .map_err(|e| ProError::Unavailable(format!("could not reach Stripe: {e}")))?;
+        Self::read(response).await
+    }
+
+    async fn read(response: reqwest::Response) -> Result<Value> {
         let status = response.status();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         if status.is_success() {
@@ -111,6 +126,10 @@ impl Provider for Stripe {
         if let Some(tenant) = req.tenant_id {
             form.push(("metadata[tenant_id]", tenant.to_string()));
             form.push(("subscription_data[metadata][tenant_id]", tenant.to_string()));
+        }
+        if let Some((code, id)) = req.coupon {
+            form.push(("discounts[0][coupon]", id.to_string()));
+            form.push(("subscription_data[metadata][coupon]", code.to_string()));
         }
         if req.trial_days > 0 {
             form.push(("subscription_data[trial_period_days]", req.trial_days.to_string()));
@@ -206,6 +225,10 @@ impl Provider for Stripe {
                     canceled_at: from_unix(object.get("canceled_at")),
                     account_id: object["metadata"]["account_id"].as_str().map(str::to_string),
                     tenant_id: object["metadata"]["tenant_id"].as_str().map(str::to_string),
+                    amount: object.pointer("/items/data/0/price/unit_amount").and_then(Value::as_i64),
+                    currency: object.pointer("/items/data/0/price/currency").and_then(words),
+                    interval: object.pointer("/items/data/0/price/recurring/interval").and_then(crate::every),
+                    coupon: words(&object["metadata"]["coupon"]),
                     ..Default::default()
                 }))
             }
@@ -289,6 +312,45 @@ impl Provider for Stripe {
             )
             .await?;
         Ok(body["url"].as_str().map(str::to_string))
+    }
+
+    async fn change_plan(&self, subscription: &Subscription, plan: &Plan) -> Result<()> {
+        let id = subscription.provider_subscription_id.as_deref().ok_or_else(|| ProError::BadRequest("this subscription has no Stripe id".into()))?;
+        let price = plan.price_id("stripe").ok_or_else(|| ProError::Config(format!("plan {:?} has no Stripe price id", plan.slug)))?;
+        let now = self.get(&format!("/subscriptions/{id}")).await?;
+        let item = now.pointer("/items/data/0/id").and_then(Value::as_str).ok_or_else(|| ProError::Unavailable("Stripe did not say what the subscription is for".into()))?;
+        self.post(&format!("/subscriptions/{id}"), &[
+            ("items[0][id]", item.to_string()),
+            ("items[0][price]", price.to_string()),
+            ("proration_behavior", "create_prorations".into()),
+            // Somebody who chooses a plan does not want it to end.
+            ("cancel_at_period_end", "false".into()),
+            ("metadata[plan_slug]", plan.slug.clone()),
+        ])
+        .await?;
+        Ok(())
+    }
+
+    async fn make_discount(&self, d: &crate::Discount) -> Result<String> {
+        let mut form = vec![("name", d.name.chars().take(40).collect::<String>())];
+        match d.percent {
+            Some(p) => form.push(("percent_off", p.to_string())),
+            None => { form.push(("amount_off", d.amount.to_string())); form.push(("currency", d.currency.to_lowercase())); }
+        }
+        match d.payments {
+            None => form.push(("duration", "forever".into())),
+            Some(1) => form.push(("duration", "once".into())),
+            Some(n) => { form.push(("duration", "repeating".into())); form.push(("duration_in_months", n.to_string())); }
+        }
+        if let Some(n) = d.max_uses { form.push(("max_redemptions", n.to_string())); }
+        if let Some(at) = d.ends_at.as_deref().and_then(pro_core::parse_iso) { form.push(("redeem_by", at.timestamp().to_string())); }
+        let made = self.post("/coupons", &form).await?;
+        words(&made["id"]).ok_or_else(|| ProError::Unavailable("Stripe did not say what the coupon is called".into()))
+    }
+
+    /// Stripe only takes the payment; the invoice is the platform's own.
+    fn is_seller(&self) -> bool {
+        false
     }
 
     async fn cancel_subscription(&self, subscription: &Subscription) -> Result<bool> {

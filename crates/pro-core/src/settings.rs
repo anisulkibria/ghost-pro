@@ -112,6 +112,54 @@ pub static REGISTRY: &[SettingDef] = &[
         fallback: |_| Value::Object(Default::default()),
     },
     SettingDef {
+        key: "billing.extras", group: "Billing", label: "Extras",
+        help: "What can be bought on top of a plan, edited in Plans.",
+        kind: Kind::Managed, min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "limits.slowAfterDays", group: "Limits", label: "Days over the traffic allowance before a site is slowed down",
+        help: "The customer is told at 80%, and again when it is used up with the date from which their site is slowed down. A site is never closed for this.",
+        kind: Kind::Int { min: 1, max: 60 }, min_role: StaffRole::Admin,
+        fallback: |_| Value::from(7),
+    },
+    SettingDef {
+        key: "limits.slowSpeed", group: "Limits", label: "Speed of a slowed site, in KB a second",
+        help: "For all visitors of the site together. Pages still open; large pictures and downloads take longer.",
+        kind: Kind::Int { min: 64, max: 100_000 }, min_role: StaffRole::Admin,
+        fallback: |_| Value::from(512),
+    },
+    SettingDef {
+        key: "invoice.name", group: "Invoices", label: "Your name or company",
+        help: "At the top of invoices and receipts. Empty uses the platform's name.",
+        kind: Kind::Text, min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "invoice.address", group: "Invoices", label: "Your address",
+        help: "Put a comma where a new line should start.",
+        kind: Kind::Text, min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "invoice.taxId", group: "Invoices", label: "Your tax or company number",
+        help: "Such as “VAT GB123456789”. Printed as you write it.",
+        kind: Kind::Text, min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "invoice.note", group: "Invoices", label: "Line at the bottom",
+        help: "Anything that has to be on every invoice.",
+        kind: Kind::Text, min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
+        key: "themes.polarToken", group: "Theme shop", label: "Polar access token of the theme shop",
+        help: "Used to look up which themes a customer bought. It needs to read orders and customers. Empty uses the token from Billing.",
+        kind: Kind::Secret, min_role: StaffRole::Owner,
+        fallback: |_| Value::Null,
+    },
+    SettingDef {
         key: "updates.buildKey", group: "Updates", label: "Key for sending builds",
         help: "Made on the Updates page.",
         kind: Kind::Managed, min_role: StaffRole::Owner,
@@ -916,6 +964,10 @@ pub fn validate(key: &str, raw: &str) -> Result<Option<Value>> {
     })
 }
 
+/// Where the saved plans travel among the settings. Not a setting itself, so
+/// no form can write it.
+pub const CATALOGUE: &str = "plans";
+
 /// The live configuration: the file layer with the console's overrides applied.
 ///
 /// Everything in the platform reads settings through this rather than off
@@ -1016,21 +1068,40 @@ impl Effective {
 
     // ---- the plan catalogue ----------------------------------------------
 
-    /// The plan catalogue, with any price ids the console has set applied on
-    /// top of the config file's.
+    /// The plans as they are sold today.
     ///
-    /// Everything that reads a plan goes through here rather than through
-    /// `config().plans`, because a price id is the one piece of a plan that an
-    /// operator has to be able to change without a restart: it is the id of a
-    /// product at a payment provider, and until it is set that plan cannot be
-    /// sold at all. The rest of a plan — its limits, its price, its name — is
-    /// a deployment decision and stays in `pro.json`.
+    /// Everything that reads a plan goes through here or [`Self::plan_for`]
+    /// rather than through `config().plans`: the file only says what to start
+    /// with. The first change on the Plans screen writes the whole catalogue
+    /// to the `plans` table, and from then on that is what counts. It arrives
+    /// here with the settings, as [`CATALOGUE`].
+    pub fn plans(&self) -> Vec<crate::plans::Plan> {
+        self.saved_plans("plans").filter(|p| !p.is_empty()).unwrap_or_else(|| self.file_plans())
+    }
+
+    /// Earlier versions that somebody may still be on.
+    pub fn old_plans(&self) -> Vec<crate::plans::Plan> {
+        self.saved_plans("old").unwrap_or_default()
+    }
+
+    fn saved_plans(&self, which: &str) -> Option<Vec<crate::plans::Plan>> {
+        let list = self.overrides.get(CATALOGUE)?.get(which)?.as_array()?;
+        Some(list.iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect())
+    }
+
+    /// The value of [`CATALOGUE`].
+    pub fn catalogue_value(plans: &[crate::plans::Plan], old: &[crate::plans::Plan]) -> Value {
+        serde_json::json!({"plans": plans, "old": old})
+    }
+
+    /// The plans in the config file, with what the console could change before
+    /// it could change everything.
     ///
     /// A merge, not a replacement: an override names one provider for one
     /// plan, and every other id the config file declares is left alone. So an
     /// operator adding a Polar product does not silently drop the
     /// Stripe price that existing customers are still billed on.
-    pub fn plans(&self) -> Vec<crate::plans::Plan> {
+    fn file_plans(&self) -> Vec<crate::plans::Plan> {
         let overrides = self.overrides.get("billing.priceIds").and_then(Value::as_object);
         self.config
             .plans
@@ -1069,7 +1140,27 @@ impl Effective {
             .collect()
     }
 
-    /// One plan by slug, from the overridden catalogue.
+    /// Everything a payment can be for: the plans, their earlier versions and
+    /// the extras. A price is looked up in this list, so somebody paying an
+    /// earlier price is still recognised.
+    pub fn sold(&self) -> Vec<crate::plans::Plan> {
+        self.plans().into_iter().chain(self.old_plans()).chain(self.extras().iter().map(|e| e.as_plan())).collect()
+    }
+
+    /// What can be bought on top of a plan.
+    pub fn extras(&self) -> Vec<crate::extras::Extra> {
+        self.overrides
+            .get("billing.extras")
+            .and_then(Value::as_array)
+            .map(|l| l.iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn extra(&self, slug: &str) -> Option<crate::extras::Extra> {
+        self.extras().into_iter().find(|e| e.slug == slug)
+    }
+
+    /// One plan by slug, as it is sold today.
     pub fn plan(&self, slug: &str) -> Option<crate::plans::Plan> {
         if slug == crate::plans::INTERNAL {
             return Some(crate::plans::internal_plan());
@@ -1077,9 +1168,32 @@ impl Effective {
         self.plans().into_iter().find(|p| p.slug == slug)
     }
 
-    /// The plan one site runs on, with what its purpose changes about it.
+    /// One plan in the version somebody bought, or today's when that one is
+    /// not kept.
+    pub fn plan_at(&self, slug: &str, version: i64) -> Option<crate::plans::Plan> {
+        let now = self.plan(slug);
+        if now.as_ref().is_some_and(|p| p.version == version || p.slug == crate::plans::INTERNAL) {
+            return now;
+        }
+        // Also when the plan itself is gone: those on it keep it.
+        let mut old: Vec<_> = self.old_plans().into_iter().filter(|p| p.slug == slug).collect();
+        old.sort_by_key(|p| p.version);
+        old.iter().find(|p| p.version == version).cloned().or(now).or_else(|| old.pop())
+    }
+
+    /// The plan a site would run on if it moved to `slug` as it is sold today.
+    pub fn plan_on(&self, tenant: &crate::Tenant, slug: &str) -> Option<crate::plans::Plan> {
+        let version = self.plan(slug)?.version;
+        self.plan_for(&crate::Tenant { plan_slug: slug.into(), plan_version: version, ..tenant.clone() })
+    }
+
+    /// The plan one site runs on: the version its owner bought, what they
+    /// added to it, and what the site's purpose changes about it.
     pub fn plan_for(&self, tenant: &crate::Tenant) -> Option<crate::plans::Plan> {
-        let mut plan = self.plan(&tenant.plan_slug)?;
+        let mut plan = self.plan_at(&tenant.plan_slug, tenant.plan_version)?;
+        if let Some(extras) = tenant.extras.as_deref().and_then(|e| serde_json::from_str(e).ok()) {
+            plan = plan.with_extras(&extras);
+        }
         if tenant.is_staging() {
             // It has the real site's members in it.
             plan.max_emails_per_period = Some(0);
@@ -1089,6 +1203,28 @@ impl Effective {
             plan.max_emails_per_period = Some(0);
         }
         Some(plan)
+    }
+
+    pub fn slow_after_days(&self) -> i64 {
+        self.int("limits.slowAfterDays").clamp(1, 60)
+    }
+
+    /// Bytes a second for all visitors of a slowed site together.
+    pub fn slow_speed(&self) -> i64 {
+        self.int("limits.slowSpeed").max(64) * 1024
+    }
+
+    /// Who invoices are from: name, address, tax number, note.
+    pub fn seller(&self) -> [String; 4] {
+        let name = self.opt_string("invoice.name").unwrap_or_else(|| self.platform_name());
+        [name, self.string("invoice.address"), self.string("invoice.taxId"), self.string("invoice.note")]
+    }
+
+    /// The Polar organisation that sells the themes: token, and whether it is
+    /// the sandbox.
+    pub fn theme_shop(&self) -> Option<(String, bool)> {
+        let polar = self.polar();
+        self.opt_string("themes.polarToken").map(|t| (t, false)).or_else(|| Some((polar.access_token.filter(|t| !t.trim().is_empty())?, polar.sandbox)))
     }
 
     /// What a demo site is told about being one: how visitors sign in, and
@@ -1116,6 +1252,11 @@ impl Effective {
         Some(demo)
     }
 
+    /// Where a theme is sold, if anywhere.
+    pub fn theme_shop_url(&self, theme: &str) -> Option<String> {
+        self.opt_string("demo.shopUrl").filter(|u| u.starts_with("https://") || u.starts_with("http://")).map(|u| u.replace("{theme}", theme))
+    }
+
     /// The zone theme demos are in, `demo.example.com`, when it is not the
     /// same as customers' sites.
     pub fn demo_zone(&self) -> Option<String> {
@@ -1139,15 +1280,6 @@ impl Effective {
         };
         plans.sort_by_key(|p| (p.sort_order, p.price_cents));
         plans
-    }
-
-    /// The price ids the console has set, as a map, for the screen that edits
-    /// them. Plan slug → provider → id.
-    pub fn price_id_overrides(&self) -> std::collections::BTreeMap<String, BTreeMap<String, String>> {
-        self.plans()
-            .into_iter()
-            .map(|p| (p.slug, p.price_ids.into_iter().collect()))
-            .collect()
     }
 
     // ---- billing ---------------------------------------------------------
@@ -1635,6 +1767,29 @@ mod tests {
         // Polar needs an access token and a signing secret.
         let partial = eff(&[("billing.polar.accessToken", Value::String("k".into()))]);
         assert!(!partial.provider_is_configured("polar"));
+    }
+
+    /// A saved catalogue replaces the file's, and somebody who bought an
+    /// earlier version keeps it, also when the plan is no longer there.
+    #[test]
+    fn a_site_keeps_the_version_of_the_plan_it_was_sold() {
+        let mut first = crate::plans::default_plans()[0].clone();
+        first.price_ids.insert("stripe".into(), "price_first".into());
+        let mut second = first.clone();
+        (second.version, second.max_staff) = (2, Some(9));
+        second.price_ids.insert("stripe".into(), "price_second".into());
+        let mut gone = first.clone();
+        gone.slug = "gone".into();
+        let e = eff(&[(CATALOGUE, Effective::catalogue_value(&[second], &[first, gone]))]);
+        assert_eq!(e.plans().len(), 1);
+        assert_eq!(e.plan("starter").unwrap().max_staff, Some(9));
+        assert_eq!(e.plan_at("starter", 1).unwrap().max_staff, Some(3));
+        assert_eq!(e.plan_at("starter", 7).unwrap().version, 2, "a version nobody kept is today's");
+        assert!(e.plan("gone").is_none() && e.plan_at("gone", 1).is_some());
+        for id in ["price_first", "price_second"] {
+            assert!(e.sold().iter().any(|p| p.slug == "starter" && p.price_id("stripe") == Some(id)), "{id} is still a Starter");
+        }
+        assert_eq!(eff(&[(CATALOGUE, Value::from("junk"))]).plans().len(), 6);
     }
 
     /// Secrets are stored but never served back to a browser.

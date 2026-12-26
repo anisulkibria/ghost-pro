@@ -86,6 +86,8 @@ pub struct Tools {
     pub down: crate::health::Down,
     /// Sites the kernel stopped for using too much memory.
     pub starved: Starved,
+    /// The speed of sites over their traffic allowance.
+    pub slow: std::sync::Arc<crate::overuse::Slow>,
 }
 
 #[derive(Default)]
@@ -135,7 +137,10 @@ impl AppState {
 
     /// Tell the supervisor what a site on each plan may take of the server.
     pub fn set_shares(&self) {
-        let mut shares: std::collections::HashMap<_, _> = self.live().plans().into_iter().map(|p| (p.slug.clone(), p.share())).collect();
+        let live = self.live();
+        // Earlier versions by their number, today's also without one.
+        let mut shares: std::collections::HashMap<_, _> = live.old_plans().into_iter().chain(live.plans()).map(|p| (format!("{}@{}", p.slug, p.version), p.share())).collect();
+        shares.extend(live.plans().into_iter().map(|p| (p.slug.clone(), p.share())));
         shares.insert(pro_core::plans::INTERNAL.into(), (None, None));
         self.supervisor.set_shares(shares);
     }

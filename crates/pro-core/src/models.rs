@@ -124,9 +124,32 @@ pub struct Account {
     pub billing_customer_id: Option<String>,
     pub created_at: String,
     pub last_login_at: Option<String>,
+    /// JSON; see [`BilledTo`].
+    #[serde(default)]
+    pub billing_details: Option<String>,
+}
+
+/// Who an invoice is made out to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BilledTo {
+    pub name: String,
+    pub company: String,
+    /// One line of the address per line.
+    pub address: String,
+    pub country: String,
+    pub tax_id: String,
 }
 
 impl Account {
+    pub fn billed_to(&self) -> BilledTo {
+        let mut to: BilledTo = self.billing_details.as_deref().and_then(|d| serde_json::from_str(d).ok()).unwrap_or_default();
+        if to.name.is_empty() {
+            to.name = self.name.clone();
+        }
+        to
+    }
+
     pub fn is_verified(&self) -> bool {
         self.email_verified_at.is_some()
     }
@@ -373,6 +396,22 @@ pub struct Tenant {
     /// The hour (UTC) from which its owner wants updates.
     #[serde(default)]
     pub update_hour: Option<i64>,
+    /// Which version of its plan it was sold.
+    #[serde(default = "first")]
+    pub plan_version: i64,
+    /// What was added to the plan, as JSON: `{"storage": 1073741824}`.
+    #[serde(default)]
+    pub extras: Option<String>,
+    /// The extra this site was sold as, when it is an additional site.
+    #[serde(default)]
+    pub sold_as: Option<String>,
+    /// Since when it is slowed down for being over its traffic allowance.
+    #[serde(default)]
+    pub slowed_at: Option<String>,
+}
+
+fn first() -> i64 {
+    1
 }
 
 impl Tenant {
@@ -560,9 +599,27 @@ pub struct Subscription {
     pub past_due_since: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// What it costs every `billing_interval`, in the currency's smallest
+    /// unit. `None` on ones from before this was kept.
+    #[serde(default)]
+    pub amount: Option<i64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub billing_interval: Option<String>,
+    #[serde(default)]
+    pub coupon: Option<String>,
 }
 
 impl Subscription {
+    /// What it brings in a month: nothing for a trial or a site given away.
+    pub fn per_month(&self) -> i64 {
+        if self.provider == "manual" || !matches!(self.status.as_str(), "active" | "past_due") {
+            return 0;
+        }
+        crate::plans::per_month(self.amount.unwrap_or(0), self.billing_interval.as_deref().unwrap_or("month"))
+    }
+
     /// Whether this subscription entitles the tenant to run normally.
     ///
     /// `past_due` counts: that is what the grace period is for. The platform
@@ -634,7 +691,7 @@ mod tests {
             storage_warned: 0,
             staging_of: None,
             version_id: None,
-            update_hour: None,
+            update_hour: None, plan_version: 1, extras: None, sold_as: None, slowed_at: None,
         }
     }
 

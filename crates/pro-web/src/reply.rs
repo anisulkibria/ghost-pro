@@ -103,6 +103,52 @@ fn harden_landing(headers: &mut HeaderMap) {
     headers.insert("referrer-policy", HeaderValue::from_static("strict-origin-when-cross-origin"));
 }
 
+/// The page Paddle's own script opens its payment window over. Only this one
+/// may run it.
+pub fn paddle(body: String) -> Response {
+    let mut response = html(body);
+    response.headers_mut().insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'none'; \
+             script-src 'self' https://cdn.paddle.com; \
+             style-src 'unsafe-inline' https://fonts.googleapis.com https://cdn.paddle.com https://sandbox-cdn.paddle.com; \
+             font-src https://fonts.gstatic.com; \
+             img-src 'self' data: https:; connect-src https://*.paddle.com; \
+             frame-src https://buy.paddle.com https://sandbox-buy.paddle.com; \
+             form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    response
+}
+
+/// Send somebody who pressed a button here on to another site, such as the
+/// page of a payment provider.
+///
+/// Not a redirect: a browser holds the whole way a form takes against
+/// `form-action 'self'`, redirects included, and stops at the first other
+/// address without a word. This page answers the form, and then moves on.
+pub fn leave(url: &str) -> Response {
+    let href = view::attr(url);
+    let host = url.split("://").nth(1).and_then(|r| r.split(['/', '?']).next()).unwrap_or("the next page");
+    let mut response = html(format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>One moment</title><meta http-equiv="refresh" content="0;url={href}"><style>body{{font:16px/1.5 system-ui,sans-serif;margin:20vh auto;max-width:30em;padding:0 20px;text-align:center;color-scheme:light dark}}</style></head><body><p>Taking you to {}.</p><p><a href="{href}">Go there now</a></p></body></html>"#,
+        view::esc(host)
+    ));
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// A script made for one page.
+pub fn script(body: String) -> Response {
+    let mut response = (StatusCode::OK, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    response
+}
+
 /// The landing document.
 pub fn landing(body: String) -> Response {
     let mut response = (StatusCode::OK, body).into_response();

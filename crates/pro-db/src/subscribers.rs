@@ -170,7 +170,7 @@ pub async fn forget(pool: &Db, account_id: &str) -> Result<()> {
     let mut tx = pool.begin().await.db_err()?;
     sqlx::query(
         "UPDATE accounts SET email = ?, name = '', password_hash = '', labels = '', status = 'deleted', \
-         email_verified_at = NULL, billing_customer_id = NULL, last_login_at = NULL WHERE id = ?",
+         email_verified_at = NULL, billing_customer_id = NULL, billing_details = NULL, last_login_at = NULL WHERE id = ?",
     )
     .bind(format!("deleted-{account_id}@invalid"))
     .bind(account_id)
@@ -182,6 +182,9 @@ pub async fn forget(pool: &Db, account_id: &str) -> Result<()> {
         "DELETE FROM tokens WHERE subject_type = 'account' AND subject_id = ?",
         "DELETE FROM account_notes WHERE account_id = ?",
         "DELETE FROM sent_emails WHERE account_id = ?",
+        "DELETE FROM theme_rights WHERE account_id = ?",
+        // The books stay, without a name.
+        "UPDATE payments SET billed_to = NULL WHERE account_id = ?",
         // What happened stays; the details can hold names and addresses.
         "UPDATE audit_events SET meta = '{}' WHERE account_id = ?",
         // The provider's messages about them are found by the subscription,

@@ -533,26 +533,57 @@ no site notices, and a broken build cannot reach more than one site.
 
 ## Phase 5: Selling
 
-- [ ] 5.1 **Plan editor:** names, prices, limits, features, order and
+- [x] 5.1 **Plan editor:** names, prices, limits, features, order and
   visibility, in the panel. Existing subscribers keep the version of the plan
   they bought unless moved.
-- [ ] 5.2 New limits that match the product: storage, bandwidth, memory,
+- [x] 5.2 New limits that match the product: storage, bandwidth, memory,
   staging sites, backup retention, team size, and which apps are included.
   The current plans describe a blog; the CMS now has stores, courses, booking
   and more.
-- [ ] 5.3 Invoices and payments recorded from the webhooks, with PDF download
+- [x] 5.3 Invoices and payments recorded from the webhooks, with PDF download
   and tax details for the customer.
-- [ ] 5.4 **Revenue screen:** monthly recurring revenue from paid
+- [x] 5.4 **Revenue screen:** monthly recurring revenue from paid
   subscriptions only, new, upgraded, downgraded and lost, trial conversion,
   and revenue per plan.
-- [ ] 5.5 Coupons, trial extensions, and extras (more storage, more emails, an
+- [x] 5.5 Coupons, trial extensions, and extras (more storage, more emails, an
   additional site).
-- [ ] 5.6 **Themes by plan:** which paid themes a plan includes, installed
+- [x] 5.6 **Themes by plan:** which paid themes a plan includes, installed
   from the panel with updates. A theme bought on vuuut.com unlocks here.
-- [ ] 5.7 Fair handling of overuse: warn, offer the next plan, then limit.
+- [x] 5.7 Fair handling of overuse: warn, offer the next plan, then limit.
   Never switch a site off without notice.
 - [ ] 5.8 Test every billing path from start to end with each provider's test
   mode: buy, renew, fail, recover, upgrade, downgrade, cancel, refund.
+  **Partly done:** every one of these runs in the tests at all four providers,
+  from the button to the signed message to the site, against a stand-in for
+  their APIs. **Still to do:** the same with a real account in each provider's
+  test mode, Polar first.
+
+**What changed while building it:**
+
+- A plan is stored in versions. A site points at the version it was sold, and
+  an old price at a provider still leads to its plan. Changing only a name, the
+  order or the visibility makes no new version.
+- An extra has its own table and its own subscription. It can end or go unpaid
+  without the site's own subscription noticing.
+- What comes in every month is counted from what the provider says a
+  subscription costs, and each change is written down when it happens.
+- Changing the plan now changes the running subscription at Stripe and Paddle
+  as well. Before, a second one was started beside it.
+- The front page had its prices written into the page. It shows the plans on
+  sale now.
+
+**Faults found on the way, all fixed:**
+
+- In Chrome no payment page could be opened: the panel's own security policy
+  stopped the step from a form to another site. Only a try in a real browser
+  showed it.
+- Paddle's checkout could not open at all, and cancelling there said the
+  subscription had ended at once when it had not.
+- Somebody who cancelled and came back was offered a new free trial, every
+  time. Now it is the rest of the trial they are on, or none.
+- After somebody started paying, their trial from us stayed open beside it.
+- Money given back for a subscription that had ended made it count as running
+  again (Gumroad).
 
 ## Phase 6: Accounts, support and API
 
@@ -605,7 +636,7 @@ followed unless the user says otherwise.
 | 1 | Address for the panel and for customer sites | **Decided** (the separate domain is still to be bought): panel at `pro.vuuut.com`, demos at `*.demo.vuuut.com`, and customer sites on a **separate domain**. If one customer's site is reported for abuse, browsers and mail filters may flag the whole domain, and that must not be vuuut.com. |
 | 2 | Where off-server backups go | **Decided:** Cloudflare R2, which charges nothing for downloads |
 | 3 | May visitors enter a demo's admin? | **Decided:** yes, with a username and password shown on the demo, and strictly read-only: no creating, editing or deleting anything |
-| 4 | Do plans include paid themes? | Starter none, Creator one, Business all. Giving all themes to every plan would sell more hosting and fewer themes. |
+| 4 | Do plans include paid themes? | **Built as proposed, and can be changed per plan:** Starter none, Creator one, Business all. Giving all themes to every plan would sell more hosting and fewer themes. |
 | 5 | Payment provider at launch | Polar, already used for the themes; it also handles sales tax |
 | 6 | Server | A separate one for Pro before sign-ups open. The current 2-core server also runs vuuut.com. |
 | 7 | Database per site | Stay with SQLite. It is simple to back up, copy and stage. |
@@ -661,3 +692,8 @@ followed unless the user says otherwise.
   gives a recovery sheet to keep. Tried against a stand-in for the storage, not
   yet a real bucket. And a **search under the logo** in both dashboards: sites
   and their tabs ("halogen logs"), people, domains, screens, settings, themes.
+- 2026-12-26: phase 5 built and tested on SQLite and MySQL, and gone through in
+  a browser with a stand-in for Polar: plan editor, coupon, payment, upgrade,
+  an extra, a theme from the shop, receipt, revenue, an app taken out of a plan,
+  a slowed site. No real payment was made. It needs the CMS of the same day
+  (`limitApps`). Not live. Next: phase 6.

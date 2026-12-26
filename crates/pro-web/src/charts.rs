@@ -21,6 +21,8 @@ pub enum Range {
     Week,
     Month,
     Quarter,
+    /// The last twelve months, for money. Not offered with the others.
+    Year,
 }
 
 impl Range {
@@ -33,6 +35,7 @@ impl Range {
             Range::Week => "7d",
             Range::Month => "30d",
             Range::Quarter => "90d",
+            Range::Year => "12m",
         }
     }
     pub fn label(self) -> &'static str {
@@ -42,6 +45,7 @@ impl Range {
             Range::Week => "7 days",
             Range::Month => "30 days",
             Range::Quarter => "90 days",
+            Range::Year => "12 months",
         }
     }
     pub fn from_query(query: &HashMap<String, String>) -> Self {
@@ -53,7 +57,7 @@ impl Range {
         match self {
             Range::Day => Grain::Minute,
             Range::Yesterday | Range::Week => Grain::Hour,
-            Range::Month | Range::Quarter => Grain::Day,
+            Range::Month | Range::Quarter | Range::Year => Grain::Day,
         }
     }
     /// How long one point of a chart is.
@@ -63,6 +67,7 @@ impl Range {
             Range::Yesterday => Duration::hours(1),
             Range::Week => Duration::hours(3),
             Range::Month | Range::Quarter => Duration::days(1),
+            Range::Year => Duration::days(30),
         }
     }
     /// One point in words, for “requests per …”.
@@ -72,6 +77,7 @@ impl Range {
             Range::Yesterday => "hour",
             Range::Week => "3 hours",
             Range::Month | Range::Quarter => "day",
+            Range::Year => "month",
         }
     }
 
@@ -85,6 +91,7 @@ impl Range {
             Range::Week => (floor(now, step) + self.step() - Duration::days(7), now),
             Range::Month => (floor(now, day) - Duration::days(29), now),
             Range::Quarter => (floor(now, day) - Duration::days(89), now),
+            Range::Year => (floor(now, day) - Duration::days(364), now),
         };
         Span { grain: self.grain(), from, to }
     }
@@ -115,11 +122,13 @@ impl Range {
             Range::Day | Range::Yesterday => at.format("%H:%M").to_string(),
             Range::Week => at.format("%a %-d %b, %H:%M").to_string(),
             Range::Month | Range::Quarter => at.format("%-d %b").to_string(),
+            Range::Year => at.format("%B %Y").to_string(),
         }
     }
     fn tick(self, at: DateTime<Utc>) -> String {
         match self {
             Range::Week => at.format("%a %-d").to_string(),
+            Range::Year => at.format("%b").to_string(),
             _ => self.name(at),
         }
     }
@@ -133,6 +142,7 @@ impl Range {
             Range::Week => hour < 3,
             Range::Month => i % 5 == 0,
             Range::Quarter => i % 15 == 0,
+            Range::Year => true,
         }
     }
 
@@ -144,6 +154,13 @@ impl Range {
                 .collect::<Vec<_>>(),
         )
     }
+}
+
+/// The first of each of the last twelve months, this one last.
+pub fn months(now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+    use chrono::{Datelike, TimeZone};
+    let this = now.year() * 12 + now.month0() as i32;
+    (this - 11..=this).filter_map(|m| Utc.with_ymd_and_hms(m.div_euclid(12), m.rem_euclid(12) as u32 + 1, 1, 0, 0, 0).single()).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +182,8 @@ pub enum Unit {
     Bytes,
     Percent,
     Millis,
+    /// With the sign that goes in front of it.
+    Money(&'static str),
 }
 
 impl Unit {
@@ -179,6 +198,8 @@ impl Unit {
             Unit::Millis if v >= 10_000.0 => format!("{:.0} s", v / 1000.0),
             Unit::Millis if v >= 1_000.0 => format!("{:.1} s", v / 1000.0),
             Unit::Millis => format!("{v:.0} ms"),
+            Unit::Money(sign) if v.fract().abs() < 1e-9 => format!("{sign}{}", view::number(v as i64)),
+            Unit::Money(sign) => format!("{sign}{v:.2}"),
         }
     }
 
@@ -311,6 +332,9 @@ fn path(values: &[Option<f64>], y: &impl Fn(f64) -> f64) -> (String, String) {
             // One reading alone would be a line of no length.
             let at = y(values[start].unwrap_or(0.0));
             piece = format!("M{:.2} {at:.2}L{:.2} {at:.2}", start as f64 + 0.2, start as f64 + 0.8);
+            area.push_str(&format!("{piece}V100H{:.2}Z", start as f64 + 0.2));
+            line.push_str(&piece);
+            continue;
         }
         area.push_str(&format!("{piece}L{:.2} 100L{:.2} 100Z", i as f64 - 0.5, start as f64 + 0.5));
         line.push_str(&piece);
@@ -446,7 +470,7 @@ mod tests {
             let rows = vec![(at(span.from), 1i64), (at(span.to - Duration::seconds(1)), 5), (at(span.from - Duration::days(2)), 100)];
             let points = range.points(&span, &rows, |a, b| *a += b);
             let n = points.len();
-            assert_eq!(n, match range { Range::Day => 96, Range::Yesterday => 24, Range::Week => 56, Range::Month => 30, Range::Quarter => 90 }, "{range:?}");
+            assert_eq!(n, match range { Range::Day => 96, Range::Yesterday => 24, Range::Week => 56, Range::Year => 365, Range::Month => 30, Range::Quarter => 90 }, "{range:?}");
             assert_eq!((points[0].sum, points[n - 1].sum), (1, 5), "{range:?}");
             assert_eq!(points.iter().filter(|p| p.any).count(), 2);
         }

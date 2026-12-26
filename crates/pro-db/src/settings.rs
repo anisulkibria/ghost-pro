@@ -274,6 +274,9 @@ async fn read_all(pool: &Db, config: &Config) -> Result<BTreeMap<String, Value>>
             Err(e) => tracing::warn!("setting {key} holds unreadable JSON and was ignored: {e}"),
         }
     }
+    if let Some((now, old)) = crate::plans::load(pool).await? {
+        out.insert(settings::CATALOGUE.into(), Effective::catalogue_value(&now, &old));
+    }
     Ok(out)
 }
 

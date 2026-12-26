@@ -149,7 +149,12 @@ pub fn apply_email_allowance(body: &mut Value, max: Option<i64>) {
 /// email allowances, billing metadata, and protected mail configuration.
 pub fn apply_plan_access(body: &mut Value, plan: &Plan) {
     let host = plan.host_settings("", "");
-    for name in ["staff", "storage", "customIntegrations", "limitSocialWeb", "limitCustomFields", "limitStripeConnect", "limitAnalytics"] {
+    // Emails are written with their date elsewhere, and whether the site is
+    // open is decided when it is closed.
+    for name in [
+        "members", "staff", "newsletters", "limitAutomations", "uploads", "storage", "limitApps", "customThemes", "customIntegrations",
+        "limitSocialWeb", "limitCustomFields", "limitStripeConnect", "limitAnalytics",
+    ] {
         if let Some(restriction) = host["limits"].get(name) {
             body["hostSettings"]["limits"][name] = restriction.clone();
         } else if let Some(limits) = body["hostSettings"]["limits"].as_object_mut() {

@@ -180,13 +180,15 @@ impl Supervisor {
         self.config.tenants.uid_base + u32::from(tenant.port)
     }
 
-    /// What a site on each plan may take, by the plan's slug.
+    /// What a site on each plan may take, by the plan's slug, and by
+    /// `slug@version` for the versions that differ.
     pub fn set_shares(&self, shares: HashMap<String, Share>) {
         *self.shares.write().unwrap_or_else(|p| p.into_inner()) = shares;
     }
 
     fn share(&self, tenant: &Tenant) -> Share {
-        self.shares.read().unwrap_or_else(|p| p.into_inner()).get(&tenant.plan_slug).copied().unwrap_or_default()
+        let shares = self.shares.read().unwrap_or_else(|p| p.into_inner());
+        shares.get(&format!("{}@{}", tenant.plan_slug, tenant.plan_version)).or_else(|| shares.get(&tenant.plan_slug)).copied().unwrap_or_default()
     }
 
     /// Hold a running site to what its plan has now.
@@ -1112,7 +1114,7 @@ mod tests {
             storage_warned: 0,
             staging_of: None,
             version_id: None,
-            update_hour: None,
+            update_hour: None, plan_version: 1, extras: None, sold_as: None, slowed_at: None,
         }
     }
 
