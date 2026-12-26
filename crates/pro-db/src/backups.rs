@@ -131,6 +131,18 @@ pub async fn last_per_site(pool: &Db) -> Result<std::collections::HashMap<String
     Ok(rows.into_iter().collect())
 }
 
+/// For each site, when its newest backup was made and when the newest one with
+/// a copy away from this server was.
+pub async fn newest(pool: &Db) -> Result<std::collections::HashMap<String, (String, Option<String>)>> {
+    let rows: Vec<(String, String, Option<String>)> = db(sqlx::query_as(
+        "SELECT tenant_id, MAX(created_at), MAX(CASE WHEN remote_at IS NOT NULL THEN created_at END) \
+         FROM backups WHERE reason <> 'export' GROUP BY tenant_id",
+    )
+    .fetch_all(pool)
+    .await)?;
+    Ok(rows.into_iter().map(|(id, here, away)| (id, (here, away))).collect())
+}
+
 /// The ones made by themselves just before something changes. Counted apart
 /// from the nightly ones, or three restores in an afternoon would push out a
 /// week of backups.
@@ -210,7 +222,7 @@ pub async fn forget_remote(pool: &Db, id: &str) -> Result<()> {
 /// Backups taken since `since` with no copy away from here yet.
 pub async fn uncopied(pool: &Db, since: &str) -> Result<Vec<Backup>> {
     db(sqlx::query_as(&format!(
-        "SELECT {COLS} FROM backups WHERE remote_at IS NULL AND path <> '' AND created_at >= ? \
+        "SELECT {COLS} FROM backups WHERE remote_at IS NULL AND path <> '' AND reason <> 'export' AND created_at >= ? \
          ORDER BY created_at"
     ))
     .bind(since)
@@ -238,10 +250,10 @@ pub async fn expired_copies(pool: &Db, before: &str) -> Result<Vec<Backup>> {
 /// last two days, out of how many there are, and the last thing that failed.
 pub async fn copy_health(pool: &Db) -> Result<(i64, i64, Option<String>)> {
     let sites: i64 =
-        db(sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE status = 'active'").fetch_one(pool).await)?;
+        db(sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE status = 'active' AND staging_of IS NULL").fetch_one(pool).await)?;
     let safe: i64 = db(sqlx::query_scalar(
         "SELECT COUNT(DISTINCT b.tenant_id) FROM backups b JOIN tenants t ON t.id = b.tenant_id \
-         WHERE t.status = 'active' AND b.remote_at IS NOT NULL AND b.created_at >= ?",
+         WHERE t.status = 'active' AND t.staging_of IS NULL AND b.remote_at IS NOT NULL AND b.created_at >= ?",
     )
     .bind(pro_core::days_from_now(-2))
     .fetch_one(pool)

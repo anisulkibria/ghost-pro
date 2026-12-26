@@ -37,6 +37,7 @@ fn shell(state: &AppState, theme: Theme, title: &str, flash: Option<&Flash>, bod
         platform: &platform,
         tag: None,
         brand_href: "/",
+        search: None,
         nav: &nav,
         who: None,
         flash,

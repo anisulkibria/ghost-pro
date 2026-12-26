@@ -33,6 +33,7 @@ fn shell(
         platform: &platform,
         tag: None,
         brand_href: "/dashboard",
+        search: Some("/dashboard/search"),
         nav: &nav,
         who: Some(&who),
         flash,

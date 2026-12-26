@@ -286,6 +286,12 @@ impl Bucket {
         Ok(names)
     }
 
+    /// Make the bucket. Keys for one bucket only may not, so this often cannot
+    /// be done from here.
+    pub async fn create(&self) -> Result<()> {
+        self.send(Method::PUT, "", &[], Vec::new()).await.map(|_| ())
+    }
+
     /// Prove that copies can be written, read back, opened and deleted.
     pub async fn check(&self, password: &str, scratch: &Path) -> Result<()> {
         tokio::fs::create_dir_all(scratch).await?;

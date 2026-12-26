@@ -30,6 +30,7 @@ pub(crate) enum Tab {
     Usage,
     Billing,
     Account,
+    Search,
 }
 
 /// The dashboard's navigation.
@@ -70,6 +71,7 @@ pub(crate) fn shell(
         platform: &platform,
         tag: None,
         brand_href: "/dashboard",
+        search: Some("/dashboard/search"),
         nav: &nav,
         who: Some(&who),
         flash,

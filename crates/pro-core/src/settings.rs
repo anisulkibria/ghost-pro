@@ -1340,6 +1340,12 @@ impl Effective {
         })
     }
 
+    /// What copies are encrypted with, once there is one. It outlives the
+    /// connection: the copies made with it are still there.
+    pub fn backup_password(&self) -> Option<String> {
+        self.opt_string("backup.password")
+    }
+
     /// Copies are switched on, but something they need is missing.
     pub fn offsite_is_incomplete(&self) -> bool {
         self.bool("backup.offsite") && self.offsite_as_entered().is_none()

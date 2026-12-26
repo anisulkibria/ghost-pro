@@ -2763,3 +2763,125 @@ async fn memory_and_processor_are_set_with_the_plan() {
     assert!(flash(&headers).contains("256"));
     assert_eq!(pro_core::plans::internal_plan().share(), (None, None), "the owner's own have no limit");
 }
+
+/// A store that speaks just enough S3: one bucket, one good key.
+async fn storage() -> (String, Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>) {
+    use axum::http::Method;
+    use axum::response::IntoResponse;
+    let files: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>> = Arc::default();
+    let kept = files.clone();
+    let app = axum::Router::new().fallback(move |method: Method, uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+        let files = kept.clone();
+        async move {
+            if !headers["authorization"].to_str().unwrap().contains("Credential=good/") {
+                return (StatusCode::FORBIDDEN, "<Error><Code>InvalidAccessKeyId</Code></Error>").into_response();
+            }
+            let Some(key) = uri.path().strip_prefix("/safe/").map(String::from) else {
+                return (StatusCode::NOT_FOUND, "<Error><Code>NoSuchBucket</Code></Error>").into_response();
+            };
+            let mut files = files.lock().unwrap();
+            match method {
+                Method::PUT => { files.insert(key, body.to_vec()); StatusCode::OK.into_response() }
+                Method::DELETE => { files.remove(&key); StatusCode::NO_CONTENT.into_response() }
+                _ => match files.get(&key) { Some(f) => f.clone().into_response(), None => StatusCode::NOT_FOUND.into_response() },
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (at, files)
+}
+
+/// Storage is tried before it is saved, and what is needed to get everything
+/// back can be taken away as a sheet.
+#[tokio::test]
+async fn an_owner_connects_storage_for_the_backups() {
+    let (state, dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Owner).await;
+    let own = seed_own(&state, "studio", pro_core::Purpose::Website).await;
+    let zip = dir.path().join("backups/a.zip");
+    std::fs::create_dir_all(zip.parent().unwrap()).unwrap();
+    std::fs::write(&zip, "x").unwrap();
+    pro_db::backups::record(&state.db, &own.id, zip.to_str().unwrap(), 1, "auto").await.unwrap();
+
+    let (status, page) = get(&state, "/owner/backups", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Connect storage") && page.contains("Object Read &amp; Write") && page.contains("only on this server"));
+    let (at, files) = storage().await;
+    let connect = async |form: String| {
+        let (_, headers, _) = send(&state, "POST", "/owner/backups/connect", Some(&cookie), Some(&form)).await;
+        flash(&headers).replace("%20", " ")
+    };
+    assert!(connect("kind=r2&account=nonsense&bucket=safe&access_key=good&secret_key=s".into()).await.contains("32 letters"));
+    let form = |bucket: &str, key: &str| format!("kind=s3&account={at}&bucket={bucket}&region=eu&access_key={key}&secret_key=topsecret");
+    assert!(connect(form("safe", "bad")).await.contains("refused the keys"));
+    assert!(connect(form("other", "good")).await.contains("no bucket called other"));
+    assert!(state.live().offsite_as_entered().is_none(), "nothing is saved before it works");
+
+    let said = connect(form("safe", "good")).await;
+    assert!(said.starts_with("/owner/backups?ok=") && said.contains("One backup is being copied"), "{said}");
+    assert!(files.lock().unwrap().is_empty(), "the test file is gone again");
+    let set = state.live().offsite().unwrap();
+    assert!(set.password.len() == 32 && set.bucket == "safe" && set.region == "eu");
+    let job = pro_db::jobs::claim(&state.db, pro_db::jobs::Lane::Work).await.unwrap().unwrap();
+    assert_eq!(job.kind, "copy_backup");
+
+    let (_, page) = get(&state, "/owner/backups", Some(&cookie)).await;
+    assert!(page.contains("is connected") && page.contains("Recovery sheet") && !page.contains("topsecret") && !page.contains(&set.password));
+    let (_, headers, sheet) = send(&state, "POST", "/owner/backups/recovery", Some(&cookie), Some("")).await;
+    assert!(headers["content-disposition"].to_str().unwrap().starts_with("attachment") && headers["cache-control"] == "no-store");
+    assert!(sheet.contains(&set.password) && sheet.contains("restore-platform") && !sheet.contains("topsecret"));
+
+    // Changed without typing the secret again, and with the same password.
+    let (_, page) = get(&state, "/owner/backups?change=1", Some(&cookie)).await;
+    assert!(page.contains("lock you out") && page.contains(r#"value="safe""#));
+    connect(format!("kind=s3&account={at}&bucket=safe&region=&access_key=good&secret_key=&password=another-password")).await;
+    let now = state.live().offsite().unwrap();
+    assert_eq!((now.secret_key.as_str(), now.password == set.password), ("topsecret", true));
+    send(&state, "POST", "/owner/backups/stop", Some(&cookie), Some("")).await;
+    assert!(state.live().offsite().is_none() && state.live().offsite_as_entered().is_some(), "copies can still be fetched back");
+    assert!(get(&state, "/owner/backups", Some(&cookie)).await.1.contains("switched off"));
+
+    pro_db::staff::create(&state.db, "help@example.com", "Help", "a-very-long-operator-password", StaffRole::Admin).await.unwrap();
+    let (_, headers, _) = send(&state, "POST", "/owner/signin", None, Some("email=help@example.com&password=a-very-long-operator-password")).await;
+    let admin = session_from(&headers);
+    let (_, _, body) = send(&state, "POST", "/owner/backups/recovery", Some(&admin), Some("")).await;
+    assert!(!body.contains(&set.password), "only the owner gets the sheet");
+    let (status, page) = get(&state, "/owner/backups", Some(&admin)).await;
+    assert!(status == StatusCode::OK && !page.contains("/owner/backups/recovery"));
+}
+
+/// The search under the logo finds anything by name, and only what is one's
+/// own.
+#[tokio::test]
+async fn the_search_under_the_logo_finds_screens_sites_and_people() {
+    let (state, _dir) = platform().await;
+    let (account, customer) = as_customer(&state).await;
+    let owner = as_operator(&state, StaffRole::Owner).await;
+    let site = seed_site(&state, &account.id, "halogen").await;
+    let (_, theirs) = someone_else(&state).await;
+    let own = seed_own(&state, "studio", pro_core::Purpose::Website).await;
+
+    let (_, page) = get(&state, "/owner/dashboard", Some(&owner)).await;
+    assert!(page.contains(r#"action="/owner/search" class="rail-search""#));
+    let find = async |q: &str| get(&state, &format!("/owner/search?q={}", q.replace(' ', "+")), Some(&owner)).await.1;
+    let has = |page: &str, path: &str| page.contains(&format!(r#"class="row" href="{path}""#));
+    let page = find("halogen").await;
+    assert!(has(&page, &format!("/owner/sites/{}", site.id)) && page.contains("halogen.localhost"));
+    assert!(has(&find("logs halogen").await, &format!("/owner/sites/{}/logs", site.id)));
+    assert!(has(&find("STUDIO").await, &format!("/owner/sites/{}", own.id)));
+    assert!(has(&find("ada lovelace payments").await, &format!("/owner/customers/{}/payments", account.id)));
+    assert!(has(&find("cloudflare").await, "/owner/backups"));
+    assert!(find("grace period").await.contains("/owner/settings/billing#setting-billing_dunningGraceDays"));
+    assert!(find("xyzzy").await.contains("Nothing found"));
+    assert!(!find("%3Cscript%3Ealert(1)%3C/script%3E").await.contains("<script>alert"));
+    assert!(has(&get(&state, "/owner/search", Some(&owner)).await.1, "/owner/updates"), "with nothing typed, every screen");
+
+    let mine = async |q: &str| get(&state, &format!("/dashboard/search?q={q}"), Some(&customer)).await.1;
+    assert!(has(&mine("halogen+backups").await, &format!("/dashboard/sites/{}/backups", site.id)));
+    assert!(has(&mine("restore").await, &format!("/dashboard/sites/{}/backups", site.id)), "the only site need not be named");
+    let page = mine(&theirs.slug).await;
+    assert!(!page.contains(&theirs.id) && page.contains("Nothing found"), "another customer's site is not found");
+    assert_eq!(get(&state, "/owner/search?q=a", Some(&customer)).await.0, StatusCode::SEE_OTHER);
+}

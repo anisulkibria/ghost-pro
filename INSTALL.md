@@ -612,14 +612,17 @@ site also runs at least once a day. This needs a Vuuut that answers
 
 Every site is backed up to `data/backups`, once a day and the last five kept
 unless its plan says otherwise.
-Those are on the same disk as the sites, so also set up **Settings → Backups**:
-each backup, and once a day the platform's own database, settings and keys, is
-encrypted and copied to a bucket at another company.
+Those are on the same disk as the sites, so also open **Backups** in the
+owner dashboard and connect storage: each backup, and once a day the
+platform's own database, settings and keys, is encrypted and copied to a
+bucket at another company.
 
-For Cloudflare R2: create a private bucket, then an API token with *Object Read
-& Write* on that bucket only. Enter the address, the bucket, both keys and a
-password of your own, save, and press **Test the connection**. Write the
-password down somewhere other than this server.
+For Cloudflare R2 the screen lists the steps: create a private bucket, then an
+API token with *Object Read & Write* on that bucket only, and enter the
+account ID, the bucket and both keys. The storage is tried before anything is
+saved. Leave the password empty and one is made for you. Then press
+**Download** next to *Recovery sheet* and keep that file somewhere other than
+this server: it has the password, and without it nobody can open the copies.
 
 Sites kept on a MySQL server need `mysqldump` and `mysql` on this machine.
 

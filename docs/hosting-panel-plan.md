@@ -655,3 +655,9 @@ followed unless the user says otherwise.
   real CMS. HTTPS there was with a certificate made for the test, not one from
   Let's Encrypt. Not live. Next: phase 5. For 0.10, the live update, use
   `deploy/install.sh` with builds of both programs.
+- 2026-12-26: two things asked for between the phases. **Backups** in the
+  owner dashboard connects Cloudflare R2 or other S3 storage step by step,
+  tries it before saving, shows how the copies are going site by site, and
+  gives a recovery sheet to keep. Tried against a stand-in for the storage, not
+  yet a real bucket. And a **search under the logo** in both dashboards: sites
+  and their tabs ("halogen logs"), people, domains, screens, settings, themes.

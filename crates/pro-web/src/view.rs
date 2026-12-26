@@ -372,6 +372,18 @@ html.dark .rail { --rail-top: #32172a; --rail-mid: #24172d; --rail-bottom: #151c
 .brand .tag { display: block; font-size: 9px; font-weight: 700; text-transform: uppercase;
   letter-spacing: 4px; color: var(--primary); margin: 5px 0 0 2px; line-height: 1.5;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* With a search field under it the masthead needs less air. */
+.brand:has(+ .rail-search) { margin-bottom: 18px; }
+.rail-search { position: relative; display: flex; align-items: center; margin: 0 2px 22px; flex: none; }
+.rail-search button { position: absolute; left: 5px; width: 34px; height: 34px; display: grid; place-items: center; padding: 0;
+  background: none; border: 0; border-radius: 999px; color: var(--on-surface-variant); cursor: pointer; }
+.rail-search button svg { width: 18px; height: 18px; }
+.rail-search button:hover { color: var(--on-surface); }
+.rail-search input { width: 100%; height: 44px; padding: 0 14px 0 42px; font: inherit; font-size: 13.5px; color: var(--on-surface);
+  background: var(--glass-hover); border: 1px solid var(--glass-stroke); border-radius: 999px; }
+.rail-search input::placeholder { color: var(--on-surface-variant); opacity: 1; }
+.rail-search input:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
+.rail-search button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
 /* Tabs: 44px pills, which is the Click sidebar's row, and a 4px rhythm
    between them so the selected one reads as a shape, not a stripe. */
 .nav-item { display: flex; align-items: center; gap: 14px; padding: 9px 14px; margin: 4px 0; border-radius: 999px;
@@ -907,6 +919,9 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
   .rail .nav-scroll { width: 100%; margin: 0; padding: 0; overflow-x: visible; }
   .brand { padding: 8px; margin: 0 0 24px; gap: 0; justify-content: flex-start; }
   .brand .brand-name { display: none; }
+  .rail-search { margin: 0 0 14px; width: 44px; height: 44px; }
+  .rail-search button { position: static; width: 44px; height: 44px; background: var(--glass-hover); border: 1px solid var(--glass-stroke); }
+  .rail-search input { display: none; }
   .brand-mark { width: 38px; height: 41px; font-size: 35px; }
   .nav-item { width: 44px; height: 44px; padding: 0; margin: 4px auto; gap: 0; justify-content: center; }
   .nav-item .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden;
@@ -930,6 +945,7 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
   .rail .brand-mark span { font-size: 12px; right: 2px; top: 1px; }
   .rail .brand b { font-size: 20px; }
   .rail .brand .tag { font-size: 8px; letter-spacing: .18em; margin-top: 2px; }
+  .rail-search { grid-column: 1 / -1; margin: 8px 2px 0; }
   .rail .nav-scroll { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 4px; margin: 7px 0 0; padding: 2px; overflow: visible; }
   .rail .nav-scroll:has(> .nav-item:nth-of-type(5):last-of-type) { grid-template-columns: repeat(5, minmax(0, 1fr)); }
@@ -1068,6 +1084,9 @@ a.choice:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px;
 .card .tick-list + .hint { margin-top: 16px; }
 table.tbl td.end > .btn { vertical-align: middle; }
 .starts { margin-bottom: 18px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+.steps { margin: 0 0 14px; padding-left: 20px; line-height: 1.75; font-size: 14.5px; }
+.steps + .hint { margin: 0 0 22px; }
+.steps + .hint svg { width: 15px; height: 15px; vertical-align: -2px; }
 .card .flat { margin: 0; font-size: 14.5px; line-height: 1.6; }
 .card-in { padding: 20px; border-top: 1px solid var(--outline-variant); }
 .lead-in h2 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
@@ -1184,6 +1203,8 @@ pub struct Page<'a> {
     /// one they are about to click Suspend in.
     pub tag: Option<&'a str>,
     pub brand_href: &'a str,
+    /// Where the field under the logo searches, in the dashboards.
+    pub search: Option<&'a str>,
     pub nav: &'a [NavItem],
     pub who: Option<&'a Who>,
     pub flash: Option<&'a Flash>,
@@ -1198,6 +1219,7 @@ impl<'a> Page<'a> {
             platform,
             tag: None,
             brand_href: "/",
+            search: None,
             nav: &[],
             who: None,
             flash: None,
@@ -1269,6 +1291,17 @@ fn appearance(current: Theme, next: &str) -> String {
     )
 }
 
+/// The search under the logo. Where the rail is only icons wide the field is
+/// hidden and the button alone opens the search page.
+fn rail_search(action: &str) -> String {
+    format!(
+        r#"<form method="get" action="{action}" class="rail-search" role="search"><button type="submit" title="Search" aria-label="Search">{glyph}</button>
+<input type="search" name="q" placeholder="Search" aria-label="Search the dashboard" autocomplete="off"></form>"#,
+        action = attr(action),
+        glyph = svg("search"),
+    )
+}
+
 /// The side navigation.
 fn rail(page: &Page) -> String {
     let links: String = page
@@ -1336,8 +1369,9 @@ fn rail(page: &Page) -> String {
     };
 
     format!(
-        r#"<aside class="rail">{brand}<nav class="nav-scroll" aria-label="Dashboard navigation">{links}</nav>{foot}</aside>"#,
+        r#"<aside class="rail">{brand}{search}<nav class="nav-scroll" aria-label="Dashboard navigation">{links}</nav>{foot}</aside>"#,
         brand = brand(page.platform, page.tag, page.brand_href),
+        search = page.search.map(rail_search).unwrap_or_default(),
         links = links,
         foot = foot,
     )
@@ -2062,6 +2096,7 @@ mod tests {
             platform: "<platform>",
             tag: Some("<tag>"),
             brand_href: "/",
+            search: None,
             nav,
             who: None,
             flash,
@@ -2359,6 +2394,7 @@ mod tests {
             platform: "Vuuut",
             tag: None,
             brand_href: "/dashboard",
+            search: None,
             nav: &[],
             who: Some(&who),
             flash: None,

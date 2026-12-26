@@ -45,6 +45,9 @@ pub(crate) enum Tab {
     Activity,
     Updates,
     Account,
+    Backups,
+    /// None of them: it is not a place.
+    Search,
 }
 
 fn nav(active: Tab) -> Vec<NavItem> {
@@ -55,6 +58,7 @@ fn nav(active: Tab) -> Vec<NavItem> {
         NavItem::new("Customer sites", "/owner/sites", "sites", "green", active == Tab::Sites),
         NavItem::new("Subscribers", "/owner/customers", "people", "purple", active == Tab::Customers),
         NavItem::new("Domains", "/owner/domains", "globe", "blue", active == Tab::Domains),
+        NavItem::new("Backups", "/owner/backups", "archive", "green", active == Tab::Backups),
         NavItem::new("Themes", "/owner/themes", "palette", "amber", active == Tab::Themes),
         NavItem::new("Settings", "/owner/settings", "settings", "pink", active == Tab::Settings),
         NavItem::new("Staff", "/owner/staff", "shield", "amber", active == Tab::Staff),
@@ -87,6 +91,7 @@ pub(crate) fn shell(
         platform: &platform,
         tag: Some("Console"),
         brand_href: "/owner/dashboard",
+        search: Some("/owner/search"),
         nav: &nav,
         who: Some(&who),
         flash,
@@ -330,7 +335,7 @@ notification is refused and paid sites stay closed.
         ));
     }
     if let Some(trouble) = crate::offsite::trouble(state).await? {
-        warnings.push(format!(r#"{} <a href="/owner/settings/backups">Backup settings</a>"#, esc(&trouble)));
+        warnings.push(format!(r#"{} <a href="/owner/backups">Connect storage</a>"#, esc(&trouble)));
     }
     let bare = crate::certificates::without(state).await?;
     if !bare.is_empty() {
@@ -388,7 +393,7 @@ notification is refused and paid sites stay closed.
             other => other.to_string(),
         },
         &format!(
-            "Trialing {trialing} · Active {active} · Past due {past_due} · Cancelled {cancelled}",
+            "{trialing} trialing, {active} active, {past_due} past due, {cancelled} cancelled",
             trialing = sub_count("trialing"),
             active = sub_count("active"),
             past_due = sub_count("past_due"),
@@ -799,15 +804,15 @@ impl SettingsSection {
 }
 
 const SETTINGS_SECTIONS: &[SettingsSection] = &[
-    SettingsSection { slug: "general", title: "General settings", group: "Platform", icon: "settings", tint: "pink", summary: "Platform name · Support email · Site hosting" },
-    SettingsSection { slug: "signup", title: "Signup & security", group: "Signup", icon: "shield", tint: "teal", summary: "Account registration · Email verification · Disposable addresses" },
-    SettingsSection { slug: "billing", title: "Billing", group: "Billing", icon: "billing", tint: "green", summary: "Payment providers · Credentials · Checkout · Payment recovery" },
-    SettingsSection { slug: "email", title: "Email", group: "Mail", icon: "mail", tint: "blue", summary: "Transactional email · Amazon SES · Mailgun · Usage limits" },
-    SettingsSection { slug: "demos", title: "Theme demos", group: "Demos", icon: "palette", tint: "amber", summary: "Address · Visitor sign-in · Strip with the price · Daily reset" },
-    SettingsSection { slug: "backups", title: "Backups", group: "Backups", icon: "archive", tint: "green", summary: "Encrypted copies away from this server · Cloudflare R2 and other S3 storage" },
-    SettingsSection { slug: "alerts", title: "Alerts", group: "Alerts", icon: "warn", tint: "red", summary: "Email addresses · Limits for disk and memory" },
+    SettingsSection { slug: "general", title: "General settings", group: "Platform", icon: "settings", tint: "pink", summary: "Platform name, support email, site hosting" },
+    SettingsSection { slug: "signup", title: "Signup & security", group: "Signup", icon: "shield", tint: "teal", summary: "Account registration, email verification, disposable addresses" },
+    SettingsSection { slug: "billing", title: "Billing", group: "Billing", icon: "billing", tint: "green", summary: "Payment providers, credentials, checkout, payment recovery" },
+    SettingsSection { slug: "email", title: "Email", group: "Mail", icon: "mail", tint: "blue", summary: "Transactional email, Amazon SES, Mailgun, usage limits" },
+    SettingsSection { slug: "demos", title: "Theme demos", group: "Demos", icon: "palette", tint: "amber", summary: "Address, visitor sign-in, strip with the price, daily reset" },
+    SettingsSection { slug: "backups", title: "Backups", group: "Backups", icon: "archive", tint: "green", summary: "Encrypted copies away from this server, Cloudflare R2 and other S3 storage" },
+    SettingsSection { slug: "alerts", title: "Alerts", group: "Alerts", icon: "warn", tint: "red", summary: "Email addresses, limits for disk and memory" },
     SettingsSection { slug: "ssl", title: "SSL", group: "SSL", icon: "lock", tint: "teal", summary: "Wildcard certificate for site addresses" },
-    SettingsSection { slug: "updates", title: "Updates", group: "Updates", icon: "rocket", tint: "blue", summary: "Vuuut repository · Branch · GitHub access token" },
+    SettingsSection { slug: "updates", title: "Updates", group: "Updates", icon: "rocket", tint: "blue", summary: "Vuuut repository, branch, GitHub access token" },
 ];
 
 fn settings_section(slug: &str) -> Result<&'static SettingsSection> {
@@ -835,7 +840,7 @@ fn redirect_provider_settings(provider: &str) -> Option<Response> {
     )).into_response())
 }
 
-fn settings_link(path: &str, title: &str, detail: &str, icon: &str, tint: &str) -> String {
+pub(crate) fn settings_link(path: &str, title: &str, detail: &str, icon: &str, tint: &str) -> String {
     format!(
         r#"<a class="row" href="{path}"><span class="ic tint-{tint}">{icon}</span>
 <div class="body"><span class="title">{title}</span><span class="detail">{detail}</span></div>
@@ -843,6 +848,50 @@ fn settings_link(path: &str, title: &str, detail: &str, icon: &str, tint: &str) 
         path = attr(path), tint = tint, icon = view::svg(icon),
         title = esc(title), detail = esc(detail), chevron = view::svg("chevron"),
     )
+}
+
+/// The single settings of one page that match every word. Only what they are
+/// called and explained with is searched; saved values and credentials never
+/// are.
+fn settings_hits_in(section: &SettingsSection, words: &[String]) -> Vec<crate::search::Hit> {
+    let matches = |text: &str| {
+        let text = text.to_lowercase();
+        words.iter().all(|word| text.contains(word))
+    };
+    pro_core::settings::REGISTRY
+        .iter()
+        .filter(|def| section.includes(def) && !matches!(def.kind, Kind::Managed))
+        .filter(|def| matches(&format!("{} {} {} {}", def.label, def.key, def.group, def.help)))
+        .map(|def| {
+            let anchor = format!("setting-{}", def.key.replace('.', "_"));
+            let provider_path = def.key.split('.').nth(1)
+                .and_then(|provider| provider_settings_section(provider)
+                    .filter(|(parent, _)| *parent == section.slug)
+                    .map(|(_, name)| (provider, name)));
+            let (path, detail) = match provider_path {
+                Some((provider, name)) => (
+                    provider_settings_path(section.slug, provider, &anchor),
+                    format!("{}, {name}", section.title),
+                ),
+                None => (format!("{}#{anchor}", section.path()), section.title.to_string()),
+            };
+            crate::search::Hit { path, title: def.label.to_string(), detail, icon: section.icon, tint: section.tint }
+        })
+        .collect()
+}
+
+/// The same over every settings page, for the search under the logo.
+pub(crate) fn settings_hits(words: &[String]) -> Vec<crate::search::Hit> {
+    SETTINGS_SECTIONS
+        .iter()
+        .flat_map(|section| {
+            let text = format!("{} {} {} settings", section.title, section.group, section.summary).to_lowercase();
+            let itself = words.iter().all(|w| text.contains(w)).then(|| crate::search::Hit {
+                path: section.path(), title: section.title.to_string(), detail: "Settings".into(), icon: section.icon, tint: section.tint,
+            });
+            itself.into_iter().chain(settings_hits_in(section, words))
+        })
+        .collect()
 }
 
 pub async fn settings(
@@ -876,32 +925,15 @@ async fn settings_inner(
             rows.push_str(&settings_link(&section.path(), section.title, section.summary, section.icon, section.tint));
         }
         if !words.is_empty() {
-            for def in pro_core::settings::REGISTRY.iter().filter(|def| section.includes(def) && !matches!(def.kind, Kind::Managed)) {
-                // Search metadata only; saved values and credentials never enter the index.
-                if matches(&format!("{} {} {} {}", def.label, def.key, def.group, def.help)) {
-                    let anchor = format!("setting-{}", def.key.replace('.', "_"));
-                    let provider_path = def.key.split('.').nth(1)
-                        .and_then(|provider| provider_settings_section(provider)
-                            .filter(|(parent, _)| *parent == section.slug)
-                            .map(|(_, name)| (provider, name)));
-                    let (path, detail) = match provider_path {
-                        Some((provider, name)) => (
-                            provider_settings_path(section.slug, provider, &anchor),
-                            format!("{} · {name}", section.title),
-                        ),
-                        None => (format!("{}#{anchor}", section.path()), section.title.to_string()),
-                    };
-                    rows.push_str(&settings_link(
-                        &path, def.label, &detail, section.icon, section.tint,
-                    ));
-                }
+            for h in settings_hits_in(section, &words) {
+                rows.push_str(&settings_link(&h.path, &h.title, &h.detail, h.icon, h.tint));
             }
         }
     }
     for (path, title, detail, icon, tint) in [
-        ("/owner/staff", "Staff", "People · Roles · Console access", "people", "teal"),
-        ("/owner/plans", "Plans", "Email allowances · Product IDs · Pricing", "billing", "green"),
-        ("/owner/activity", "History", "Platform activity · Audit log", "history", "slate"),
+        ("/owner/staff", "Staff", "People, roles, console access", "people", "teal"),
+        ("/owner/plans", "Plans", "Email allowances, product IDs, pricing", "billing", "green"),
+        ("/owner/activity", "History", "Platform activity, audit log", "history", "slate"),
     ] {
         if words.is_empty() || matches(&format!("{title} {detail}")) {
             rows.push_str(&settings_link(path, title, detail, icon, tint));
@@ -1013,6 +1045,9 @@ async fn settings_group_inner(
         path = section.path(),
     ));
     if section.slug == "backups" {
+        body.push_str(&view::section("The easy way"));
+        body.push_str(&format!(r#"<div class="card rows settings-directory">{}</div>"#,
+            settings_link("/owner/backups", "Connect Cloudflare R2 or other storage", "Step by step, and tried before it is saved. Also shows which sites have a copy.", "archive", "green")));
         body.push_str(&crate::offsite::settings_extra(state).await?);
     }
     if section.slug == "billing" {
@@ -1477,7 +1512,7 @@ async fn plans_inner(
         cards.push_str(&format!(
             r#"<div class="card padded" style="margin-bottom:16px">
 <div class="toggle-row" style="margin-bottom:14px">
-<div class="label"><b>{name}</b><span>{price} / {interval} · <code>{slug}</code></span></div>
+<div class="label"><b>{name}</b><span>{price} / {interval}, <code>{slug}</code></span></div>
 {status}</div>
 <div class="grid2">{fields}</div></div>"#,
             name = esc(&plan.name),

@@ -28,6 +28,7 @@ pub mod access;
 pub mod agent;
 pub mod alerts;
 pub mod auth;
+pub mod backups_screen;
 pub mod building;
 pub mod charts;
 pub mod certificates;
@@ -54,6 +55,7 @@ pub mod reply;
 pub mod resources;
 pub mod restores;
 pub mod rules;
+pub mod search;
 pub mod site;
 pub mod site_themes;
 pub mod sleep;
@@ -296,6 +298,12 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/staff", get(console::staff_page).post(console::create_staff))
         .route("/owner/staff/{id}/role", post(console::set_staff_role))
         .route("/owner/staff/{id}/toggle", post(console::toggle_staff))
+        .route("/owner/search", get(search::owner))
+        .route("/dashboard/search", get(search::customer))
+        .route("/owner/backups", get(backups_screen::page))
+        .route("/owner/backups/connect", post(backups_screen::connect))
+        .route("/owner/backups/recovery", post(backups_screen::recovery))
+        .route("/owner/backups/{what}", post(backups_screen::act))
         .route("/owner/updates", get(updates::page))
         .route("/owner/updates/run", post(updates::run))
         .route("/owner/updates/keep", post(updates::keep))
