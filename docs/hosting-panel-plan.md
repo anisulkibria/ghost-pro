@@ -628,6 +628,7 @@ Built 2026-12-26. How to use it is in INSTALL.md, in the three sections from
 - [x] 7.5 Security review of the edge, the agent, database access and
   one-click sign-in. Findings below.
 - [ ] 7.6 Move to the final address (done 2026-12-27), then open sign-ups.
+  What is left is in [opening-sign-ups.md](opening-sign-ups.md).
 
 ## Later
 
