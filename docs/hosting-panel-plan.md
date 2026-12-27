@@ -268,9 +268,9 @@ Nothing new to see, but every later phase stands on it.
 - [x] 0.8 Limits on sign-in, sign-up and password reset attempts. A stranger
   guessing at an address does not lock its owner out.
 - [x] 0.9 Site logs are put away at 10 MB, and three old ones are kept.
-- [ ] 0.10 Rehearse the update on copies of the live sites, then update the
-  live CMS and panel together. **Needs your go-ahead.** Both must be updated
-  at the same time.
+- [x] 0.10 Rehearse the update on copies of the live sites, then update the
+  live CMS and panel together. Done on
+  2026-12-27 as a fresh installation instead; see the log.
 
 **Done when:** a sleeping site publishes a scheduled post on time, adding a
 domain leaves other sites' HTTPS untouched, and a site can be rebuilt from the
@@ -627,7 +627,7 @@ Built 2026-12-26. How to use it is in INSTALL.md, in the three sections from
   measured on a laptop; to be repeated on the server.
 - [x] 7.5 Security review of the edge, the agent, database access and
   one-click sign-in. Findings below.
-- [ ] 7.6 Move to the final address, then open sign-ups.
+- [ ] 7.6 Move to the final address (done 2026-12-27), then open sign-ups.
 
 ## Later
 
@@ -742,3 +742,10 @@ followed unless the user says otherwise.
     agent alike, so a hole in the edge would reach the sites; giving the edge a
     smaller set of questions is a step for later.
   Nothing is live. Next: 7.6 and 0.10, the live update, both on the owner's word.
+- 2026-12-27: **live at pro.vuuut.com**, installed fresh with `deploy/install.sh`
+  in `/opt/vuuut-pro`. Site addresses are `*.sites.vuuut.com` until the separate
+  domain is bought, demos `*.demo.vuuut.com`. vuuut.com stays a standalone site
+  behind it (`passthrough`). The old platform at pro.dripthemes.com and its
+  seven sites were deleted, as the owner asked. Checked there: certificates, a
+  plain site, the Halogen demo, a staged update. Sign-ups are closed. Next:
+  email, Polar, R2, the domain for customer sites, then open sign-ups.
