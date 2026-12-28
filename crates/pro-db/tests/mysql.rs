@@ -484,6 +484,22 @@ mysql_test!(booleans_and_big_integers_round_trip, |pool| {
     assert!(primary.is_primary, "the primary flag did not survive MySQL");
     assert_eq!(primary.domain, host);
 
+    // The main address going leaves the site at the same one without `www`,
+    // and at the built-in one after that.
+    for host in ["www.types.example.net", "types.example.net"] {
+        let d = pro_db::domains::add(&pool, &tenant.id, host, pro_core::DomainKind::Custom, false).await.unwrap();
+        pro_db::domains::set_status(&pool, &d.id, pro_core::DomainStatus::Active, None).await.unwrap();
+        pro_db::domains::let_take_over(&pool, &tenant.id, &d.id).await.unwrap();
+        assert!(pro_db::domains::get(&pool, &d.id).await.unwrap().takes_over);
+    }
+    let www = pro_db::domains::find_by_host(&pool, "www.types.example.net").await.unwrap().unwrap();
+    pro_db::domains::set_primary(&pool, &tenant.id, &www.id).await.unwrap();
+    for next in ["types.example.net", host] {
+        let main = pro_db::domains::primary_for_tenant(&pool, &tenant.id).await.unwrap().unwrap();
+        pro_db::domains::remove(&pool, &tenant.id, &main.id).await.unwrap();
+        assert_eq!(pro_db::domains::primary_for_tenant(&pool, &tenant.id).await.unwrap().unwrap().domain, next);
+    }
+
     // Beyond 2^31, which is why the column is BIGINT and not INT.
     let big = 9_000_000_000i64;
     pro_db::tenants::set_storage_bytes(&pool, &tenant.id, big).await.unwrap();

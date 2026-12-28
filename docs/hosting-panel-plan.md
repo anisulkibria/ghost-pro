@@ -751,3 +751,8 @@ followed unless the user says otherwise.
   seven sites were deleted, as the owner asked. Checked there: certificates, a
   plain site, the Halogen demo, a staged update. Sign-ups are closed. Next:
   email, Polar, R2, the domain for customer sites, then open sign-ups.
+- 2026-12-28: **with or without `www`**: each domain has a setting for which of
+  the two is the main address, and the other one leads to it. Both are connected
+  together, count as one domain of the plan, and the chosen one takes over when
+  its DNS is found. On the site's Domains tab, the domain's own page, the
+  console and the API (`crates/pro-web/src/www.rs`, `domains.takes_over`).

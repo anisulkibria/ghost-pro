@@ -167,7 +167,7 @@ async fn page(state: AppState, headers: HeaderMap, id: String, query: HashMap<St
         let inner = match part {
             Part::Overview => overview_part(&state, &here).await?,
             Part::Resources => crate::resources::site_part(&state, t, &query, &here.base(), here.can(StaffRole::Support)).await?,
-            Part::Domains => domains_part(&state, t).await?,
+            Part::Domains => domains_part(&state, here.can(StaffRole::Admin), t).await?,
             Part::Backups => crate::restores::part(&state, &here).await?,
             Part::Staging => crate::staging::part(&state, &here).await?,
             Part::Themes => crate::site_themes::part(&state, &here).await?,
@@ -349,13 +349,14 @@ pub fn capital(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-async fn domains_part(state: &AppState, t: &Tenant) -> Result<String> {
+async fn domains_part(state: &AppState, can: bool, t: &Tenant) -> Result<String> {
     let domains = pro_db::domains::list_for_tenant(&state.db, &t.id).await?;
     let rows: String = domains
         .iter()
         .map(|d| format!(
-            r#"<tr><td class="wrap"><a class="lead mono" href="/owner/domains/{id}">{domain}</a>{primary}</td><td>{status}</td><td class="muted">{kind}</td><td class="muted">{checked}</td><td class="muted wrap">{error}</td></tr>"#,
+            r#"<tr><td class="wrap"><a class="lead mono" href="/owner/domains/{id}">{domain}</a>{primary}{leads}</td><td>{status}</td><td class="muted">{kind}</td><td class="muted">{checked}</td><td class="muted wrap">{error}</td></tr>"#,
             id = attr(&d.id),
+            leads = crate::www::leads_to(d, &domains),
             domain = esc(&d.domain),
             primary = if d.is_primary { r#" <span class="chip tonal">Primary</span>"# } else { "" },
             status = if t.status.serves_public() { view::domain_pill(d.status) } else { view::domain_pill_closed(d.status) },
@@ -365,13 +366,15 @@ async fn domains_part(state: &AppState, t: &Tenant) -> Result<String> {
         ))
         .collect();
     let mut out = view::table(&["Domain", "Status", "Type", "Checked", "Last problem"], &if rows.is_empty() { view::empty_row(5, "No addresses on this site.") } else { rows });
+    out.push_str(&crate::www::section(&domains, None, can, |d| format!("/owner/domains/{}/www?back=site", d.id), |d| format!("/owner/domains/{}", d.id)));
     if t.status.is_routable() {
         out.push_str(&view::section("Add a domain"));
         out.push_str(&format!(
             r#"<div class="card padded">{}<p class="hint">You then get the DNS records to set, and HTTPS is installed by itself. For a customer, their plan's number of domains applies.</p></div>"#,
             view::form(&format!("/owner/sites/{}/domains", t.id), &format!(
-                r#"<div class="inline-form">{}<button class="btn" type="submit">Add</button></div>"#,
-                view::field_full("domain", "Domain, such as www.example.com", "text", "", None, r#" required autocapitalize="none" spellcheck="false""#)
+                r#"<div class="inline-form">{}<button class="btn" type="submit">Add</button></div>{}"#,
+                view::field_full("domain", "Domain, such as www.example.com", "text", "", None, r#" required autocapitalize="none" spellcheck="false""#),
+                crate::www::tick(),
             ))
         ));
     }

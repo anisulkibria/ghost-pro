@@ -46,6 +46,7 @@ pub mod dns_providers;
 pub mod domains;
 pub mod first_run;
 pub mod fronts;
+mod www;
 pub mod health;
 pub mod here;
 pub mod home;
@@ -122,6 +123,7 @@ fn platform_routes() -> Router<AppState> {
         .route("/api/v1/sites/{site}/domains", get(api::domains).post(api::add_domain))
         .route("/api/v1/sites/{site}/domains/{domain}", axum::routing::delete(api::remove_domain))
         .route("/api/v1/sites/{site}/domains/{domain}/check", post(api::check_domain))
+        .route("/api/v1/sites/{site}/domains/{domain}/www", post(api::choose_www))
         .route("/api/v1/{*rest}", axum::routing::any(api::nothing))
         .route("/owner/signin/setup", get(two_step::setup_form).post(two_step::setup))
         .route("/assets/passkey.js", get(two_step::script))
@@ -195,6 +197,7 @@ fn platform_routes() -> Router<AppState> {
             "/dashboard/sites/{id}/domains/{domain_id}/primary",
             post(dashboard::set_primary_domain),
         )
+        .route("/dashboard/sites/{id}/domains/{domain_id}/www", post(dashboard::choose_www))
         .route(
             "/dashboard/sites/{id}/domains/{domain_id}/remove",
             post(dashboard::remove_domain),
@@ -336,6 +339,7 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/domains/{id}", get(domains::console_detail))
         .route("/owner/domains/{id}/check", post(domains::console_check))
         .route("/owner/domains/{id}/primary", post(domains::console_primary))
+        .route("/owner/domains/{id}/www", post(domains::console_www))
         .route("/owner/domains/{id}/remove", post(domains::console_remove))
         .route("/owner/domains/{id}/ssl/install", post(certificates::owner_install))
         .route("/owner/domains/{id}/ssl/upload", post(certificates::owner_upload))
@@ -970,21 +974,32 @@ pub async fn open_backup(
 /// A site still on its built-in subdomain takes its first connected custom
 /// domain as its address, the way Ghost(Pro) does: connecting a domain means
 /// "this is my site's address now". Once a custom domain is primary, a later
-/// one is left alone — the customer chooses between their own domains.
+/// one is left alone — the customer chooses between their own domains. One
+/// that was chosen already, while its DNS was still being set up, takes over
+/// now (see [`www`]).
 ///
 /// Best effort: the domain is already live and routable, so a failure here is
 /// logged and leaves the customer the "Make primary" button.
-async fn promote_first_custom_domain(state: &AppState, domain: &pro_core::Domain) {
+#[doc(hidden)]
+pub async fn promote_first_custom_domain(state: &AppState, domain: &pro_core::Domain) {
     if domain.kind != pro_core::DomainKind::Custom || domain.is_primary {
         return;
     }
     let result: Result<bool> = async {
         let current = pro_db::domains::primary_for_tenant(&state.db, &domain.tenant_id).await?;
-        if current.is_some_and(|p| p.kind == pro_core::DomainKind::Custom) {
+        let all = pro_db::domains::list_for_tenant(&state.db, &domain.tenant_id).await?;
+        let to_come = all.into_iter().find(|d| d.takes_over);
+        let chosen = to_come.as_ref().is_some_and(|d| d.id == domain.id);
+        if !chosen && current.is_some_and(|p| p.kind == pro_core::DomainKind::Custom) {
             return Ok(false);
         }
         let tenant = pro_db::tenants::get(&state.db, &domain.tenant_id).await?;
         pro_db::domains::set_primary(&state.db, &tenant.id, &domain.id).await?;
+        // This one was only the first to be ready: the one that was chosen
+        // still takes over when it is.
+        if let Some(other) = to_come.filter(|d| d.id != domain.id) {
+            pro_db::domains::let_take_over(&state.db, &tenant.id, &other.id).await?;
+        }
         crate::agent::update_primary_domain(state, &tenant)
             .await?;
         state.tell(crate::state::News::Hosts);
@@ -1039,6 +1054,9 @@ async fn canonical_redirect(
         Response::builder()
             .status(status)
             .header(axum::http::header::LOCATION, location)
+            // Which of two addresses leads to the other can be changed. A
+            // browser that remembered both answers would go round in circles.
+            .header(axum::http::header::CACHE_CONTROL, "no-cache")
             .body(axum::body::Body::empty())
             .ok()?,
     )
@@ -1083,7 +1101,9 @@ pub async fn verify_domain_now(
 
         // Tell the customer, since this is the step they were waiting on and
         // DNS propagation means they have no idea when it finished.
-        if let Ok(tenant) = pro_db::tenants::get(&state.db, &domain.tenant_id).await {
+        // Once for an address with and without `www`.
+        let told = www::twin_of(state, domain).await.ok().flatten().is_some_and(|t| t.status == DomainStatus::Active);
+        if let (false, Ok(tenant)) = (told, pro_db::tenants::get(&state.db, &domain.tenant_id).await) {
             if let Ok(account) = pro_db::accounts::get(&state.db, &tenant.account_id).await {
                 let live = state.live();
                 let _ = state.send(pro_mail::templates::domain_live(

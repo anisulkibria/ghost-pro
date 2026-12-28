@@ -174,6 +174,16 @@ pub(crate) async fn auto_setup(state: &AppState, account: &crate::auth::Acting, 
     }
 }
 
+/// [`auto_setup`] for a domain and the same with or without `www`. What is
+/// told is how it went for the one that was asked for.
+pub(crate) async fn auto_setup_both(state: &AppState, account: &crate::auth::Acting, domain: &Domain, twin: Option<&Domain>) -> AutoSetup {
+    let outcome = auto_setup(state, account, domain).await;
+    if let (Some(twin), AutoSetup::Done { .. }) = (twin, &outcome) {
+        auto_setup(state, account, twin).await;
+    }
+    outcome
+}
+
 /// Write the domain's records into `zone` at `provider`, then check at once.
 /// Returns whether the domain already verifies.
 pub(crate) async fn apply_with(

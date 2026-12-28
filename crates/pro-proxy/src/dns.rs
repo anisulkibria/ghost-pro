@@ -319,6 +319,13 @@ pub fn is_apex(domain: &str, zone: Option<&str>) -> bool {
     zone.or_else(|| psl::domain_str(domain)).unwrap_or(domain) == domain
 }
 
+/// `(example.com, www.example.com)` for either of the two, or `None` for a name
+/// that is neither: nobody expects a `www.blog.example.com`.
+pub fn www_pair(domain: &str) -> Option<(String, String)> {
+    let bare = domain.strip_prefix("www.").filter(|b| psl::domain_str(b).is_some()).unwrap_or(domain);
+    (psl::domain_str(bare) == Some(bare)).then(|| (bare.to_string(), format!("www.{bare}")))
+}
+
 /// Relative DNS owner name in the selected zone. The empty string is the apex.
 pub(crate) fn zone_host<'a>(domain: &'a str, zone: &str) -> Option<&'a str> {
     if domain == zone {
@@ -336,6 +343,16 @@ mod tests {
             addresses: vec!["203.0.113.10".parse().unwrap()],
             cname_target: "sites.example.com".into(),
         }
+    }
+
+    #[test]
+    fn only_the_domain_itself_goes_with_a_www() {
+        let pair = Some(("shop.co.uk".to_string(), "www.shop.co.uk".to_string()));
+        assert_eq!(www_pair("shop.co.uk"), pair);
+        assert_eq!(www_pair("www.shop.co.uk"), pair);
+        assert_eq!(www_pair("blog.example.com"), None);
+        assert_eq!(www_pair("www.blog.example.com"), None);
+        assert_eq!(www_pair("co.uk"), None);
     }
 
     #[test]

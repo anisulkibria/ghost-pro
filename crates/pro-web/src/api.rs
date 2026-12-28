@@ -318,9 +318,11 @@ pub async fn add_domain(State(state): State<AppState>, headers: HeaderMap, clien
         let c = Caller::of(&state, &headers, client, "domains").await?;
         let t = c.site(&state, &site).await?;
         is_up(&t)?;
-        let d = crate::dashboard::attach_domain(&state, &t, body(&text)?["domain"].as_str().unwrap_or(""), &c.actor()).await?;
-        let dns = pro_proxy::dns::instructions(&d.domain, &d.verification_token, &crate::domain_expectation(&state));
-        let records: Vec<Value> = dns.records.iter().map(|r| json!({"type": r.kind, "name": r.name, "value": r.value, "note": r.note})).collect();
+        let v = body(&text)?;
+        let (d, twin) = crate::dashboard::attach_with(&state, &t, v["domain"].as_str().unwrap_or(""), v["www"] == true, &c.actor()).await?;
+        let dns = [Some(&d), twin.as_ref()].into_iter().flatten()
+            .flat_map(|d| pro_proxy::dns::instructions(&d.domain, &d.verification_token, &crate::domain_expectation(&state)).records);
+        let records: Vec<Value> = dns.map(|r| json!({"type": r.kind, "name": r.name, "value": r.value, "note": r.note})).collect();
         Ok(json!({"domain": domain_json(&d), "dns": records}))
     }.await)
 }
@@ -333,6 +335,19 @@ pub async fn check_domain(State(state): State<AppState>, headers: HeaderMap, cli
         let d = find_domain(&state, &t, &domain).await?;
         crate::verify_domain_now(&state, &d).await?;
         Ok(json!({"domain": domain_json(&pro_db::domains::get(&state.db, &d.id).await?)}))
+    }.await)
+}
+
+/// `POST /api/v1/sites/{site}/domains/{domain}/www`
+pub async fn choose_www(State(state): State<AppState>, headers: HeaderMap, client: ClientAddr, Path((site, domain)): Path<(String, String)>, text: String) -> Response {
+    done(StatusCode::OK, async {
+        let c = Caller::of(&state, &headers, client, "domains").await?;
+        let t = c.site(&state, &site).await?;
+        let d = find_domain(&state, &t, &domain).await?;
+        let www = body(&text)?["www"].as_bool().ok_or_else(|| ProError::BadRequest("Send www: true for the address with www, false for the one without.".into()))?;
+        let chosen = crate::www::choose(&state, &t, &d.id, www, &c.actor()).await?;
+        let all = pro_db::domains::list_for_tenant(&state.db, &t.id).await?;
+        Ok(json!({"message": chosen.says(), "domains": all.iter().map(domain_json).collect::<Vec<_>>()}))
     }.await)
 }
 
@@ -507,8 +522,9 @@ fn manual(state: &AppState, side: Side) -> String {
         ("POST", "/sites/{site}/backups", "backups", "Make one now"),
         ("GET", "/sites/{site}/backups/{backup}", "backups", "Download one"),
         ("GET", "/sites/{site}/domains", "read", "Its domains"),
-        ("POST", "/sites/{site}/domains", "domains", "Add one: domain. The answer has the DNS records to set"),
+        ("POST", "/sites/{site}/domains", "domains", "Add one: domain, and www: true for the same with or without www, which then leads to it. The answer has the DNS records to set"),
         ("POST", "/sites/{site}/domains/{domain}/check", "domains", "Look at its DNS now"),
+        ("POST", "/sites/{site}/domains/{domain}/www", "domains", "Which is the main address, with www: true for www.example.com and false for example.com. The other one leads there"),
         ("DELETE", "/sites/{site}/domains/{domain}", "domains", "Remove one"),
     ]
     .iter()

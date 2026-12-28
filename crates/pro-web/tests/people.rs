@@ -630,6 +630,13 @@ async fn a_key_does_what_it_may_on_its_own_sites() {
     assert!(!v["dns"].as_array().unwrap().is_empty());
     assert_eq!(api(&site, "DELETE", "/sites/one/domains/one.localhost", &works, None).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(api(&site, "DELETE", "/sites/one/domains/blog.example.org", &works, None).await.0, StatusCode::OK);
+    let (status, v) = api(&site, "POST", "/sites/one/domains", &works, Some(json!({"domain": "example.org", "www": true}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    assert!(v.to_string().contains("_vuuut-pro-challenge.www"), "the records of both: {v}");
+    let (status, v) = api(&site, "POST", "/sites/one/domains/example.org/www", &works, Some(json!({"www": true}))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v["message"].as_str().unwrap().starts_with("www.example.org becomes the main address"), "{v}");
+    assert_eq!(api(&site, "POST", "/sites/one/domains/example.org/www", &works, Some(json!({}))).await.0, StatusCode::BAD_REQUEST);
     let (_, v) = api(&site, "DELETE", "/sites/two", &works, None).await;
     assert_eq!(v["site"]["status"], "pending_deletion");
     assert_eq!(pro_db::tenants::get(db, &two.id).await.unwrap().status, pro_core::TenantStatus::PendingDeletion);

@@ -26,6 +26,7 @@ fn map(row: &AnyRow) -> Domain {
         status: DomainStatus::parse(row.get::<String, _>("status").as_str())
             .unwrap_or(DomainStatus::Pending),
         is_primary: row.get::<i64, _>("is_primary") != 0,
+        takes_over: row.get::<i64, _>("takes_over") != 0,
         verification_token: row.get("verification_token"),
         verified_at: row.get("verified_at"),
         last_checked_at: row.get("last_checked_at"),
@@ -34,7 +35,7 @@ fn map(row: &AnyRow) -> Domain {
     }
 }
 
-const COLS: &str = "id, tenant_id, domain, kind, status, is_primary, verification_token, \
+const COLS: &str = "id, tenant_id, domain, kind, status, is_primary, takes_over, verification_token, \
                     verified_at, last_checked_at, last_error, created_at";
 
 /// Is this a hostname we could ever serve?
@@ -194,13 +195,36 @@ pub async fn primary_for_tenant(pool: &Db, tenant_id: &str) -> Result<Option<Dom
     Ok(row.as_ref().map(map))
 }
 
+/// `www.example.com` for `example.com`, and the other way round.
+pub fn www_twin(host: &str) -> String {
+    match host.strip_prefix("www.") {
+        Some(bare) if bare.contains('.') => bare.to_string(),
+        _ => format!("www.{host}"),
+    }
+}
+
+/// How many domains of their own these are for a plan. The same address with
+/// and without `www` is one.
+pub fn count_own<'a>(domains: impl IntoIterator<Item = &'a Domain>) -> i64 {
+    let bare = |host: &'a str| host.strip_prefix("www.").filter(|b| b.contains('.')).unwrap_or(host);
+    let own = domains.into_iter().filter(|d| d.kind == DomainKind::Custom);
+    own.map(|d| bare(&d.domain)).collect::<std::collections::HashSet<_>>().len() as i64
+}
+
 /// How many custom domains this tenant has, for the plan's allowance.
 pub async fn count_custom(pool: &Db, tenant_id: &str) -> Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM domains WHERE tenant_id = ? AND kind = 'custom'")
+    Ok(count_own(&list_for_tenant(pool, tenant_id).await?))
+}
+
+/// Have a domain that is not connected yet become the main address when it is.
+pub async fn let_take_over(pool: &Db, tenant_id: &str, domain_id: &str) -> Result<()> {
+    sqlx::query("UPDATE domains SET takes_over = CASE WHEN id = ? THEN 1 ELSE 0 END WHERE tenant_id = ?")
+        .bind(domain_id)
         .bind(tenant_id)
-        .fetch_one(pool)
+        .execute(pool)
         .await
-        .db_err()
+        .db_err()?;
+    Ok(())
 }
 
 /// Every hostname the edge should be prepared to serve.
@@ -313,7 +337,7 @@ pub async fn set_primary(pool: &Db, tenant_id: &str, domain_id: &str) -> Result<
         ));
     }
     let mut tx = pool.begin().await.db_err()?;
-    sqlx::query("UPDATE domains SET is_primary = 0 WHERE tenant_id = ?")
+    sqlx::query("UPDATE domains SET is_primary = 0, takes_over = 0 WHERE tenant_id = ?")
         .bind(tenant_id)
         .execute(&mut *tx)
         .await
@@ -366,17 +390,25 @@ pub async fn remove(pool: &Db, tenant_id: &str, domain_id: &str) -> Result<()> {
         .await
         .db_err()?;
     // Removing the canonical hostname would leave the tenant with no `url`, so
-    // the built-in subdomain takes over.
+    // the same address with or without `www` takes over when that is live, and
+    // the built-in subdomain otherwise.
     if d.is_primary {
-        sqlx::query(
-            "UPDATE domains SET is_primary = 1 WHERE id = ( \
-                SELECT id FROM domains WHERE tenant_id = ? \
-                ORDER BY CASE kind WHEN 'subdomain' THEN 0 ELSE 1 END, created_at LIMIT 1)",
+        // Two statements: MySQL does not update a table it is reading from.
+        let next: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM domains WHERE tenant_id = ? \
+             ORDER BY CASE WHEN domain = ? AND status = 'active' THEN 0 \
+                           WHEN kind = 'subdomain' THEN 1 ELSE 2 END, created_at LIMIT 1",
         )
         .bind(tenant_id)
-        .execute(&mut *tx)
+        .bind(www_twin(&d.domain))
+        .fetch_optional(&mut *tx)
         .await
         .db_err()?;
+        sqlx::query("UPDATE domains SET is_primary = 1 WHERE id = ?")
+            .bind(next)
+            .execute(&mut *tx)
+            .await
+            .db_err()?;
     }
     tx.commit().await.db_err()?;
     Ok(())
@@ -403,7 +435,7 @@ pub struct DomainListing {
 
 /// The domain's columns, qualified for a join. `status` keeps its bare name
 /// so [`map`] reads the domain's own; the tenant's comes back aliased.
-const JOINED: &str = "d.id, d.tenant_id, d.domain, d.kind, d.status, d.is_primary, \
+const JOINED: &str = "d.id, d.tenant_id, d.domain, d.kind, d.status, d.is_primary, d.takes_over, \
                       d.verification_token, d.verified_at, d.last_checked_at, d.last_error, \
                       d.created_at, t.name AS tenant_name, t.slug AS tenant_slug, \
                       t.status AS tenant_status, a.id AS account_id, a.email AS account_email";
@@ -675,6 +707,31 @@ mod tests {
         add(&pool, &tenant, "a.example.com", DomainKind::Custom, false).await.unwrap();
         add(&pool, &tenant, "b.example.com", DomainKind::Custom, false).await.unwrap();
         assert_eq!(count_custom(&pool, &tenant).await.unwrap(), 2);
+    }
+
+    /// `www` and without are one domain to their owner, so to the plan as well;
+    /// the one that stays when the other goes keeps the site at its address.
+    #[tokio::test]
+    async fn with_and_without_www_are_one_domain() {
+        let (pool, tenant) = fixture().await;
+        let bare = add(&pool, &tenant, "example.com", DomainKind::Custom, false).await.unwrap();
+        let www = add(&pool, &tenant, "www.example.com", DomainKind::Custom, false).await.unwrap();
+        assert_eq!(count_custom(&pool, &tenant).await.unwrap(), 1);
+        add(&pool, &tenant, "www.other.com", DomainKind::Custom, false).await.unwrap();
+        assert_eq!(count_custom(&pool, &tenant).await.unwrap(), 2);
+        assert_eq!((www_twin("www.a.com"), www_twin("a.com"), www_twin("www.com")), ("a.com".into(), "www.a.com".into(), "www.www.com".into()));
+
+        let_take_over(&pool, &tenant, &www.id).await.unwrap();
+        let_take_over(&pool, &tenant, &bare.id).await.unwrap();
+        assert!(!get(&pool, &www.id).await.unwrap().takes_over, "one at a time");
+        assert!(get(&pool, &bare.id).await.unwrap().takes_over);
+        for d in [&bare, &www] {
+            set_status(&pool, &d.id, DomainStatus::Active, None).await.unwrap();
+        }
+        set_primary(&pool, &tenant, &bare.id).await.unwrap();
+        assert!(!get(&pool, &bare.id).await.unwrap().takes_over, "it has");
+        remove(&pool, &tenant, &bare.id).await.unwrap();
+        assert_eq!(primary_for_tenant(&pool, &tenant).await.unwrap().unwrap().id, www.id);
     }
 
     /// A suspended site still routes — its own publicSiteAccess limit closes

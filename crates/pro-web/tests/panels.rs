@@ -1701,6 +1701,120 @@ async fn a_domain_is_connected_managed_and_removed_from_its_own_page() {
     assert!(pro_db::domains::find_by_host(&state.db, "blog.example.com").await.unwrap().is_none());
 }
 
+/// Where the edge sends somebody who asks for `host`, if it does.
+async fn sent_to(state: &pro_web::AppState, host: &str) -> Option<String> {
+    let request = Request::builder().uri("/about/?a=1").header(header::HOST, host).body(Body::empty()).unwrap();
+    let response = pro_web::entry(state.clone()).oneshot(request).await.unwrap();
+    let headers = response.headers();
+    let to = headers.get(header::LOCATION)?.to_str().unwrap().to_string();
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache", "the choice can be changed");
+    Some(to)
+}
+
+async fn on_site(state: &pro_web::AppState, host: &str) -> pro_core::Domain {
+    pro_db::domains::find_by_host(&state.db, host).await.unwrap().unwrap_or_else(|| panic!("{host} is not connected"))
+}
+
+async fn goes_live(state: &pro_web::AppState, host: &str) {
+    let d = on_site(state, host).await;
+    pro_db::domains::set_status(&state.db, &d.id, pro_core::DomainStatus::Active, None).await.unwrap();
+    pro_web::promote_first_custom_domain(state, &on_site(state, host).await).await;
+    state.hosts.invalidate_all();
+}
+
+#[tokio::test]
+async fn a_domain_is_used_with_or_without_www() {
+    let (state, _dir) = platform().await;
+    let (account, cookie) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "adas-journal").await;
+    // What a site is told about its own address, as on a real server.
+    let dir = state.config.tenant_dir(&tenant.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join(format!("config.{}.json", state.config.tenants.env));
+    std::fs::write(&settings, "{}").unwrap();
+    let own_url = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&settings).unwrap()).unwrap()["url"].clone();
+    let (_, form) = get(&state, "/dashboard/domains", Some(&cookie)).await;
+    assert!(form.contains(r#"name="www" value="1" checked"#));
+
+    // Both are connected, on a plan with one domain.
+    let add = format!("site={}&domain=example.com&www=1", tenant.id);
+    send(&state, "POST", "/dashboard/domains", Some(&cookie), Some(&add)).await;
+    let (bare, www) = (on_site(&state, "example.com").await, on_site(&state, "www.example.com").await);
+    assert!(bare.takes_over && !www.takes_over, "the one that was typed is the main one");
+    let page = format!("/dashboard/domains/{}", bare.id);
+    let (_, body) = get(&state, &page, Some(&cookie)).await;
+    assert!(body.contains("With or without www") && body.contains(&www.verification_token), "the records of both");
+
+    // The other one is ready first, and holds the place.
+    goes_live(&state, "www.example.com").await;
+    assert_eq!(sent_to(&state, "adas-journal.localhost").await.unwrap(), "http://www.example.com:8080/about/?a=1");
+    goes_live(&state, "example.com").await;
+    assert_eq!(sent_to(&state, "www.example.com").await.unwrap(), "http://example.com:8080/about/?a=1");
+    assert!(!on_site(&state, "www.example.com").await.is_primary);
+
+    // Changed, from the site's own page and then from the domain's.
+    let of_site = format!("/dashboard/sites/{}/domains", tenant.id);
+    let (_, body) = get(&state, &of_site, Some(&cookie)).await;
+    assert!(body.contains("With or without www") && body.contains("Leads to example.com"));
+    let choose = format!("{of_site}/{}/www", bare.id);
+    let (status, headers, body) = send(&state, "POST", &choose, Some(&cookie), Some("use=www")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(headers[header::LOCATION].to_str().unwrap().starts_with(&format!("{of_site}?ok=")));
+    state.hosts.invalidate_all();
+    assert_eq!(sent_to(&state, "example.com").await.unwrap(), "http://www.example.com:8080/about/?a=1");
+    assert!(own_url().as_str().unwrap().starts_with("http://www.example.com"));
+    let (_, headers, _) = send(&state, "POST", &format!("{choose}?back=domain"), Some(&cookie), Some("use=bare")).await;
+    assert!(headers[header::LOCATION].to_str().unwrap().starts_with(&page));
+    state.hosts.invalidate_all();
+    assert_eq!(sent_to(&state, "www.example.com").await.unwrap(), "http://example.com:8080/about/?a=1");
+
+    // Nobody else's to change.
+    let (_, theirs) = someone_else(&state).await;
+    let d = pro_db::domains::add(&state.db, &theirs.id, "example.org", pro_core::DomainKind::Custom, false).await.unwrap();
+    for site in [&theirs.id, &tenant.id] {
+        send(&state, "POST", &format!("/dashboard/sites/{site}/domains/{}/www", d.id), Some(&cookie), Some("use=www")).await;
+    }
+    assert!(pro_db::domains::find_by_host(&state.db, "www.example.org").await.unwrap().is_none());
+    let console = format!("/owner/domains/{}/www", bare.id);
+    let support = as_operator(&state, StaffRole::Support).await;
+    send(&state, "POST", &console, Some(&support), Some("use=www")).await;
+    assert!(on_site(&state, "example.com").await.is_primary);
+    // The operator's side has it too.
+    let owner = support;
+    sqlx::query("UPDATE staff SET role = 'admin'").execute(&state.db).await.unwrap();
+    for path in [format!("/owner/domains/{}", bare.id), format!("/owner/sites/{}/domains", tenant.id)] {
+        assert!(get(&state, &path, Some(&owner)).await.1.contains("With or without www"), "{path}");
+    }
+    send(&state, "POST", &console, Some(&owner), Some("use=www")).await;
+    assert!(on_site(&state, "www.example.com").await.is_primary);
+}
+
+/// A domain that was connected alone gets its other address from the setting,
+/// and visitors are not sent to it before it works.
+#[tokio::test]
+async fn choosing_www_connects_it_and_waits_for_its_dns() {
+    let (state, _dir) = platform().await;
+    let (account, cookie) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "adas-journal").await;
+    let add = format!("site={}&domain=example.com", tenant.id);
+    send(&state, "POST", "/dashboard/domains", Some(&cookie), Some(&add)).await;
+    assert!(pro_db::domains::find_by_host(&state.db, "www.example.com").await.unwrap().is_none(), "not asked for");
+    goes_live(&state, "example.com").await;
+
+    let bare = on_site(&state, "example.com").await;
+    let choose = format!("/dashboard/sites/{}/domains/{}/www", tenant.id, bare.id);
+    send(&state, "POST", &choose, Some(&cookie), Some("use=www")).await;
+    assert!(on_site(&state, "example.com").await.is_primary && on_site(&state, "www.example.com").await.takes_over);
+    assert_eq!(sent_to(&state, "adas-journal.localhost").await.unwrap(), "http://example.com:8080/about/?a=1");
+    goes_live(&state, "www.example.com").await;
+    assert_eq!(sent_to(&state, "example.com").await.unwrap(), "http://www.example.com:8080/about/?a=1");
+
+    // Another domain is one more, and the plan has one.
+    let add = format!("site={}&domain=other.com&www=1", tenant.id);
+    send(&state, "POST", "/dashboard/domains", Some(&cookie), Some(&add)).await;
+    assert!(pro_db::domains::find_by_host(&state.db, "other.com").await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn domain_connect_return_requires_a_fresh_token_and_still_checks_dns() {
     let (state, _dir) = platform().await;

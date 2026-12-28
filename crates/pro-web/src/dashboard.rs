@@ -1048,16 +1048,17 @@ async fn domains_section(
     domains: &[pro_core::Domain],
     plan: &pro_core::Plan,
 ) -> Result<String> {
-    let custom_count = domains.iter().filter(|d| d.kind == DomainKind::Custom).count() as i64;
+    let custom_count = pro_db::domains::count_own(domains);
     let can_add = custom_count < plan.max_custom_domains;
 
     let mut rows = String::new();
     for domain in domains {
         let is_subdomain = domain.kind == DomainKind::Subdomain;
         rows.push_str(&format!(
-            r#"<tr><td class="wrap"><a class="lead mono" href="/dashboard/domains/{id}">{domain}</a>{primary}</td>
+            r#"<tr><td class="wrap"><a class="lead mono" href="/dashboard/domains/{id}">{domain}</a>{primary}{leads}</td>
 <td>{status}</td><td class="muted">{kind}</td>
 <td class="end">{actions}</td></tr>"#,
+            leads = crate::www::leads_to(domain, domains),
             id = attr(&domain.id),
             domain = esc(&domain.domain),
             primary = if domain.is_primary {
@@ -1113,9 +1114,17 @@ async fn domains_section(
             let expect = crate::domain_expectation(state);
             let dns =
                 pro_proxy::dns::instructions(&domain.domain, &domain.verification_token, &expect);
+            // The other of the two, when it is waiting as well.
+            let other = pro_db::domains::www_twin(&domain.domain);
+            let more = domains
+                .iter()
+                .find(|d| d.domain == other && d.status != pro_core::DomainStatus::Active)
+                .map(|d| pro_proxy::dns::instructions(&d.domain, &d.verification_token, &expect).records)
+                .unwrap_or_default();
             let records: String = dns
                 .records
                 .iter()
+                .chain(&more)
                 .map(|r| {
                     format!(
                         r#"<tr><td><span class="chip outline">{}</span></td><td class="mono">{}</td>
@@ -1156,8 +1165,9 @@ certificate is issued as soon as the records are visible.</p></div>"#,
                 &format!("/dashboard/sites/{}/domains", tenant.id),
                 &format!(
                     r#"<div class="inline-form">{field}
-<button class="btn" type="submit">{add} Add domain</button></div>
+<button class="btn" type="submit">{add} Add domain</button></div>{www}
 <p class="hint">For example <code>blog.yourcompany.com</code>, or <code>yourcompany.com</code>.</p>"#,
+                    www = crate::www::tick(),
                     field = view::field("domain", "Your own domain", "text", "", None, true),
                     add = view::svg("add"),
                 ),
@@ -1185,8 +1195,15 @@ certificate is issued as soon as the records are visible.</p></div>"#,
         )
     };
 
+    let www = crate::www::section(
+        domains,
+        None,
+        true,
+        |d| format!("/dashboard/sites/{}/domains/{}/www", tenant.id, d.id),
+        |d| format!("/dashboard/domains/{}", d.id),
+    );
     Ok(format!(
-        "{section}{table}{instructions}{add_form}",
+        "{section}{table}{www}{instructions}{add_form}",
         section = view::section("Addresses"),
         table = view::table(&["Domain", "Status", "Type", "end:"], &rows),
     ))
@@ -1195,6 +1212,8 @@ certificate is issued as soon as the records are visible.</p></div>"#,
 #[derive(Deserialize)]
 pub struct AddDomainForm {
     pub domain: String,
+    /// Ticked: the same address with or without `www`, too.
+    pub www: Option<String>,
 }
 
 /// What a site costs: what the provider charges when it said so, or else the
@@ -1245,9 +1264,9 @@ pub async fn add_domain(
     let chrome = state.chrome(&headers);
     let back = format!("/dashboard/sites/{id}/domains");
     reply::or_redirect(&back, &chrome, async {
-        let added = add_domain_inner(&state, &headers, &id, &form.domain).await?;
+        let (added, twin) = add_domain_inner(&state, &headers, &id, &form.domain, form.www.is_some()).await?;
         let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
-        let outcome = crate::dns_providers::auto_setup(&state, &account, &added).await;
+        let outcome = crate::dns_providers::auto_setup_both(&state, &account, &added, twin.as_ref()).await;
         Ok(redirect_with(&format!("/dashboard/domains/{}", added.id), outcome.flash(&added.domain)))
     }.await)
 }
@@ -1261,11 +1280,34 @@ pub(crate) async fn add_domain_inner(
     headers: &HeaderMap,
     tenant_id: &str,
     domain: &str,
-) -> Result<pro_core::Domain> {
+    www: bool,
+) -> Result<(pro_core::Domain, Option<pro_core::Domain>)> {
     auth::require_same_origin(headers, &state.config.host())?;
     let account = auth::account(state, headers, pro_core::Need::Work).await?;
     let tenant = auth::owned_tenant(state, &account, tenant_id).await?;
-    attach_domain(state, &tenant, domain, &account.actor()).await
+    attach_with(state, &tenant, domain, www, &account.actor()).await
+}
+
+/// [`attach_domain`], and with `www` the same address with or without it. The
+/// other one is a convenience: when somebody else has it, the domain that was
+/// asked for is connected all the same.
+pub(crate) async fn attach_with(
+    state: &AppState,
+    tenant: &Tenant,
+    domain: &str,
+    www: bool,
+    actor: &str,
+) -> Result<(pro_core::Domain, Option<pro_core::Domain>)> {
+    let added = attach_domain(state, tenant, domain, actor).await?;
+    let twin = if www {
+        crate::www::add_both(state, tenant, &added, actor).await.unwrap_or_else(|e| {
+            tracing::info!("{} without its other address: {e}", added.domain);
+            None
+        })
+    } else {
+        None
+    };
+    Ok((added, twin))
 }
 
 /// Attach a domain to a site and start looking for its DNS records. Shared by
@@ -1277,9 +1319,11 @@ pub(crate) async fn attach_domain(state: &AppState, tenant: &Tenant, domain: &st
         .ok_or_else(|| ProError::Config("this site's plan is no longer in the catalogue".into()))?;
 
     // The platform's own allowance, which Vuuut knows nothing about — domains
-    // are the platform's to route.
-    let used = pro_db::domains::count_custom(&state.db, &tenant.id).await?;
-    if used >= plan.max_custom_domains {
+    // are the platform's to route. With and without `www` is one of them.
+    let normalised = pro_db::domains::validate_hostname(domain)?;
+    let has = pro_db::domains::list_for_tenant(&state.db, &tenant.id).await?;
+    let is_other = has.iter().any(|d| d.kind == DomainKind::Custom && d.domain == pro_db::domains::www_twin(&normalised));
+    if !is_other && pro_db::domains::count_own(&has) >= plan.max_custom_domains {
         return Err(ProError::PlanLimit {
             message: if plan.max_custom_domains == 0 {
                 format!("Your {} plan does not include a custom domain.", plan.name)
@@ -1295,6 +1339,12 @@ pub(crate) async fn attach_domain(state: &AppState, tenant: &Tenant, domain: &st
         });
     }
 
+    connect_domain(state, tenant, &normalised, actor).await
+}
+
+/// The adding itself, once the plan has been asked.
+pub(crate) async fn connect_domain(state: &AppState, tenant: &Tenant, domain: &str, actor: &str) -> Result<pro_core::Domain> {
+    let live = state.live();
     // A hostname under the platform's own zone would shadow a tenant
     // subdomain — or the platform itself.
     let normalised = pro_db::domains::validate_hostname(domain)?;
@@ -1366,6 +1416,30 @@ pub async fn set_primary_domain(
         crate::domains::make_primary(&state, &tenant, &domain_id, &account.actor())
             .await?;
         Ok(redirect_with(&back, Flash::ok("Primary address updated.")))
+    }.await)
+}
+
+/// `POST …/domains/{domain_id}/www`: which of the two is the main address.
+pub async fn choose_www(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, domain_id)): Path<(String, String)>,
+    Query(to): Query<DomainBack>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let chrome = state.chrome(&headers);
+    let back = to.path(&tenant_id, &domain_id);
+    reply::or_redirect(&back, &chrome, async {
+        auth::require_same_origin(&headers, &state.config.host())?;
+        let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
+        let tenant = auth::owned_tenant(&state, &account, &tenant_id).await?;
+        let www = form.get("use").is_some_and(|v| v == "www");
+        let chosen = crate::www::choose(&state, &tenant, &domain_id, www, &account.actor()).await?;
+        // The new one's records, when its DNS host is connected.
+        if let Some(added) = &chosen.added {
+            crate::dns_providers::auto_setup(&state, &account, added).await;
+        }
+        Ok(redirect_with(&back, Flash::ok(chosen.says())))
     }.await)
 }
 

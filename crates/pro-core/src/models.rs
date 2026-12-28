@@ -564,6 +564,9 @@ pub struct Domain {
     /// therefore the one every link and every redirect uses. Exactly one per
     /// tenant.
     pub is_primary: bool,
+    /// Chosen as the main address before its DNS was right, so it becomes the
+    /// primary one as soon as it is connected.
+    pub takes_over: bool,
     /// Token the customer may publish as a TXT record to prove ownership,
     /// for the case where they cannot point an A record yet.
     pub verification_token: String,

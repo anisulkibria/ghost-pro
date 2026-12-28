@@ -58,6 +58,9 @@ pub(crate) async fn check_and_report(
         ));
     }
     let verdict = crate::verify_domain_now(state, domain).await?;
+    if let Some(twin) = crate::www::twin_of(state, domain).await?.filter(|t| t.status != DomainStatus::Active) {
+        let _ = crate::verify_domain_now(state, &twin).await;
+    }
     Ok(if verdict.is_servable() {
         redirect_with(back, Flash::ok(format!("{} is connected.", domain.domain)))
     } else {
@@ -292,7 +295,7 @@ fn connected_form(d: &pro_core::Domain, provider: domain_connect::Provider) -> S
 
 /// The DNS card: what to publish, or, for a built-in address, that there is
 /// nothing to publish.
-fn dns_section(state: &AppState, panel: Panel, l: &DomainListing, setup: DnsSetup<'_>) -> String {
+fn dns_section(state: &AppState, panel: Panel, l: &DomainListing, twin: Option<&Domain>, setup: DnsSetup<'_>) -> String {
     let d = &l.domain;
     let mut out = view::section("DNS");
 
@@ -385,9 +388,15 @@ fn dns_section(state: &AppState, panel: Panel, l: &DomainListing, setup: DnsSetu
         ));
     }
 
+    // With and without `www` are set up together.
+    let more = twin
+        .filter(|t| t.status != DomainStatus::Active)
+        .map(|t| dns::instructions_for_zone(&t.domain, &t.verification_token, &expect, zone).records)
+        .unwrap_or_default();
     let records: String = instructions
         .records
         .iter()
+        .chain(&more)
         .map(|r| {
             format!(
                 r#"<tr><td><span class="chip outline">{}</span></td><td class="mono">{}</td>
@@ -446,7 +455,7 @@ fn dns_section(state: &AppState, panel: Panel, l: &DomainListing, setup: DnsSetu
 }
 
 /// Primary address and removal.
-fn manage_section(panel: Panel, l: &DomainListing, can_write: bool) -> String {
+fn manage_section(panel: Panel, l: &DomainListing, twin: Option<&Domain>, can_write: bool) -> String {
     let d = &l.domain;
     let mut rows = String::new();
 
@@ -488,9 +497,9 @@ fn manage_section(panel: Panel, l: &DomainListing, can_write: bool) -> String {
     if d.kind == DomainKind::Custom && can_write {
         let detail = if d.is_primary {
             format!(
-                "Visitors using {} stop reaching the site, and the built-in address becomes \
-                 primary again.",
-                esc(&d.domain)
+                "Visitors using {} stop reaching the site, and {} becomes primary.",
+                esc(&d.domain),
+                twin.filter(|t| t.status == DomainStatus::Active).map_or("the built-in address".into(), |t| esc(&t.domain)),
             )
         } else {
             format!("Visitors using {} stop reaching the site.", esc(&d.domain))
@@ -665,7 +674,12 @@ async fn detail_body(
     ));
     body.push_str("</div>");
 
-    body.push_str(&dns_section(state, panel, l, setup));
+    let siblings = pro_db::domains::list_for_tenant(&state.db, &d.tenant_id).await?;
+    let twin = siblings.iter().find(|o| o.kind == DomainKind::Custom && d.kind == DomainKind::Custom && o.domain == pro_db::domains::www_twin(&d.domain));
+    body.push_str(&dns_section(state, panel, l, twin, setup));
+    if d.kind == DomainKind::Custom {
+        body.push_str(&crate::www::section(&siblings, Some(d), can_write, |d| panel.action(d, "www"), |d| panel.domain_href(&d.id)));
+    }
     let base = panel.domain_href(&d.id);
     // A customer's own certificate belongs on their own domain; the built-in
     // address is the platform's.
@@ -673,7 +687,7 @@ async fn detail_body(
     body.push_str(
         &crate::certificates::section(state, d, can_write.then_some(base.as_str()), may_upload).await?,
     );
-    body.push_str(&manage_section(panel, l, can_write));
+    body.push_str(&manage_section(panel, l, twin, can_write));
     body.push_str(&history_section(state, panel, l).await?);
     if panel == Panel::Console {
         body.push_str(&record_section(l));
@@ -739,13 +753,15 @@ async fn customer_list_inner(
         ));
     } else {
         let mut rows = String::new();
+        let every: Vec<Domain> = listings.iter().map(|l| l.domain.clone()).collect();
         for l in &listings {
             let d = &l.domain;
             rows.push_str(&format!(
-                r#"<tr><td class="wrap"><a class="lead mono" href="{href}">{domain}</a>{primary}</td>
+                r#"<tr><td class="wrap"><a class="lead mono" href="{href}">{domain}</a>{primary}{leads}</td>
 <td><a href="{site}">{name}</a></td><td>{status}</td><td class="muted">{kind}</td>
 <td class="end"><a class="btn text small" href="{href}">Manage</a></td></tr>"#,
                 href = attr(&panel.domain_href(&d.id)),
+                leads = crate::www::leads_to(d, &every),
                 domain = esc(&d.domain),
                 primary = if d.is_primary { PRIMARY_CHIP } else { "" },
                 site = attr(&panel.site_href(&d.tenant_id)),
@@ -767,10 +783,7 @@ async fn customer_list_inner(
     }) {
         any_site = true;
         let allowance = live.plan_for(t).map(|p| p.max_custom_domains).unwrap_or(0);
-        let used = listings
-            .iter()
-            .filter(|l| l.domain.tenant_id == t.id && l.domain.kind == DomainKind::Custom)
-            .count() as i64;
+        let used = pro_db::domains::count_own(listings.iter().map(|l| &l.domain).filter(|d| d.tenant_id == t.id));
         if used < allowance {
             options.push_str(&format!(
                 r#"<option value="{}">{}</option>"#,
@@ -792,9 +805,10 @@ async fn customer_list_inner(
                 "/dashboard/domains",
                 &format!(
                     r#"<div class="inline-form">{site}{field}
-<button class="btn" type="submit">{add} Add domain</button></div>
+<button class="btn" type="submit">{add} Add domain</button></div>{www}
 <p class="hint">For example <code>blog.yourcompany.com</code> or <code>yourcompany.com</code>.
 If its DNS host is <a href="/dashboard/dns-providers">connected</a>, the records are created for you; otherwise you’ll see the setup options next.</p>"#,
+                    www = crate::www::tick(),
                     site = view::select("site", "Site", &options, None, false),
                     field = view::field("domain", "Your own domain", "text", "", None, true),
                     add = view::svg("add"),
@@ -818,6 +832,7 @@ If its DNS host is <a href="/dashboard/dns-providers">connected</a>, the records
 pub struct ConnectForm {
     pub site: String,
     pub domain: String,
+    pub www: Option<String>,
 }
 
 /// `POST /dashboard/domains` — the Domains screen's add form.
@@ -828,10 +843,10 @@ pub async fn customer_connect(
 ) -> Response {
     let chrome = state.chrome(&headers);
     reply::or_redirect("/dashboard/domains", &chrome, async {
-        let added =
-            crate::dashboard::add_domain_inner(&state, &headers, &form.site, &form.domain).await?;
+        let (added, twin) =
+            crate::dashboard::add_domain_inner(&state, &headers, &form.site, &form.domain, form.www.is_some()).await?;
         let account = auth::account(&state, &headers, pro_core::Need::Work).await?;
-        let outcome = crate::dns_providers::auto_setup(&state, &account, &added).await;
+        let outcome = crate::dns_providers::auto_setup_both(&state, &account, &added, twin.as_ref()).await;
         Ok(redirect_with(&format!("/dashboard/domains/{}", added.id), outcome.flash(&added.domain)))
     }.await)
 }
@@ -1010,6 +1025,7 @@ pub async fn customer_dns_apply(
             .filter(|p| dns_api::supports(*p))
             .ok_or_else(|| ProError::BadRequest("Automatic setup with a token isn’t available for this DNS host.".into()))?;
         // Empty form: "use the credentials connected to my account".
+        let twin = crate::www::twin_of(&state, domain).await?.filter(|t| t.status != DomainStatus::Active);
         let pasted = dns_api::any_given(provider, &form);
         let mut remembered = false;
         let live = if pasted {
@@ -1020,7 +1036,11 @@ pub async fn customer_dns_apply(
                 remembered = true;
             }
             let creds = dns_api::clean(provider, &form)?;
-            crate::dns_providers::apply_with(&state, domain, &authority.zone, provider, &creds).await?
+            let live = crate::dns_providers::apply_with(&state, domain, &authority.zone, provider, &creds).await?;
+            if let Some(twin) = &twin {
+                crate::dns_providers::apply_with(&state, twin, &authority.zone, provider, &creds).await?;
+            }
+            live
         } else {
             let (row, creds) = crate::dns_providers::stored(&state, &account.id, provider)
                 .await?
@@ -1030,6 +1050,9 @@ pub async fn customer_dns_apply(
                 )))?;
             match crate::dns_providers::apply_with(&state, domain, &authority.zone, provider, &creds).await {
                 Ok(live) => {
+                    if let Some(twin) = &twin {
+                        crate::dns_providers::apply_with(&state, twin, &authority.zone, provider, &creds).await?;
+                    }
                     pro_db::dns_providers::record_use(&state.db, &row.id, None).await?;
                     live
                 }
@@ -1286,6 +1309,31 @@ pub async fn console_primary(
     }.await)
 }
 
+/// `POST /owner/domains/{id}/www`: which of the two is the main address.
+pub async fn console_www(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let chrome = state.chrome(&headers);
+    reply::or_redirect(&format!("/owner/domains/{id}"), &chrome, async {
+        auth::require_same_origin(&headers, &state.config.host())?;
+        let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
+        let domain = pro_db::domains::get(&state.db, &id).await?;
+        let tenant = pro_db::tenants::get(&state.db, &domain.tenant_id).await?;
+        let www = form.get("use").is_some_and(|v| v == "www");
+        let chosen = crate::www::choose(&state, &tenant, &id, www, &format!("staff:{}", member.id)).await?;
+        let back = if query.get("back").is_some_and(|b| b == "site") {
+            format!("/owner/sites/{}/domains", tenant.id)
+        } else {
+            format!("/owner/domains/{id}")
+        };
+        Ok(redirect_with(&back, Flash::ok(chosen.says())))
+    }.await)
+}
+
 pub async fn console_remove(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1309,6 +1357,7 @@ pub async fn console_remove(
 #[derive(serde::Deserialize)]
 pub struct DomainForm {
     pub domain: String,
+    pub www: Option<String>,
 }
 
 /// `POST /owner/sites/{id}/domains`: attach a domain for a customer, or to a
@@ -1324,7 +1373,7 @@ pub async fn console_add(
         auth::require_same_origin(&headers, &state.config.host())?;
         let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
         let tenant = pro_db::tenants::get(&state.db, &id).await?;
-        let added = crate::dashboard::attach_domain(&state, &tenant, form.domain.trim(), &format!("staff:{}", member.id)).await?;
+        let (added, _) = crate::dashboard::attach_with(&state, &tenant, form.domain.trim(), form.www.is_some(), &format!("staff:{}", member.id)).await?;
         Ok(redirect_with(
             &format!("/owner/domains/{}", added.id),
             Flash::ok(format!("{} added. Its DNS records are below.", added.domain)),
