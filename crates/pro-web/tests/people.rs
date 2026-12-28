@@ -186,7 +186,8 @@ async fn a_customer_sets_up_an_app_and_signs_in_with_it() {
     assert_eq!(secret_on(&ada.page("/dashboard/account/two-step").await), secret, "reloading does not undo the scan");
     let wrong = ada.post("/dashboard/account/two-step", &[("code", "000000")]).await;
     assert!(wrong.said().contains("not right"), "{}", wrong.said());
-    let on = ada.post("/dashboard/account/two-step", &[("code", &code(&secret, 0))]).await;
+    let used = code(&secret, 0);
+    let on = ada.post("/dashboard/account/two-step", &[("code", &used)]).await;
     assert_eq!(on.status, StatusCode::OK);
     let recovery: Vec<String> = on.body.split(r#"<pre class="codes">"#).nth(1).unwrap().split("</pre>").next().unwrap().lines().map(String::from).collect();
     assert_eq!(recovery.len(), 10);
@@ -199,7 +200,7 @@ async fn a_customer_sets_up_an_app_and_signs_in_with_it() {
     assert_eq!(again.get("/dashboard").await.to(), "/dashboard/signin");
     assert!(again.page("/dashboard/signin/step").await.contains("ada@example.com"));
     // The code that turned it on has been used.
-    assert!(again.post("/dashboard/signin/step", &[("code", &code(&secret, 0))]).await.said().contains("not right"));
+    assert!(again.post("/dashboard/signin/step", &[("code", &used)]).await.said().contains("not right"));
     let a = again.post("/dashboard/signin/step", &[("code", &code(&secret, 1))]).await;
     assert_eq!(a.to(), "/dashboard");
     assert!(!again.cookies.iter().any(|(n, _)| n == "pro_step"));

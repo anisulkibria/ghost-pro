@@ -118,9 +118,8 @@ pub async fn sync_once(db: &Db, config: &Arc<Config>, supervisor: &Supervisor) -
     let payload = if let Some(p) = payload {
         p
     } else {
-        let domain = pro_db::domains::primary_for_tenant(db, &id).await?;
-        let origin = if let Some(d) = domain {
-            config.public_origin(&d.domain)
+        let origin = if let Some(host) = pro_db::fronts::address_of(db, &id).await? {
+            config.public_origin(&host)
         } else {
             config.tenant_url(&tenant.slug)
         };

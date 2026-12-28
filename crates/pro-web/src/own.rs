@@ -19,11 +19,11 @@ pub async fn themes(state: &AppState) -> Vec<Theme> {
     library::themes(&state.config, &state.supervisor.binary()).await
 }
 
-/// The hostname a site answers on: its own domain once it has one.
+/// The hostname a site answers on: its own domain once it has one, or the
+/// website it stands in.
 pub async fn host_of(state: &AppState, tenant: &Tenant) -> Result<String> {
-    Ok(pro_db::domains::primary_for_tenant(&state.db, &tenant.id)
+    Ok(pro_db::fronts::address_of(&state.db, &tenant.id)
         .await?
-        .map(|d| d.domain)
         .unwrap_or_else(|| state.config.tenant_host(&tenant.slug)))
 }
 

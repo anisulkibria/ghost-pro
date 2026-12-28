@@ -200,6 +200,7 @@ The full list, so nothing is forgotten. The number is where it is built.
 | Go from sign-up to a finished site: purpose, theme, sample content, address | 7.2 |
 | Open the site's admin in one click | 1.7 |
 | Connect a domain with clear steps, automatic DNS and HTTPS | exists, 0.2 |
+| Put a site in folders of a website elsewhere (`/blog`, `/store`), with a Cloudflare Worker set up from a token, or code for nginx, Apache and Caddy | done 2026-12-28: `fronts.rs`, `passing_on.rs`; needs a site version with `/.vuuut/platform/folders` |
 | Install SSL when it is missing, or use a premium certificate | 0.2 |
 | Install, switch and update themes | 3.6 |
 | Bring a site in from Ghost, WordPress, Substack or a backup | 3.10 |

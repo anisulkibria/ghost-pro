@@ -339,7 +339,7 @@ async fn try_raise(pool: &Db, event: &str, tenant_id: &str, detail: &Value) -> R
     if site.is_staging() {
         return Ok(());
     }
-    let domain = crate::domains::primary_for_tenant(pool, tenant_id).await?.map(|d| d.domain);
+    let domain = crate::fronts::address_of(pool, tenant_id).await?;
     let said: serde_json::Map<String, Value> = SAID.iter().filter_map(|k| Some((k.to_string(), detail.get(k).filter(|v| !v.is_null())?.clone()))).collect();
     let body = json!({
         "event": event,

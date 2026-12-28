@@ -86,7 +86,7 @@ pub async fn uptime(pool: &Db, tenant_id: &str, days: i64) -> Result<HashMap<Str
 
 /// The site is gone.
 pub async fn forget(pool: &Db, tenant_id: &str) -> Result<()> {
-    for table in ["site_rules", "site_health", "site_uptime"] {
+    for table in ["site_rules", "site_health", "site_uptime", "site_fronts"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE tenant_id = ?")).bind(tenant_id).execute(pool).await.db_err()?;
     }
     Ok(())

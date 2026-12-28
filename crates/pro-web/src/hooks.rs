@@ -40,7 +40,7 @@ fn is_public(ip: IpAddr) -> bool {
 }
 
 /// An address somebody typed, when it is one that may be called.
-fn parse(state: &AppState, url: &str) -> Result<reqwest::Url> {
+pub(crate) fn parse(state: &AppState, url: &str) -> Result<reqwest::Url> {
     let bad = |why: &str| ProError::BadRequest(why.into());
     if url.len() > 900 {
         return Err(bad("That address is too long."));
@@ -61,7 +61,7 @@ fn parse(state: &AppState, url: &str) -> Result<reqwest::Url> {
 
 /// Where the name leads, when all of it is public. On somebody's own computer
 /// everything goes, or nothing could be tried there.
-async fn look_up(state: &AppState, url: &reqwest::Url) -> Result<Vec<SocketAddr>> {
+pub(crate) async fn look_up(state: &AppState, url: &reqwest::Url) -> Result<Vec<SocketAddr>> {
     let port = url.port_or_known_default().unwrap_or(443);
     let host = url.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_string();
     let found: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host.as_str(), port)))

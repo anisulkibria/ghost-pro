@@ -50,7 +50,16 @@ const CLIENT_CONTROLLED: &[&str] = &[
     // The platform's own way into a site, which is refused at the edge as
     // well. Nobody outside has a use for it.
     "x-vuuut-platform",
+    // Between another website and the edge, which has read them by now. The
+    // site has no use for the key.
+    KEY_HEADER,
+    VISITOR_HEADER,
 ];
+
+/// How another website that passes folders on to a site here proves itself.
+pub const KEY_HEADER: &str = "x-vuuut-key";
+/// The address of the visitor it passes on, believed only with that key.
+pub const VISITOR_HEADER: &str = "x-vuuut-visitor";
 
 /// A pooled HTTP client for talking to tenant processes.
 #[derive(Clone)]

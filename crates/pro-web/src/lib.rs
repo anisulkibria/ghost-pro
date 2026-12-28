@@ -45,6 +45,7 @@ pub mod dashboard_billing;
 pub mod dns_providers;
 pub mod domains;
 pub mod first_run;
+pub mod fronts;
 pub mod health;
 pub mod here;
 pub mod home;
@@ -472,6 +473,8 @@ fn tools(site: &str) -> Router<AppState> {
         .route(&at("/security"), get(rules::page))
         .route(&at("/security/{what}"), post(rules::change))
         .route(&at("/look"), get(rules::look))
+        .route(&at("/website"), get(fronts::page))
+        .route(&at("/website/{what}"), post(fronts::act))
 }
 
 /// Preserve bookmarks and in-flight forms while all generated links use /owner.
@@ -641,12 +644,15 @@ async fn platform_not_found(
 async fn serve_tenant(
     state: &AppState,
     host: &str,
-    client: client_ip::ClientAddr,
-    request: Request,
+    mut client: client_ip::ClientAddr,
+    mut request: Request,
 ) -> Result<Response> {
     // The platform's own way into a site. It needs a secret as well, but
     // there is no reason for it to be reachable from outside at all.
-    if request.uri().path().starts_with(site::PRIVATE_PREFIX) && request.uri().path() != rules::UNLOCK {
+    // Unlocking a site with a password is for visitors, and so is seeing
+    // whether another website passes that folder on.
+    let path = request.uri().path();
+    if path.starts_with(site::PRIVATE_PREFIX) && path != rules::UNLOCK && path != fronts::CHECK_UNLOCK {
         return Err(ProError::NotFound("No such page.".into()));
     }
     let route = state.hosts.resolve(&state.db, host).await;
@@ -667,13 +673,27 @@ async fn serve_tenant(
         .await
         .ok_or_else(|| ProError::NotFound("No site is configured here.".into()))?;
 
+    // A site in folders of another website is asked for by that website.
+    let mut host = std::borrow::Cow::Borrowed(host);
+    let passed_on = match fronts::at_the_door(state, &target.tenant, &mut request, &mut client).await? {
+        fronts::Door::Through(there) => {
+            host = there.into();
+            true
+        }
+        fronts::Door::Answer(answer) => return Ok(answer),
+        fronts::Door::Usual => false,
+    };
+    let host = &*host;
+
     // Before waking anything: a secondary hostname is only ever a redirect.
     // (Method and path are copied out: a `&Request` held across an await
     // would make this future `!Send`.)
     let method = request.method().clone();
     let path = request.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
-    if let Some(redirect) = canonical_redirect(state, &tenant_id, host, &method, &path).await {
-        return Ok(redirect);
+    if !passed_on {
+        if let Some(redirect) = canonical_redirect(state, &tenant_id, host, &method, &path).await {
+            return Ok(redirect);
+        }
     }
 
     // A staging copy is only there while its site is.

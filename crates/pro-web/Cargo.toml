@@ -25,6 +25,7 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 sqlx = { workspace = true }
 form_urlencoded = { workspace = true }
+futures = { workspace = true }
 percent-encoding = { workspace = true }
 reqwest = { workspace = true }
 http-body = { workspace = true }

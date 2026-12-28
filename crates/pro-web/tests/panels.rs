@@ -2944,3 +2944,75 @@ async fn the_search_under_the_logo_finds_screens_sites_and_people() {
     assert!(!page.contains(&theirs.id) && page.contains("Nothing found"), "another customer's site is not found");
     assert_eq!(get(&state, "/owner/search?q=a", Some(&customer)).await.0, StatusCode::SEE_OTHER);
 }
+
+/// A site in folders of another website: who comes with that website's key is
+/// let through, everybody else is sent there, and nobody goes round in rings.
+#[tokio::test]
+async fn a_site_inside_another_website_is_reached_through_it() {
+    let (state, _dir) = platform().await;
+    let (account, cookie) = as_customer(&state).await;
+    let site = seed_site(&state, &account.id, "inner").await;
+    let ask = async |method: &str, path: &str, key: Option<&str>| {
+        let mut b = Request::builder().method(method).uri(path).header(header::HOST, "inner.localhost:8080");
+        if let Some(k) = key {
+            b = b.header("x-vuuut-key", k);
+        }
+        let r = pro_web::entry(state.clone()).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        let to = r.headers().get(header::LOCATION).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+        let status = r.status().as_u16();
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        (status, to, String::from_utf8_lossy(&body).to_string())
+    };
+    let mut front = pro_db::fronts::Front {
+        tenant_id: site.id.clone(),
+        host: "www.example.com".into(),
+        secret: "sealed".into(),
+        key_hash: pro_core::ids::sha256_hex("s3cret"),
+        wanted: serde_json::json!({"blog": "blog", "apps": {"ecom": "store"}}),
+        folders: serde_json::json!({"own": ["blog", "store", "vuuut"], "shared": ["content", ".vuuut"]}),
+        ..Default::default()
+    };
+    pro_db::fronts::save(&state.db, &front).await.unwrap();
+
+    // Being set up: nobody is sent anywhere yet, and the check is answered.
+    assert!(!ask("GET", "/", None).await.1.contains("example.com"));
+    let (status, _, said) = ask("GET", "/blog/.vuuut-check?n=abc", Some("s3cret")).await;
+    assert_eq!((status, said.len()), (200, 64));
+    assert_ne!(said, ask("GET", "/blog/.vuuut-check?n=abd", Some("s3cret")).await.2);
+    // Of the platform's own folder only this gets through from outside.
+    assert_eq!(ask("GET", "/.vuuut/.vuuut-check?n=abc", Some("s3cret")).await.0, 200);
+    assert_eq!(ask("GET", "/.vuuut/platform/status", Some("s3cret")).await.0, 404);
+    for wrong in [None, Some("other")] {
+        assert_eq!(ask("GET", "/blog/.vuuut-check?n=abc", wrong).await.0, 403);
+    }
+
+    front.is_live = true;
+    pro_db::fronts::save(&state.db, &front).await.unwrap();
+    for (path, to) in [
+        ("/", "/blog/"),
+        ("/store/hat/?a=1", "/store/hat/?a=1"),
+        ("/vuuut/", "/vuuut/"),
+        // From before the blog was in its folder.
+        ("/my-post/", "/blog/my-post/"),
+    ] {
+        let (status, location, _) = ask("GET", path, None).await;
+        assert_eq!((status, location), (302, format!("http://www.example.com:8080{to}")), "{path}");
+    }
+    assert_eq!(ask("POST", "/members/x", None).await.0, 307, "a form stays a form");
+    let (status, to, _) = ask("GET", "/blog/", Some("other")).await;
+    assert_eq!((status, to.as_str()), (403, ""), "a wrong key is refused, not sent round for ever");
+    let (_, to, _) = ask("GET", "/blog/", Some("s3cret")).await;
+    assert_eq!(to, "", "with the key it is for the site");
+
+    // Both dashboards say where it is, and only its people see the page.
+    let operator = as_operator(&state, StaffRole::Owner).await;
+    for (path, who) in [(format!("/dashboard/sites/{}/domains", site.id), &cookie), (format!("/owner/sites/{}/domains", site.id), &operator)] {
+        let (status, page) = get(&state, &path, Some(who)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("In use at www.example.com") && page.contains("www.example.com:8080/blog/"), "{path}");
+        assert!(page.contains("/website\""), "{path}");
+    }
+    let (_, stranger) = someone_else(&state).await;
+    let _ = stranger;
+    assert_eq!(get(&state, &format!("/dashboard/sites/{}/website", site.id), None).await.0, StatusCode::SEE_OTHER);
+}

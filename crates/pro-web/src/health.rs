@@ -76,9 +76,10 @@ pub(crate) async fn home(state: &AppState, tenant: &Tenant) -> Option<(u16, i64)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .ok()?;
+    let page = crate::fronts::start(state, tenant).await;
     let started = Instant::now();
     let answer = client
-        .get(format!("http://127.0.0.1:{}/", tenant.port))
+        .get(format!("http://127.0.0.1:{}{page}", tenant.port))
         .header("host", state.config.public_authority(&host))
         .header("x-forwarded-proto", if state.config.public_tls() { "https" } else { "http" })
         .header("user-agent", "vuuut-pro-bot (health check)")
@@ -168,6 +169,14 @@ async fn look(state: &AppState, t: &Tenant, got: Option<(u16, i64)>) -> Result<V
         out.push(item(Warn, "A domain does not point here", wrong.join(". "), "domains"));
     } else if !own.is_empty() {
         out.push(item(Good, "Domains point here", own.iter().map(|d| d.domain.clone()).collect::<Vec<_>>().join(", "), ""));
+    }
+
+    if let Some((website, wrong)) = crate::fronts::health(state, t).await? {
+        out.push(if wrong.is_empty() {
+            item(Good, "Its folders arrive", format!("{website} passes them on."), "")
+        } else {
+            item(Bad, "Folders do not arrive from your website", format!("At {website}, {wrong}"), "website")
+        });
     }
 
     if state.config.ssl.enabled {

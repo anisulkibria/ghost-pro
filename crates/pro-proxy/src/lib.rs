@@ -18,6 +18,7 @@ pub mod domain_connect;
 pub mod dns;
 pub mod dns_api;
 pub mod forward;
+pub mod passing_on;
 pub mod router;
 
 pub use forward::{client_ip, client_scheme, to_panel, Forwarder};

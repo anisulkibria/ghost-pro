@@ -356,6 +356,13 @@ fn dns_section(state: &AppState, panel: Panel, l: &DomainListing, setup: DnsSetu
         }
     }
 
+    if matches!(panel, Panel::Customer) && d.status != DomainStatus::Active {
+        out.push_str(&format!(
+            r#"<p class="hint">Is there a website at {name} already that should stay? <a href="/dashboard/sites/{site}/website?host={host}">Put this site in folders of it</a> instead, such as <code>{name}/blog</code>.</p>"#,
+            name = esc(&d.domain), site = attr(&d.tenant_id), host = view::urlencode(&d.domain),
+        ));
+    }
+
     // An apex needs A records, and they can only be given if the platform knows
     // its own public address. Without one the table would list only the TXT
     // record and the customer would be left with nothing that routes traffic.

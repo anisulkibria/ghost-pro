@@ -297,18 +297,20 @@ pub async fn unsuspend_site(
 ///
 /// Every absolute link the site emits is built from this string, so it has to
 /// be a hostname that already resolves here — which is why
-/// `pro_db::domains::set_primary` refuses anything but a live domain.
+/// `pro_db::domains::set_primary` refuses anything but a live domain, and why
+/// a site moves into another website only once that has been seen to pass its
+/// folders on (`pro_web::fronts`).
 pub async fn update_primary_domain(
     pool: &Db,
     config: &Arc<Config>,
     supervisor: &Supervisor,
     tenant: &Tenant,
 ) -> Result<()> {
-    let primary = pro_db::domains::primary_for_tenant(pool, &tenant.id)
+    let host = pro_db::fronts::address_of(pool, &tenant.id)
         .await?
         .ok_or_else(|| ProError::Internal("tenant has no primary domain".into()))?;
 
-    let url = config.public_origin(&primary.domain);
+    let url = config.public_origin(&host);
 
     let dir = config.tenant_dir(&tenant.id);
     let changed = config_file::update(&dir, &config.tenants.env, |body| {

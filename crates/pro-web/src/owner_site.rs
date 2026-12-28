@@ -314,6 +314,12 @@ pub fn deed(action: &str) -> String {
         "tenant.staging_pushed" => "Staging copy put live".into(),
         "tenant.staging_deleted" => "Staging copy deleted".into(),
         "tenant.security_changed" => "Security rules changed".into(),
+        "tenant.front_started" => "Began to put the site into another website".into(),
+        "tenant.front_cloudflare" => "Worker set up at Cloudflare".into(),
+        "tenant.front_on" => "Site moved into another website".into(),
+        "tenant.front_folders" => "Folders in the other website changed".into(),
+        "tenant.front_key" => "New key for the other website".into(),
+        "tenant.front_off" => "Site taken out of the other website".into(),
         "tenant.offered" => "Site offered to somebody else".into(),
         "tenant.changed_hands" => "Site given to somebody else".into(),
         "team.invited" => "Somebody invited to the team".into(),
@@ -369,6 +375,7 @@ async fn domains_part(state: &AppState, t: &Tenant) -> Result<String> {
             ))
         ));
     }
+    out.push_str(&crate::fronts::row(state, t, &format!("/owner/sites/{}", t.id)).await?);
     Ok(out)
 }
 

@@ -48,6 +48,7 @@
 //! | [`payments`] | money received and given back |
 //! | [`subscribers`] | staff notes, sent emails and saved lists |
 //! | [`alerts`] | things the owner should know about |
+//! | [`fronts`] | sites that stand in folders of another website |
 //! | [`toolbox`] | each site's rules at the edge, and its health |
 //! | [`backups`] | snapshot archives, kept a few per tenant |
 pub mod accounts;
@@ -62,6 +63,7 @@ pub mod dialect;
 pub mod dns_providers;
 pub mod domains;
 pub mod extras;
+pub mod fronts;
 pub mod help;
 pub mod jobs;
 pub mod metrics;

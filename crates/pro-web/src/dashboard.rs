@@ -147,12 +147,9 @@ async fn sites_inner(
     } else {
         let mut rows = String::new();
         for tenant in &tenants {
-            let primary = pro_db::domains::primary_for_tenant(&state.db, &tenant.id)
+            let host = crate::own::host_of(state, tenant)
                 .await
-                .unwrap_or(None);
-            let host = primary
-                .map(|d| d.domain)
-                .unwrap_or_else(|| state.config.tenant_host(&tenant.slug));
+                .unwrap_or_else(|_| state.config.tenant_host(&tenant.slug));
             let running = state.supervisor.is_running(&tenant.id);
             let plan_name = live
                 .config()
@@ -875,10 +872,7 @@ async fn site_inner(
     });
 
     let domains = pro_db::domains::list_for_tenant(&state.db, &tenant.id).await?;
-    let primary = domains.iter().find(|d| d.is_primary);
-    let host = primary
-        .map(|d| d.domain.clone())
-        .unwrap_or_else(|| state.config.tenant_host(&tenant.slug));
+    let host = crate::own::host_of(state, &tenant).await?;
     let origin = state.config.public_origin(&host);
     let usage = pro_db::usage::latest(&state.db, &tenant.id).await.unwrap_or(None);
     let subscription = pro_db::subscriptions::for_tenant(&state.db, &tenant.id).await?;
@@ -927,6 +921,7 @@ creating a site.</p>"#
     }
     if part == Part::Domains {
         body.push_str(&domains_section(state, &tenant, &domains, &plan).await?);
+        body.push_str(&crate::fronts::row(state, &tenant, &format!("/dashboard/sites/{}", tenant.id)).await?);
     }
     if part == Part::Overview {
 

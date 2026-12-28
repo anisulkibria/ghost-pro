@@ -1151,6 +1151,15 @@ table.tbl td.whole { white-space: pre-wrap; }
 .qr { width: 208px; margin: 18px auto 12px; border-radius: 14px; overflow: hidden; background: #fff; }
 .qr svg { display: block; width: 100%; height: auto; }
 .qr ~ form { margin-top: 20px; }
+pre.snippet { margin: 12px 0 14px; padding: 14px 16px; max-height: 420px; overflow: auto; border-radius: 12px; background: var(--sc-high);
+  font: 12.5px/1.65 var(--mono, ui-monospace, Menlo, monospace); user-select: all; }
+.by-hand > summary { cursor: pointer; font-weight: 600; }
+.by-hand > .steps { margin-top: 14px; }
+.hint.keep { display: flex; gap: 8px; align-items: center; margin: 10px 0 4px; }
+.folder-at { display: inline-flex; align-items: center; height: 40px; padding: 0 12px; margin-right: 14px; border: 1px solid var(--outline); border-radius: 10px;
+  font-size: 14px; color: var(--on-surface-variant); }
+.folder-at:focus-within { border-color: var(--primary); outline: 1px solid var(--primary); }
+.folder-at input { width: 130px; border: 0; background: none; outline: 0; font: inherit; color: var(--on-surface); padding: 0 0 0 2px; }
 pre.codes { margin: 16px 0 20px; padding: 16px 18px; border-radius: 14px; background: var(--sc-high); font: 15px/1.9 var(--mono, ui-monospace, Menlo, monospace);
   white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
 .auth form + form, .auth form + p + form { margin-top: 12px; }
