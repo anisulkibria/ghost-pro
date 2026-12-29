@@ -35,29 +35,59 @@ const ROOM: u64 = 2 << 30;
 /// Kinds of website the CMS can read, and what it asks for.
 const SOURCES: [(&str, &str); 4] = [("ghost", "Ghost"), ("wordpress", "WordPress"), ("substack", "Substack"), ("feed", "Another site with an RSS feed")];
 
-/// The fields for bringing a website across.
-pub fn bring_fields() -> String {
-    let options: String = SOURCES.iter().map(|(k, l)| format!(r#"<option value="{k}">{l}</option>"#)).collect();
+/// What they are called in a form, apart from the key, which is never sent
+/// back to the page.
+pub const BRING_FIELDS: [&str; 5] = ["source", "source_url", "source_user", "members", "images"];
+
+/// The fields for bringing a website across, as they were in `was`: a form
+/// that came back with a mistake in it.
+pub fn bring_fields(was: &HashMap<String, String>) -> String {
+    let get = |k: &str| was.get(k).map(String::as_str).unwrap_or("");
+    let ticked = |k: &str| view::flag("checked", get("source").is_empty() || was.contains_key(k));
+    let options: String = SOURCES.iter().map(|(k, l)| format!(r#"<option value="{k}"{}>{l}</option>"#, view::flag("selected", get("source") == *k))).collect();
     format!(
-        r#"{}{}{}{}<div class="tick-list"><label class="tick"><input type="checkbox" name="members" value="1" checked> Members too, where they can be read</label><label class="tick"><input type="checkbox" name="images" value="1" checked> Copy pictures</label></div>
+        r#"{}{}{}{}<div class="tick-list"><label class="tick"><input type="checkbox" name="members" value="1"{}> Members too, where they can be read</label><label class="tick"><input type="checkbox" name="images" value="1"{}> Copy pictures</label></div>
 <p class="hint">Ghost: the Admin API key, under Integrations. WordPress: your user name and an application password, from your profile. Substack and feeds need only the address, and bring what is public.</p>"#,
         view::select("source", "It is now on", &options, None, false),
-        view::field_full("source_url", "Its address, such as https://blog.example.com", "url", "", None, r#" autocapitalize="none" spellcheck="false""#),
-        view::field_full("source_user", "WordPress user name", "text", "", None, r#" autocomplete="off" autocapitalize="none" spellcheck="false""#),
-        view::field_full("source_key", "Key or application password", "password", "", None, r#" autocomplete="off""#),
+        address_field("Its address, such as https://blog.example.com", get("source_url"), ""),
+        view::field_full("source_user", "WordPress user name", "text", get("source_user"), None, r#" autocomplete="off" autocapitalize="none" spellcheck="false""#),
+        key_field(None),
+        ticked("members"),
+        ticked("images"),
     )
+}
+
+/// Not of the type `url`: the browser would refuse an address without its
+/// https://, and refuse in silence while the field is out of sight.
+fn address_field(label: &str, value: &str, extra: &str) -> String {
+    view::field_full("source_url", label, "text", value, None, &format!(r#"{extra} inputmode="url" autocapitalize="none" spellcheck="false""#))
+}
+
+/// `new-password`, as browsers put the saved password for this dashboard in a
+/// field that says `off`.
+fn key_field(help: Option<&str>) -> String {
+    view::field_full("source_key", "Key or application password", "password", "", help, r#" autocomplete="new-password""#)
+}
+
+/// A website's address as it was typed, with https:// when that was left out.
+fn address(typed: &str) -> Result<String> {
+    let url = if typed.contains("://") { typed.to_string() } else { format!("https://{typed}") };
+    let fine = reqwest::Url::parse(&url).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.host_str().is_some_and(|h| h.contains('.') || h == "localhost")
+    });
+    if !fine {
+        return Err(ProError::BadRequest("Write the address of the site to bring across, such as https://blog.example.com.".into()));
+    }
+    Ok(url)
 }
 
 /// What [`bring_fields`] sent, and the key apart from it.
 pub fn brought(form: &Fields) -> Result<(Content, String)> {
     let source = form.get("source");
-    let url = form.get("source_url");
     if !SOURCES.iter().any(|(k, _)| *k == source) {
         return Err(ProError::BadRequest("Choose where the site is now.".into()));
     }
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err(ProError::BadRequest("The address of the site to bring across starts with https://.".into()));
-    }
+    let url = address(&form.get("source_url"))?;
     let key = form.get("source_key");
     if matches!(source.as_str(), "ghost" | "wordpress") && key.is_empty() {
         return Err(ProError::BadRequest(if source == "ghost" { "Ghost needs an Admin API key." } else { "WordPress needs an application password." }.into()));
@@ -136,7 +166,7 @@ pub async fn start_part(state: &AppState, account: &auth::Acting, query: &HashMa
             Some((_, html)) => start(html, false),
             None => return Err(ProError::NotFound("That design is not there. Choose another one.".into())),
         },
-        "bring" => start(bring_fields(), false),
+        "bring" => start(bring_fields(query), false),
         "upload" if get("upload").is_empty() => Start { key: "upload".into(), fields: String::new(), whole: true, upload_first: true },
         "upload" => {
             let inside = uploaded(state, &account.id, get("upload")).await?;
@@ -536,9 +566,9 @@ pub fn unfinished(tenant: &Tenant, side: Side, can: bool) -> String {
         out.push_str(&format!(
             r#"{}<form method="post" action="{base}/build"><div class="card padded">{}{}{}<button class="btn" type="submit">Try again</button></div></form>"#,
             view::section("Check these and try again"),
-            view::field_full("source_url", "Its address", "url", &b.url, None, r#" required autocapitalize="none" spellcheck="false""#),
+            address_field("Its address", &b.url, " required"),
             view::field_full("source_user", "WordPress user name", "text", &b.username, None, r#" autocomplete="off" autocapitalize="none" spellcheck="false""#),
-            view::field_full("source_key", "Key or application password", "password", "", Some("Leave it empty to use the same one again."), r#" autocomplete="off""#),
+            key_field(Some("Leave it empty to use the same one again.")),
         ));
     }
     if failed && can && side == Side::Customer {
@@ -560,11 +590,8 @@ pub async fn again(side: Side, State(state): State<AppState>, headers: HeaderMap
         let form = Fields::parse(&body);
         let mut setup = Setup::of(t);
         if let (Content::Bring(b), true) = (&mut setup.content, form.has("source_url")) {
-            b.url = form.get("source_url");
+            b.url = address(&form.get("source_url"))?;
             b.username = form.get("source_user");
-            if !b.url.starts_with("http://") && !b.url.starts_with("https://") {
-                return Err(ProError::BadRequest("The address starts with https://.".into()));
-            }
             setup.seal_key(&state.config, &t.id, &form.get("source_key"))?;
             pro_db::tenants::set_setup(&state.db, &t.id, &serde_json::to_string(&setup)?).await?;
         }
@@ -635,7 +662,9 @@ mod tests {
         let Content::Bring(b) = content else { panic!() };
         assert!(b.members && !b.images && b.username == "ada");
         assert!(form("source=substack&source_url=https://a.substack.com").is_ok(), "needs no key");
-        for bad in ["source=ghost&source_url=https://a.example", "source=x&source_url=https://a", "source=feed&source_url=a.example"] {
+        let (content, _) = form("source=feed&source_url=a.example/blog").unwrap();
+        assert!(matches!(content, Content::Bring(b) if b.url == "https://a.example/blog"), "https:// may be left out");
+        for bad in ["source=ghost&source_url=https://a.example", "source=x&source_url=https://a", "source=feed&source_url=", "source=feed&source_url=my+blog", "source=feed&source_url=ftp://a.example"] {
             assert!(form(bad).is_err(), "{bad}");
         }
     }

@@ -268,21 +268,34 @@ pub async fn new_form(State(state): State<AppState>, headers: HeaderMap, Query(q
             .collect();
 
         let sources = pro_db::tenants::find(&state.db, Filter { own: Some(true), status: Some(TenantStatus::Active), ..Default::default() }, 500, 0).await?;
-        let copies: String = sources.iter().map(|t| format!(r#"<option value="{}">{}</option>"#, attr(&t.id), esc(&t.name))).collect();
+        // The rest is as it was, when the form came back with a mistake in it.
+        let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
+        let back = query.contains_key("content");
+        let or = |k: &str, new: &str| if back { get(k).to_string() } else { new.to_string() };
+        let copies: String = sources
+            .iter()
+            .map(|t| format!(r#"<option value="{}"{}>{}</option>"#, attr(&t.id), view::flag("selected", get("copy_of") == t.id), esc(&t.name)))
+            .collect();
+        let sampled: Vec<&str> = get("sample").split(',').collect();
         let samples: String = SAMPLES
             .iter()
-            .map(|(key, label, _)| format!(r#"<label class="tick"><input type="checkbox" name="sample" value="{key}"> {label}</label>"#))
+            .map(|(key, label, _)| format!(r#"<label class="tick"><input type="checkbox" name="sample" value="{key}"{}> {label}</label>"#, view::flag("checked", sampled.contains(key))))
             .collect();
         let zone = state.config.subdomain_base.trim_matches('.').to_string();
         let demo_zone = live.demo_zone();
 
-        let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
         let ready = |kind: &str, id: &str, line: String| format!(
-            r#"<label class="choice"><input type="radio" name="content" value="{kind}" checked><span><b>{}</b><span>{line}</span></span></label><input type="hidden" name="{kind}" value="{}">"#,
+            r#"<label class="choice"><input type="radio" name="content" value="{kind}"{}><span><b>{}</b><span>{line}</span></span></label><input type="hidden" name="{kind}" value="{}">"#,
+            view::flag("checked", matches!(get("content"), "" | "upload" | "backup")),
             if kind == "upload" { "The backup you uploaded" } else { "A backup" }, attr(id)
         );
         let file = if !get("upload").is_empty() {
-            ready("upload", get("upload"), esc(&crate::building::inside_line(&crate::building::uploaded(&state, "house", get("upload")).await?)))
+            match crate::building::uploaded(&state, "house", get("upload")).await {
+                Ok(inside) => ready("upload", get("upload"), esc(&crate::building::inside_line(&inside))),
+                // The form came back to say that the file is gone.
+                Err(_) if back => String::new(),
+                Err(e) => return Err(e),
+            }
         } else if !get("backup").is_empty() {
             let b = pro_db::backups::get(&state.db, get("backup")).await?;
             let of = pro_db::tenants::get(&state.db, &b.tenant_id).await?;
@@ -290,6 +303,11 @@ pub async fn new_form(State(state): State<AppState>, headers: HeaderMap, Query(q
         } else {
             String::new()
         };
+        let starts = match get("content") {
+            "" | "upload" | "backup" if file.is_empty() => "demo",
+            other => other,
+        };
+        let on = |kind: &str| view::flag("checked", starts == kind);
 
         let body = format!(
             r#"{head}
@@ -300,16 +318,18 @@ pub async fn new_form(State(state): State<AppState>, headers: HeaderMap, Query(q
 {s3}<div class="card padded"><div class="theme-grid">{gallery}</div><p class="hint">A copy or a backup keeps the theme it has.</p></div>
 {s4}<div class="card padded"><div class="choices">
 <label class="choice"><input type="radio" name="content" value="demo"{demo_on}><span><b>The theme's own demo</b><span>Pages, posts, products and settings, as in its screenshots.</span></span></label>
-<label class="choice"><input type="radio" name="content" value="empty"><span><b>Empty</b><span>A clean Vuuut with nothing but the theme.</span></span></label>
+<label class="choice"><input type="radio" name="content" value="empty"{empty_on}><span><b>Empty</b><span>A clean Vuuut with nothing but the theme.</span></span></label>
 {copy}{bring}{file}</div>
-<details class="more"><summary>Add sample content for apps</summary><div class="tick-list">{samples}</div></details></div>
+<details class="more"{samples_open}><summary>Add sample content for apps</summary><div class="tick-list">{samples}</div></details></div>
 {s5}<div class="card padded">{owner_name}{owner_email}{password}
 <p class="hint">Leave the password empty for a random one. You can always open the admin from here without it.</p></div>
 {s6}<div class="card"><div class="rows settings">{always}{noindex}</div></div>
 <div class="card padded">{labels}</div>
 <button class="btn" type="submit">{rocket} Create site</button>
 </form>"#,
-            demo_on = view::flag("checked", file.is_empty()),
+            demo_on = on("demo"),
+            empty_on = on("empty"),
+            samples_open = view::flag("open", !get("sample").is_empty()),
             head = view::page_head("New site", "For your own use. No customer, no plan and no payment.", r#"<a class="btn text" href="/owner/mine/upload">Upload a backup</a>"#),
             s1 = view::section("What it is for"),
             s2 = view::section("Name and address"),
@@ -317,23 +337,23 @@ pub async fn new_form(State(state): State<AppState>, headers: HeaderMap, Query(q
             s4 = view::section("Content"),
             s5 = view::section("Admin sign-in"),
             s6 = view::section("Options"),
-            title = view::field("title", "Site name", "text", "", None, true),
-            slug = view::field_full("slug", "Address", "text", "", None,
+            title = view::field("title", "Site name", "text", get("title"), None, true),
+            slug = view::field_full("slug", "Address", "text", get("slug"), None,
                 r#" required pattern="[a-z0-9\-]+" maxlength="63" autocapitalize="none" spellcheck="false""#),
             zone = esc(&zone),
             demo_note = demo_zone.as_ref().map(|z| format!(", or <code>name.{}</code> for a theme demo", esc(z))).unwrap_or_default(),
-            copy = if copies.is_empty() { String::new() } else { format!(
-                r#"<label class="choice"><input type="radio" name="content" value="copy"><span><b>A copy of another site</b><span>Everything it has, at a new address.</span><span class="under">{}</span></span></label>"#,
-                view::select("copy_of", "Site to copy", &copies, None, false)) },
-            bring = format!(
-                r#"<label class="choice"><input type="radio" name="content" value="bring"><span><b>A website from somewhere else</b><span>Posts, pages, pictures and members from Ghost, WordPress, Substack or a feed.</span><span class="under">{}</span></span></label>"#,
-                crate::building::bring_fields()),
-            owner_name = view::field("owner_name", "Name", "text", &member.name, None, true),
-            owner_email = view::field("owner_email", "Email", "email", &member.email, None, true),
+            copy = if copies.is_empty() { String::new() } else {
+                view::choice_with("content", "copy", "A copy of another site", "Everything it has, at a new address.", starts == "copy",
+                    &view::select("copy_of", "Site to copy", &copies, None, false))
+            },
+            bring = view::choice_with("content", "bring", "A website from somewhere else",
+                "Posts, pages, pictures and members from Ghost, WordPress, Substack or a feed.", starts == "bring", &crate::building::bring_fields(&query)),
+            owner_name = view::field("owner_name", "Name", "text", &or("owner_name", &member.name), None, true),
+            owner_email = view::field("owner_email", "Email", "email", &or("owner_email", &member.email), None, true),
             password = view::field_full("owner_password", "Password", "password", "", None, r#" minlength="10" autocomplete="new-password""#),
-            always = switch_row("always_on", "Always on", "Never put to sleep, so the first visit is never slow.", false),
-            noindex = switch_row("noindex", "Hidden from search engines", "Demos and test sites are always hidden.", false),
-            labels = view::field("labels", "Labels, separated by commas", "text", "", None, false),
+            always = switch_row("always_on", "Always on", "Never put to sleep, so the first visit is never slow.", query.contains_key("always_on")),
+            noindex = switch_row("noindex", "Hidden from search engines", "Demos and test sites are always hidden.", query.contains_key("noindex")),
+            labels = view::field("labels", "Labels, separated by commas", "text", get("labels"), None, false),
             rocket = view::svg("rocket"),
         );
         Ok(shell(&state, chrome.theme, "New site", Tab::Mine, &member, Flash::from_query(&query).as_ref(), &body))
@@ -345,6 +365,23 @@ pub fn switch_row(name: &str, title: &str, detail: &str, on: bool) -> String {
         r#"<div class="row"><div class="body"><span class="title">{}</span><span class="detail">{}</span></div><div class="trailing">{}</div></div>"#,
         esc(title), esc(detail), view::switch(name, on, false, title)
     )
+}
+
+/// The new-site form with everything in it that was sent, but for the password
+/// and the key: those are written again.
+fn form_again(pairs: &[(String, String)]) -> String {
+    const KEPT: [&str; 13] = [
+        "purpose", "title", "slug", "theme", "content", "copy_of", "upload", "backup", "owner_name", "owner_email", "always_on", "noindex", "labels",
+    ];
+    let mut out = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs.iter().filter(|(k, _)| KEPT.contains(&k.as_str()) || crate::building::BRING_FIELDS.contains(&k.as_str())) {
+        out.append_pair(k, v.trim());
+    }
+    let samples: Vec<&str> = pairs.iter().filter(|(k, _)| k == "sample").map(|(_, v)| v.as_str()).collect();
+    if !samples.is_empty() {
+        out.append_pair("sample", &samples.join(","));
+    }
+    format!("/owner/mine/new?{}", out.finish())
 }
 
 /// What the form asked for.
@@ -368,10 +405,10 @@ pub struct Wanted {
 
 pub async fn create(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
     let chrome = state.chrome(&headers);
-    reply::or_redirect("/owner/mine/new", &chrome, async {
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(body.as_bytes()).into_owned().collect();
+    reply::or_redirect(&form_again(&pairs), &chrome, async {
         auth::require_same_origin(&headers, &state.config.host())?;
         let member = auth::staff_with(&state, &headers, StaffRole::Admin).await?;
-        let pairs: Vec<(String, String)> = form_urlencoded::parse(body.as_bytes()).into_owned().collect();
         let one = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
         let has = |k: &str| pairs.iter().any(|(a, _)| a == k);
         let mut key = String::new();

@@ -388,7 +388,7 @@ pub async fn create_site(State(state): State<AppState>, headers: HeaderMap, body
     let form = Fields::parse(&body);
     // Back to the same form, with what the site starts with still chosen.
     let mut back = "/dashboard/new".to_string();
-    for (n, key) in ["start", "upload", "backup", "for", "theme", "plan"].into_iter().filter(|k| !form.get(k).is_empty()).enumerate() {
+    for (n, key) in ["start", "upload", "backup", "for", "theme", "plan"].into_iter().chain(crate::building::BRING_FIELDS).filter(|k| !form.get(k).is_empty()).enumerate() {
         back.push_str(&format!("{}{key}={}", if n == 0 { '?' } else { '&' }, view::urlencode(&form.get(key))));
     }
     let chrome = state.chrome(&headers);

@@ -2283,6 +2283,45 @@ async fn own_sites_are_for_admins_and_same_site_forms_only() {
     assert_eq!(jobs, 0, "nothing was queued");
 }
 
+/// A mistake in the form must not cost what was typed, nor put the content
+/// back on the theme's demo: the next press would make another site than the
+/// one that was asked for.
+#[tokio::test]
+async fn the_new_site_form_comes_back_as_it_was_sent() {
+    let (state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Admin).await;
+    let (_, fresh) = get(&state, "/owner/mine/new", Some(&cookie)).await;
+    assert!(fresh.contains(r#"name="content" value="demo" checked"#));
+    // A field inside the choice's own label would be named by both.
+    assert!(fresh.contains(r#"name="content" value="bring"><span><b>A website from somewhere else</b>"#) && fresh.contains(r#"</label><div class="under">"#));
+
+    let sent = "purpose=test&title=Old+%26+New&slug=old-blog&content=bring&source=wordpress&source_url=blog.example.com&source_user=ada\
+                &source_key=&images=1&sample=booking&sample=events&owner_name=Ada&owner_email=ada@example.com&owner_password=not-to-be-shown&noindex=1";
+    let (status, headers, _) = send(&state, "POST", "/owner/mine/new", Some(&cookie), Some(&sent.replace("source_key=", "source_key=&x=y"))).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let to = headers.get(header::LOCATION).unwrap().to_str().unwrap().to_string();
+    assert!(!to.contains("not-to-be-shown") && !to.contains("source_key"), "{to}");
+    let (_, page) = get(&state, &to, Some(&cookie)).await;
+    for kept in [
+        "WordPress needs an application password.",
+        r#"name="purpose" value="test" checked"#,
+        r#"value="Old &amp; New""#,
+        r#"value="old-blog""#,
+        r#"name="content" value="bring" checked"#,
+        r#"<option value="wordpress" selected>"#,
+        r#"value="blog.example.com""#,
+        r#"name="source_user" value="ada""#,
+        r#"name="images" value="1" checked"#,
+        r#"value="ada@example.com""#,
+        r#"name="sample" value="booking" checked"#,
+        r#"name="sample" value="events" checked"#,
+    ] {
+        assert!(page.contains(kept), "{kept}");
+    }
+    assert!(page.contains(r#"name="members" value="1">"#), "a tick that was taken away stays away");
+    assert!(!page.contains(r#"name="content" value="demo" checked"#));
+}
+
 /// A demo that becomes a customer's stops being one in every way: search
 /// engines may have it, and the theme gets its demo address back.
 #[tokio::test]

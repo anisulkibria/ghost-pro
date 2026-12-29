@@ -1002,19 +1002,24 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
 .rows.settings .textbox input { width: 100%; }
 @media (max-width: 760px) { .rows.settings .textbox { width: 100%; } }
 .tbl td.pick, .tbl th:first-child:empty { width: 44px; padding-right: 0; }
-.pick input, .tick input, .choice input { width: 18px; height: 18px; accent-color: var(--primary); }
+.pick input, .tick input, .choice input[type=radio] { flex: none; width: 18px; height: 18px; accent-color: var(--primary); }
 .bulk { margin-top: 12px; }
 .bulk .tick { margin-top: 16px; }
 .choices { display: grid; gap: 10px; }
 .choice { display: flex; gap: 14px; align-items: flex-start; padding: 14px 16px; border: 1px solid var(--outline-variant);
   border-radius: 16px; cursor: pointer; }
 .choice:has(input[type=radio]:checked) { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
-.choice input { flex: none; margin: 2px 0 0; }
-.choice > span { flex: 1; min-width: 0; }
+.choice input[type=radio] { margin: 2px 0 0; }
+.choice > span, .choice > label > span { flex: 1; min-width: 0; }
+/* One with fields of its own. They stand next to its label and not in it, so
+   that each has only the label that is its own. */
+div.choice { display: block; padding: 0; cursor: auto; }
+.choice > label { display: flex; gap: 14px; align-items: flex-start; padding: 14px 16px; cursor: pointer; }
 .choice b { display: block; font-weight: 600; }
 .choice b + span { font-size: 14px; color: var(--on-surface-variant); }
-.choice .under { display: block; margin-top: 14px; }
-.choice .under .field { margin-bottom: 0; }
+.choice .under { padding: 6px 16px 16px 48px; }
+.choice .under .field:last-child { margin-bottom: 0; }
+@media (max-width: 639px) { .choice .under { padding-left: 16px; } }
 .choice:not(:has(input[type=radio]:checked)) .under { display: none; }
 .build > .btn { margin-top: 20px; }
 .more { margin-top: 18px; }
@@ -1022,7 +1027,9 @@ table.tbl td.empty-cell { padding: 32px 16px; text-align: center; color: var(--o
 .tick-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 14px; }
 .tick { display: flex; gap: 10px; align-items: center; cursor: pointer; }
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 14px; max-height: 560px; overflow: auto; padding: 4px; }
-.theme-pick { display: block; padding: 8px 8px 12px; border: 1px solid var(--outline-variant); border-radius: 16px; cursor: pointer; }
+/* Positioned, or the hidden radio is placed outside the list that scrolls, and
+   choosing a theme further down scrolls the card it is in to nothing. */
+.theme-pick { position: relative; display: block; padding: 8px 8px 12px; border: 1px solid var(--outline-variant); border-radius: 16px; cursor: pointer; }
 .theme-pick:has(input:checked) { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
 .theme-pick:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
 .theme-pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
@@ -2393,6 +2400,15 @@ pub fn selbox(name: &str, options: &str, disabled: bool, label: &str) -> String 
         label = attr(label),
         options = options,
         car = svg("down"),
+    )
+}
+
+/// A radio button in a box, with the fields that belong to it: they are shown
+/// while it is chosen.
+pub fn choice_with(name: &str, value: &str, title: &str, about: &str, on: bool, under: &str) -> String {
+    format!(
+        r#"<div class="choice"><label><input type="radio" name="{}" value="{}"{}><span><b>{}</b><span>{}</span></span></label><div class="under">{under}</div></div>"#,
+        attr(name), attr(value), flag("checked", on), esc(title), esc(about),
     )
 }
 
