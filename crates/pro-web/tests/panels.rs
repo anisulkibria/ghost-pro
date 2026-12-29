@@ -2295,7 +2295,7 @@ async fn the_new_site_form_comes_back_as_it_was_sent() {
     // A field inside the choice's own label would be named by both.
     assert!(fresh.contains(r#"name="content" value="bring"><span><b>A website from somewhere else</b>"#) && fresh.contains(r#"</label><div class="under">"#));
 
-    let sent = "purpose=test&title=Old+%26+New&slug=old-blog&content=bring&source=wordpress&source_url=blog.example.com&source_user=ada\
+    let sent = "purpose=test&title=Old+%26+New&slug=old-blog&content=bring&source=wordpress&source_url=my+blog&source_user=ada\
                 &source_key=&images=1&sample=booking&sample=events&owner_name=Ada&owner_email=ada@example.com&owner_password=not-to-be-shown&noindex=1";
     let (status, headers, _) = send(&state, "POST", "/owner/mine/new", Some(&cookie), Some(&sent.replace("source_key=", "source_key=&x=y"))).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -2303,13 +2303,13 @@ async fn the_new_site_form_comes_back_as_it_was_sent() {
     assert!(!to.contains("not-to-be-shown") && !to.contains("source_key"), "{to}");
     let (_, page) = get(&state, &to, Some(&cookie)).await;
     for kept in [
-        "WordPress needs an application password.",
+        "Write the address of the site to bring across",
         r#"name="purpose" value="test" checked"#,
         r#"value="Old &amp; New""#,
         r#"value="old-blog""#,
         r#"name="content" value="bring" checked"#,
         r#"<option value="wordpress" selected>"#,
-        r#"value="blog.example.com""#,
+        r#"value="my blog""#,
         r#"name="source_user" value="ada""#,
         r#"name="images" value="1" checked"#,
         r#"value="ada@example.com""#,
@@ -2873,6 +2873,17 @@ async fn a_customers_site_is_built_in_steps_and_can_be_given_up() {
     let again = pro_db::tenants::get(&state.db, &site.id).await.unwrap();
     assert_eq!(again.status, pro_core::TenantStatus::Provisioning);
     assert!(again.setup.contains("older.example.com") && again.setup.contains("\"key\""), "the key is kept");
+
+    // What stayed behind is said once it is there, to both.
+    let mut setup: serde_json::Value = serde_json::from_str(&again.setup).unwrap();
+    setup["brought"] = "Only what is published came across.".into();
+    pro_db::tenants::set_setup(&state.db, &site.id, &setup.to_string()).await.unwrap();
+    pro_db::tenants::set_status(&state.db, &site.id, pro_core::TenantStatus::Active).await.unwrap();
+    let owner = as_operator(&state, StaffRole::Admin).await;
+    for (page, cookie) in [(page.clone(), &customer), (format!("/owner/sites/{}", site.id), &owner)] {
+        let (_, body) = get(&state, &page, Some(cookie)).await;
+        assert!(body.contains("Only what is published came across."), "{page}");
+    }
 
     pro_db::tenants::set_status(&state.db, &site.id, pro_core::TenantStatus::Failed).await.unwrap();
     send(&state, "POST", &format!("{page}/discard"), Some(&customer), Some("")).await;

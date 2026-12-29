@@ -258,6 +258,7 @@ async fn overview_part(state: &AppState, here: &Here) -> Result<String> {
         };
         rows.push_str(&view::row("billing", "green", &plan.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| t.plan_slug.clone()), &esc(&detail), ""));
     }
+    rows.push_str(&crate::building::brought_row(t));
     if !t.theme.is_empty() {
         let setup = Setup::of(t);
         rows.push_str(&view::row("sites", "pink", &format!("{} theme", if setup.theme_name.is_empty() || !setup.theme_name.eq_ignore_ascii_case(&t.theme) { capital(&t.theme) } else { setup.theme_name.clone() }),

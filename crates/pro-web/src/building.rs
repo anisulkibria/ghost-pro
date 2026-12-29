@@ -47,7 +47,7 @@ pub fn bring_fields(was: &HashMap<String, String>) -> String {
     let options: String = SOURCES.iter().map(|(k, l)| format!(r#"<option value="{k}"{}>{l}</option>"#, view::flag("selected", get("source") == *k))).collect();
     format!(
         r#"{}{}{}{}<div class="tick-list"><label class="tick"><input type="checkbox" name="members" value="1"{}> Members too, where they can be read</label><label class="tick"><input type="checkbox" name="images" value="1"{}> Copy pictures</label></div>
-<p class="hint">Ghost: the Admin API key, under Integrations. WordPress: your user name and an application password, from your profile. Substack and feeds need only the address, and bring what is public.</p>"#,
+<p class="hint">Ghost: the Admin API key, under Integrations. WordPress: your user name and an application password, made in your profile there; without them, only what is published. Substack and feeds need only the address, and bring what is public.</p>"#,
         view::select("source", "It is now on", &options, None, false),
         address_field("Address, like blog.example.com", get("source_url"), ""),
         view::field_full("source_user", "WordPress user name", "text", get("source_user"), None, r#" autocomplete="off" autocapitalize="none" spellcheck="false""#),
@@ -89,8 +89,9 @@ pub fn brought(form: &Fields) -> Result<(Content, String)> {
     }
     let url = address(&form.get("source_url"))?;
     let key = form.get("source_key");
-    if matches!(source.as_str(), "ghost" | "wordpress") && key.is_empty() {
-        return Err(ProError::BadRequest(if source == "ghost" { "Ghost needs an Admin API key." } else { "WordPress needs an application password." }.into()));
+    // A WordPress without one gives what is published.
+    if source == "ghost" && key.is_empty() {
+        return Err(ProError::BadRequest("Ghost needs an Admin API key.".into()));
     }
     let bring = Bring { source, url, username: form.get("source_user"), members: form.has("members"), images: form.has("images") };
     Ok((Content::Bring(bring), key))
@@ -549,6 +550,19 @@ pub fn progress(tenant: &Tenant, page: &str, again: &str) -> String {
     format!("{head}{}{}", view::section(if failed { "What happened" } else { "Building the site" }), view::rows(&steps))
 }
 
+/// For how long a site's page says what came across.
+const BROUGHT_DAYS: i64 = 30;
+
+/// What was brought from another website, and what stayed behind.
+pub fn brought_row(t: &Tenant) -> String {
+    let setup = Setup::of(t);
+    let young = pro_core::parse_iso(&t.created_at).is_some_and(|at| chrono::Utc::now() - at < chrono::Duration::days(BROUGHT_DAYS));
+    if setup.brought.is_empty() || !young {
+        return String::new();
+    }
+    view::row("download", "blue", "Brought across", &esc(&setup.brought), "")
+}
+
 /// The page of a site that is not there yet.
 pub fn unfinished(tenant: &Tenant, side: Side, can: bool) -> String {
     let base = side.site(&tenant.id);
@@ -661,7 +675,9 @@ mod tests {
         assert_eq!(key, "k");
         let Content::Bring(b) = content else { panic!() };
         assert!(b.members && !b.images && b.username == "ada");
-        assert!(form("source=substack&source_url=https://a.substack.com").is_ok(), "needs no key");
+        for keyless in ["source=substack&source_url=https://a.substack.com", "source=wordpress&source_url=https://a.example"] {
+            assert!(form(keyless).is_ok(), "needs no key: {keyless}");
+        }
         let (content, _) = form("source=feed&source_url=a.example/blog").unwrap();
         assert!(matches!(content, Content::Bring(b) if b.url == "https://a.example/blog"), "https:// may be left out");
         for bad in ["source=ghost&source_url=https://a.example", "source=x&source_url=https://a", "source=feed&source_url=", "source=feed&source_url=my+blog", "source=feed&source_url=ftp://a.example"] {

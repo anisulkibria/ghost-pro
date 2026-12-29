@@ -882,6 +882,10 @@ async fn site_inner(
     if part == Part::Overview {
     body.push_str(&crate::overuse::banners(state, &tenant).await?);
     body.push_str(&crate::first_run::first_steps(state, &account, &tenant).await?);
+    let brought = crate::building::brought_row(&tenant);
+    if !brought.is_empty() {
+        body.push_str(&view::rows(&brought));
+    }
     let members = usage.as_ref().map(|u| u.members).unwrap_or(0);
     let posts = usage.as_ref().map(|u| u.posts).unwrap_or(0);
     body.push_str(&view::section("This month"));

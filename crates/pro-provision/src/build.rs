@@ -88,6 +88,10 @@ pub struct Setup {
     /// What the running step says about itself.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// What came across from another website, and what did not, in the words
+    /// of the site that fetched it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub brought: String,
     /// Closed until it is paid for.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pay_first: bool,
@@ -432,7 +436,8 @@ impl Builder<'_> {
                 if now["ok"].as_bool() != Some(true) {
                     return Err(ProError::BadRequest(now["summary"].as_str().unwrap_or("It stopped without saying why.").to_string()));
                 }
-                tracing::info!(tenant = %tenant.slug, "{}", now["summary"].as_str().unwrap_or(""));
+                setup.brought = now["summary"].as_str().unwrap_or("").chars().take(900).collect();
+                tracing::info!(tenant = %tenant.slug, "{}", setup.brought);
                 setup.key = None;
                 return Ok(());
             }
