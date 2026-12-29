@@ -49,7 +49,7 @@ pub fn bring_fields(was: &HashMap<String, String>) -> String {
         r#"{}{}{}{}<div class="tick-list"><label class="tick"><input type="checkbox" name="members" value="1"{}> Members too, where they can be read</label><label class="tick"><input type="checkbox" name="images" value="1"{}> Copy pictures</label></div>
 <p class="hint">Ghost: the Admin API key, under Integrations. WordPress: your user name and an application password, from your profile. Substack and feeds need only the address, and bring what is public.</p>"#,
         view::select("source", "It is now on", &options, None, false),
-        address_field("Its address, such as https://blog.example.com", get("source_url"), ""),
+        address_field("Address, like blog.example.com", get("source_url"), ""),
         view::field_full("source_user", "WordPress user name", "text", get("source_user"), None, r#" autocomplete="off" autocapitalize="none" spellcheck="false""#),
         key_field(None),
         ticked("members"),
