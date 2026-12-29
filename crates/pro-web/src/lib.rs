@@ -27,6 +27,7 @@ use pro_core::{ProError, Result};
 pub mod access;
 pub mod agent;
 pub mod alerts;
+pub mod analytics;
 pub mod api;
 pub mod auth;
 pub mod backups_screen;
@@ -177,7 +178,6 @@ fn platform_routes() -> Router<AppState> {
         .route("/dashboard/sites/{id}/open", get(access::customer_open))
         .route("/dashboard/sites/{id}/support", post(access::customer_support))
         .route("/dashboard/sites/{id}/restart", post(dashboard::restart_site))
-        .route("/dashboard/sites/{id}/click", post(dashboard::click_action))
         // Starting (or restarting) the payment a closed site is waiting for.
         // Not the billing screen's plan change, which refuses a plan the site
         // is already on.
@@ -344,6 +344,7 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/domains/{id}/ssl/install", post(certificates::owner_install))
         .route("/owner/domains/{id}/ssl/upload", post(certificates::owner_upload))
         .route("/owner/domains/{id}/ssl/remove", post(certificates::owner_remove))
+        .route("/owner/analytics", get(analytics::screen))
         .route("/owner/certificates", get(certificates::owner_list))
         .route("/owner/certificates/install", post(certificates::owner_install_name))
         .route("/owner/certificates/upload", post(certificates::owner_upload_name))
@@ -474,6 +475,7 @@ fn tools(site: &str) -> Router<AppState> {
         .route(&at("/themes/{what}"), post(site_themes::act))
         .route(&at("/logs/download"), get(logs::download))
         .route(&at("/health"), post(health::check_now))
+        .route(&at("/click/{what}"), post(analytics::act))
         .route(&at("/security"), get(rules::page))
         .route(&at("/security/{what}"), post(rules::change))
         .route(&at("/look"), get(rules::look))

@@ -1,31 +1,55 @@
 # Optional native Vuuut Click
 
-Register an operator platform at your own Click server:
-`click-server native-platform vuuut-pro sites.example.com`, supplying a random
-`NATIVE_PLATFORM_TOKEN` privately in the environment. The suffix delegates only
-its exact domain/subdomains; custom domains need independent Click TXT proof.
+Visitors, sources, countries and sales of every site, counted by an
+independent Click server and shown in each site's own admin under Analytics.
+Without it, every site counts its own visitors.
 
-Add a private `click` block to `pro.json` (or matching `PRO_CLICK__*` variables):
+Register this platform at Click, with a random `NATIVE_PLATFORM_TOKEN` of at
+least 32 characters in the environment:
+
+```sh
+sudo NATIVE_PLATFORM_TOKEN=… vuuut-click native-platform vuuut-pro sites.example.com --trust-domains
+```
+
+The suffix is the domain the sites get their addresses under. `--trust-domains`
+lets sites with a domain of their own be counted without a second DNS record:
+Pro serves such a domain only after its owner proved it here. Without the flag,
+Click asks for a `_vuuut-click` TXT record for each, and the site's Settings
+tab shows it.
+
+Then add a private `click` block to `pro.json` (or matching `PRO_CLICK__*`
+variables):
 
 ```json
 {
   "click": {
     "baseUrl": "https://click.example.com",
-    "platformKey": "<operator-issued-private-key>",
-    "defaultPlan": "free",
-    "planMap": {"creator":"pro","team":"pro","business":"pro"},
-    "consentRequired": true,
-    "engagement": false,
-    "persistentIdentity": false
+    "platformKey": "<the token above>",
+    "defaultPlan": "pro",
+    "consentRequired": false
   }
 }
 ```
 
+- `defaultPlan`: the plan of Click every site gets. `pro` is a million events a
+  month and two years of reports; `free` is 100,000 events
+  and 90 days. `planMap` can give
+  one of your own plans another: `{"starter": "free"}`.
+- `consentRequired: false` counts without a cookie. With `true`, a site counts
+  nobody until its cookie banner says yes.
+- `engagement` and `persistentIdentity` are optional, see below.
+
+If Click runs on this server behind the same proxy, add
+`"passthrough": {"click.example.com": 8082}`. The proxy then takes care of its
+certificate too.
+
 Restart to reconcile existing tenants. The background worker is independent of
 provisioning/backups, stores exact snapshots and monotonic revisions, retries
-uncertain responses and records errors/dead state. Site detail pages expose
-state/revisions, TXT instructions, retry, rotation, disconnect and reconnect.
-The tenant's native report link opens `/vuuut/analytics/click/` in its own Admin.
+uncertain responses and records errors/dead state. A site starts again once when
+it is connected. **Analytics** in the owner console lists how every site stands;
+the Settings tab of a site, in both dashboards, has the switch, a new key and
+trying again. A site that is switched off counts its own visitors again. Demos
+and staging copies are never registered.
 No Click configuration means no remote analytics dependency.
 
 SQLite/MySQL migrations 0004–0005 capture tenant/domain changes transactionally.
@@ -42,7 +66,7 @@ disabled hosting marker so restored stale standalone CMS settings cannot
 reactivate analytics. Hosted policy overrides any old standalone connection,
 including while suspended or disconnected.
 The CMS build must include migrations 0038–0040 and native staff/tracker support.
-Click must include PostgreSQL migrations 0010–0011 and ClickHouse 0003. After platform-token or plan-map
+Click must include PostgreSQL migration 0016 and ClickHouse 0004. After platform-token or plan-map
 changes, restart the worker to apply new revisions. Disabling a platform at
 Click blocks collection and native access without erasing data.
 

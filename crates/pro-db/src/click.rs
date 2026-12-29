@@ -65,6 +65,25 @@ mod tests {
         assert!(rev > first + 1);
         assert!(payload.is_none());
         assert_eq!(state, "pending");
+        // Moving into another website is a new address, and so is leaving it.
+        // Only setting it up is not.
+        let mut front = crate::fronts::Front {
+            tenant_id: t.id.clone(),
+            host: "www.example.org".into(),
+            secret: "sealed".into(),
+            key_hash: "hash".into(),
+            ..Default::default()
+        };
+        crate::fronts::save(&db, &front).await.unwrap();
+        assert_eq!(rev, revision(db.clone(), t.id.clone()).await);
+        front.is_live = true;
+        crate::fronts::save(&db, &front).await.unwrap();
+        assert_eq!(rev + 1, revision(db.clone(), t.id.clone()).await);
+        front.report = serde_json::json!({"ok": true});
+        crate::fronts::save(&db, &front).await.unwrap();
+        assert_eq!(rev + 1, revision(db.clone(), t.id.clone()).await);
+        crate::fronts::remove(&db, &t.id).await.unwrap();
+        assert_eq!(rev + 2, revision(db.clone(), t.id.clone()).await);
         crate::tenants::suspend(&db, &t.id, "test").await.unwrap();
         let suspended = revision(db.clone(), t.id.clone()).await;
         crate::tenants::unsuspend(&db, &t.id).await.unwrap();

@@ -147,7 +147,7 @@ impl Area {
             return Some(Area::Money);
         }
         Some(match first {
-            "sites" | "mine" | "bulk" | "themes" => Area::Sites,
+            "sites" | "mine" | "bulk" | "themes" | "analytics" => Area::Sites,
             "customers" | "customers.csv" => Area::People,
             "revenue" | "plans" | "payments" | "webhooks" | "subscriptions" => Area::Money,
             "domains" | "certificates" => Area::Domains,

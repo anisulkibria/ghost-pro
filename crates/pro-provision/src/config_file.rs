@@ -82,6 +82,11 @@ pub fn apply_host_settings(body: &mut Value, mut host: Value) {
     if let Some(staging) = body.pointer("/hostSettings/staging") {
         host["staging"] = staging.clone();
     }
+    // Nothing would bring it back: a new version of the same plan is no
+    // change that Click is told about.
+    if let Some(click) = body.pointer("/hostSettings/click") {
+        host["click"] = click.clone();
+    }
     body["hostSettings"] = host;
 }
 
@@ -498,7 +503,9 @@ mod tests {
         assert_eq!(body["hostSettings"]["managedMail"]["mail_transport"], "SES");
         assert_eq!(body["hostSettings"]["managedMail"]["ses_smtp_pass"], "ses-password");
         assert_eq!(body["hostSettings"]["managedMail"]["ses_smtp_endpoint"], "example.fips.region.mail-manager-smtp.amazonaws.com");
+        body["hostSettings"]["click"] = json!({"websiteId": "w"});
         apply_host_settings(&mut body, pro_core::plans::suspended_plan().host_settings("2026-01-01", "https://billing"));
+        assert_eq!(body["hostSettings"]["click"]["websiteId"], "w");
         assert_eq!(body["hostSettings"]["managedMail"]["newsletter_transport"], "ses");
         assert_eq!(body["hostSettings"]["limits"]["publicSiteAccess"]["disabled"], true);
         mail.tenant_provider = "mailgun".into();

@@ -107,14 +107,23 @@ pub async fn sync_once(db: &Db, config: &Arc<Config>, supervisor: &Supervisor) -
     let Some(settings) = Settings::load(config)? else {
         return Ok(false);
     };
-    type PendingSync = (String, i64, i64, Option<String>, i64, i64);
-    let candidate:Option<PendingSync>=sqlx::query_as("SELECT c.tenant_id,c.revision,c.enabled,c.payload,c.attempts,c.incarnation FROM click_sync c JOIN tenants t ON t.id=c.tenant_id WHERE c.state IN ('pending','waiting_dns') AND c.available_at<=? AND t.status NOT IN ('provisioning','failed') ORDER BY c.available_at,c.tenant_id LIMIT 1")
+    type PendingSync = (String, i64, i64, Option<String>, i64, i64, Option<String>);
+    let candidate:Option<PendingSync>=sqlx::query_as("SELECT c.tenant_id,c.revision,c.enabled,c.payload,c.attempts,c.incarnation,c.website_id FROM click_sync c JOIN tenants t ON t.id=c.tenant_id WHERE c.state IN ('pending','waiting_dns') AND c.available_at<=? AND t.status NOT IN ('provisioning','failed') ORDER BY c.available_at,c.tenant_id LIMIT 1")
         .bind(pro_core::now_iso()).fetch_optional(db).await.db_err()?;
-    let Some((id, revision, enabled, payload, attempts, incarnation)) = candidate else {
+    let Some((id, revision, enabled, payload, attempts, incarnation, website)) = candidate else {
         return Ok(false);
     };
     let outcome:Result<bool>=async {
     let tenant = pro_db::tenants::get(db, &id).await?;
+    let measured = enabled != 0 && is_measured(&tenant);
+    // Click has never heard of this site, and has no need to. An erased one is
+    // still told: an answer about it may have been lost.
+    if !measured && website.is_none() && payload.is_none() && tenant.status != TenantStatus::Deleted {
+        put(config, supervisor, &tenant, None, attempts > 0).await?;
+        sqlx::query("UPDATE click_sync SET synced_revision=?,state='synced',attempts=0,last_error=NULL WHERE tenant_id=? AND revision=?")
+            .bind(revision).bind(&id).bind(revision).execute(db).await.db_err()?;
+        return Ok(true);
+    }
     let payload = if let Some(p) = payload {
         p
     } else {
@@ -134,7 +143,7 @@ pub async fn sync_once(db: &Db, config: &Arc<Config>, supervisor: &Supervisor) -
                 .unwrap_or_else(|| settings.default_plan.clone()),
             state: if tenant.status == TenantStatus::Deleted {
                 "deleted"
-            } else if enabled == 0
+            } else if !measured
                 || matches!(
                     tenant.status,
                     TenantStatus::Suspended | TenantStatus::PendingDeletion
@@ -212,22 +221,16 @@ pub async fn sync_once(db: &Db, config: &Arc<Config>, supervisor: &Supervisor) -
     }
     // Write only tenant-scoped credentials; platform_key is never copied.
     if tenant.status != TenantStatus::Deleted {
-        let connection = if enabled != 0 && desired.state == "active" {
-            json!({"baseUrl":settings.base_url,"websiteId":remote.website_id,"collectionId":remote.collection_id,"integrationKey":remote.integration_key,"consentRequired":settings.consent_required,"engagement":settings.engagement,"persistentIdentity":settings.persistent_identity})
+        let connection = if desired.state == "active" {
+            Some(json!({"baseUrl":settings.base_url,"websiteId":remote.website_id,"collectionId":remote.collection_id,"integrationKey":remote.integration_key,"consentRequired":settings.consent_required,"engagement":settings.engagement,"persistentIdentity":settings.persistent_identity}))
+        } else if measured {
+            // A closed site counts nobody until it opens again.
+            Some(json!({"disabled":true}))
         } else {
-            // Preserve management during suspension/disconnect too.
-            json!({"disabled":true})
+            // Disconnected: the site goes back to counting its own visitors.
+            None
         };
-        let changed =
-            crate::config_file::update(&config.tenant_dir(&id), &config.tenants.env, |body| {
-                body["hostSettings"]["click"] = connection
-            })
-            .await?;
-        // If writing succeeded but the process died before restart/completion,
-        // retrying must still reload the credentials already on disk.
-        if (changed || attempts > 0) && supervisor.is_running(&id) {
-            supervisor.restart(&tenant).await?;
-        }
+        put(config, supervisor, &tenant, connection, attempts > 0).await?;
     }
     let waiting = !verified && desired.state == "active";
     let next = (chrono::Utc::now() + chrono::Duration::seconds(60))
@@ -250,6 +253,36 @@ pub async fn sync_once(db: &Db, config: &Arc<Config>, supervisor: &Supervisor) -
     }
     outcome
 }
+/// Whether visitors of this site are counted by Click at all. A demo and a
+/// staging copy are not somebody's website.
+pub fn is_measured(tenant: &pro_core::Tenant) -> bool {
+    !tenant.is_demo() && !tenant.is_staging()
+}
+
+/// Write a site's connection, or take it out. A site that is up reads it by
+/// starting again; `again` does that even when the file already says so,
+/// because the last try may have ended between the two.
+async fn put(config: &Arc<Config>, supervisor: &Supervisor, tenant: &pro_core::Tenant, connection: Option<Value>, again: bool) -> Result<()> {
+    let dir = config.tenant_dir(&tenant.id);
+    // Nothing to take out of a site that has no files.
+    if connection.is_none() && !dir.exists() {
+        return Ok(());
+    }
+    let changed = crate::config_file::update(&dir, &config.tenants.env, |body| match connection {
+        Some(connection) => body["hostSettings"]["click"] = connection,
+        None => {
+            if let Some(host) = body.get_mut("hostSettings").and_then(Value::as_object_mut) {
+                host.remove("click");
+            }
+        }
+    })
+    .await?;
+    if (changed || again) && supervisor.is_running(&tenant.id) {
+        supervisor.restart(tenant).await?;
+    }
+    Ok(())
+}
+
 async fn deliver(s: &Settings, id: &str, payload: &str) -> Result<Provisioned> {
     let response = http()
         .put(format!(

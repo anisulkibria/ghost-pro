@@ -48,6 +48,7 @@ const MODULES: &[Module] = &[
     Module { title: "Themes", icon: "palette", tint: "amber", role: StaffRole::Support, screens: &[
         ("Library", "/owner/themes"), ("Demo settings", "/owner/settings/demos"), ("Theme shop", "/owner/settings/themes"),
     ] },
+    Module { title: "Analytics", icon: "chart", tint: "purple", role: StaffRole::Support, screens: &[("Sites", "/owner/analytics")] },
     Module { title: "Plans", icon: "billing", tint: "green", role: StaffRole::Support, screens: &[
         ("Plans", "/owner/plans"), ("Extras", "/owner/plans/extras"), ("Coupons", "/owner/plans/coupons"), ("Payment messages", "/owner/plans/webhooks"),
         ("Revenue", "/owner/revenue"), ("Billing settings", "/owner/settings/billing"),
@@ -90,6 +91,7 @@ const CARDS: &[Card] = &[
     card("sites", "Domains", "Every address, whether it works, and whose it is", "globe", "blue", "/owner/domains", "dns address connect"),
     card("sites", "Certificates", "HTTPS for each address, with an upload for bought ones", "lock", "teal", "/owner/certificates", "ssl https tls premium lets encrypt"),
     card("sites", "Themes", "The themes a site can have, and their demos", "palette", "amber", "/owner/themes", "library designs demos"),
+    card("sites", "Analytics", "Vuuut Click, which counts the visitors of every site", "chart", "purple", "/owner/analytics", "vuuut click visitors traffic statistics page views"),
     card("customers", "Plans", "Prices, limits, apps and themes in each plan", "billing", "green", "/owner/plans", "extras prices limits coupons discount codes promotion"),
     card("customers", "Notices", "Tell all customers something, or one list of them", "bell", "amber", "/owner/notices", "announcement news message automatic emails welcome"),
     card("customers", "Status page", "What everybody can see about how the platform is doing", "pulse", "red", "/owner/status", "incident outage maintenance down"),
@@ -237,6 +239,7 @@ async fn stands(state: &AppState, href: &str) -> Result<Option<(bool, String)>> 
                 }
             }
         }
+        "/owner/analytics" => return crate::analytics::standing(state).await,
         "/owner/themes" => (true, many(crate::own::themes(state).await.len() as i64, "theme", "themes")),
         "/owner/plans" => (true, format!("{} on sale", state.live().purchasable_plans().len())),
         "/owner/notices" => {

@@ -43,6 +43,7 @@ const OWNER: &[(Screen, StaffRole)] = &[
     (("/owner/customers", "Customers", "subscribers people accounts members users", "people", "purple"), StaffRole::Support),
     (("/owner/customers.csv", "Download the customers", "export customers csv list", "download", "purple"), StaffRole::Support),
     (("/owner/domains", "Domains", "addresses dns connect www without redirect", "globe", "blue"), StaffRole::Support),
+    (("/owner/analytics", "Analytics", "vuuut click visitors traffic statistics page views", "chart", "purple"), StaffRole::Support),
     (("/owner/certificates", "Certificates", "ssl https tls premium upload install lets encrypt", "lock", "teal"), StaffRole::Support),
     (("/owner/themes", "Themes", "library demos designs", "palette", "amber"), StaffRole::Support),
     (("/owner/backups", "Backups", "cloudflare r2 s3 storage bucket copies restore disaster recovery sheet", "archive", "green"), StaffRole::Support),

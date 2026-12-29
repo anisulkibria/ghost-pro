@@ -495,6 +495,66 @@ async fn every_console_page_renders() {
     }
 }
 
+/// Vuuut Click on the owner's screen and on a site's Settings tab: nothing of
+/// it without a Click, how each site stands with one, and the switch.
+#[tokio::test]
+async fn sites_counted_by_click_are_shown_and_can_be_switched_off() {
+    let (mut state, _dir) = platform().await;
+    let cookie = as_operator(&state, StaffRole::Owner).await;
+    let (account, customer) = as_customer(&state).await;
+    let tenant = seed_site(&state, &account.id, "counted").await;
+    let settings = format!("/owner/sites/{}/settings", tenant.id);
+
+    let (status, body) = get(&state, "/owner/analytics", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_m3_shell(&body, "/owner/analytics");
+    assert!(body.contains("Vuuut Click is not set up here"));
+    assert!(!get(&state, &settings, Some(&cookie)).await.1.contains("Vuuut Click"));
+
+    let mut config = (*state.config).clone();
+    config.click = serde_json::json!({
+        "baseUrl": "https://click.example.com",
+        "platformKey": "a-platform-key-of-at-least-32-characters",
+        "defaultPlan": "pro",
+        "consentRequired": false,
+    });
+    state.config = Arc::new(config);
+    let stands = |to: &'static str| {
+        let (db, id) = (state.db.clone(), tenant.id.clone());
+        async move {
+            sqlx::query("UPDATE click_sync SET state = ? WHERE tenant_id = ?").bind(to).bind(id).execute(&db).await.unwrap();
+        }
+    };
+
+    stands("synced").await;
+    let (_, body) = get(&state, "/owner/analytics", Some(&cookie)).await;
+    assert!(body.contains("https://click.example.com") && body.contains("counted.localhost") && body.contains("Counted by Click"));
+    assert!(!body.contains("a-platform-key"), "the platform's key never reaches a page");
+
+    // The site's owner sees the same as the operator, and may switch it off.
+    let theirs = format!("/dashboard/sites/{}/settings", tenant.id);
+    for (path, who) in [(&settings, &cookie), (&theirs, &customer)] {
+        let (_, body) = get(&state, path, Some(who)).await;
+        assert!(body.contains("Visitors are counted by Vuuut Click"), "{path}");
+        assert!(body.contains("https://db-ip.com"), "{path}: the country data asks for its credit");
+    }
+    let (status, _, _) = send(&state, "POST", &format!("/dashboard/sites/{}/click/disconnect", tenant.id), Some(&customer), Some("")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    stands("synced").await;
+    assert!(get(&state, &theirs, Some(&customer)).await.1.contains("The site counts its own visitors"));
+
+    // Somebody else's site is not theirs to switch, and a demo is not counted.
+    let (_, other) = someone_else(&state).await;
+    send(&state, "POST", &format!("/dashboard/sites/{}/click/disconnect", other.id), Some(&customer), Some("")).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT enabled FROM click_sync WHERE tenant_id = ?").bind(&other.id).fetch_one(&state.db).await.unwrap(),
+        1
+    );
+    sqlx::query("UPDATE tenants SET purpose = 'demo', billing_mode = 'internal' WHERE id = ?").bind(&tenant.id).execute(&state.db).await.unwrap();
+    assert!(!get(&state, &settings, Some(&cookie)).await.1.contains("Vuuut Click"));
+    assert!(!get(&state, "/owner/analytics", Some(&cookie)).await.1.contains("counted.localhost"));
+}
+
 /// Every registered field belongs to a focused page; the directory only links to them.
 #[tokio::test]
 async fn settings_directory_and_pages_cover_the_registry() {
