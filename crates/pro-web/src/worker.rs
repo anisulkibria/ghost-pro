@@ -24,8 +24,8 @@ use crate::state::AppState;
 /// report service never holds the provisioning/backup job queue.
 pub async fn run_click(state: AppState) {
     match pro_provision::click::Settings::load(&state.config) {
-        Ok(Some(_)) => {
-            if let Err(e)=pro_provision::click::reconcile(&state.db).await {tracing::error!("Click reconciliation: {e}");}
+        Ok(Some(settings)) => {
+            if let Err(e)=pro_provision::click::reconcile(&state.db, &settings).await {tracing::error!("Click reconciliation: {e}");}
         },
         Ok(None)=>return,
         Err(_)=>{tracing::error!("Invalid native Click configuration");return;}

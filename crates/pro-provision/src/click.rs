@@ -82,9 +82,21 @@ fn http() -> reqwest::Client {
         .build()
         .expect("Rustls client")
 }
-/// Reconcile existing tenants after enabling Click or rotating the platform
-/// credential. The increment ensures new deterministic per-site credentials.
-pub async fn reconcile(db: &Db) -> Result<()> {
+/// What a site's connection is made from besides the site itself. The platform
+/// key is in it, so only a digest is ever stored.
+fn fingerprint(s: &Settings) -> String {
+    use sha2::{Digest, Sha256};
+    let plans: std::collections::BTreeMap<_, _> = s.plan_map.iter().collect();
+    let all = json!([s.base_url, s.platform_key, plans, s.default_plan, s.consent_required, s.engagement, s.persistent_identity]);
+    hex::encode(Sha256::digest(all.to_string()))
+}
+const SEEN: &str = "click.fingerprint";
+
+/// At a start of the platform. After enabling Click, rotating the platform
+/// credential or changing its settings, every site is due: a new revision gives
+/// it a new key, and it starts again to read it. With the same settings as last
+/// time nobody is disturbed, and only what was given up on is tried once more.
+pub async fn reconcile(db: &Db, settings: &Settings) -> Result<()> {
     // Explicit per-row portable insert avoids relying on INSERT SELECT upsert
     // parsing differences between SQLite and MySQL.
     let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tenants")
@@ -98,7 +110,29 @@ pub async fn reconcile(db: &Db) -> Result<()> {
         );
         sqlx::query(&sql).bind(id).execute(db).await.db_err()?;
     }
-    sqlx::query("UPDATE click_sync SET revision=revision+1,payload=NULL,state='pending',attempts=0,available_at='',last_error=NULL").execute(db).await.db_err()?;
+    let now = json!(fingerprint(settings)).to_string();
+    let seen: Option<String> = sqlx::query_scalar("SELECT value FROM platform_settings WHERE `key` = ?")
+        .bind(SEEN)
+        .fetch_optional(db)
+        .await
+        .db_err()?;
+    if seen.as_deref() == Some(now.as_str()) {
+        sqlx::query("UPDATE click_sync SET state='pending',attempts=0,available_at='',last_error=NULL WHERE state='dead'").execute(db).await.db_err()?;
+        return Ok(());
+    }
+    let mut tx = db.begin().await.db_err()?;
+    sqlx::query("UPDATE click_sync SET revision=revision+1,payload=NULL,state='pending',attempts=0,available_at='',last_error=NULL").execute(&mut *tx).await.db_err()?;
+    sqlx::query(&format!(
+        "INSERT INTO platform_settings (`key`, value, updated_at, updated_by) VALUES (?, ?, ?, 'system') {}",
+        pro_db::dialect::upsert(&["key"], &["value", "updated_at", "updated_by"])
+    ))
+    .bind(SEEN)
+    .bind(&now)
+    .bind(pro_core::now_iso())
+    .execute(&mut *tx)
+    .await
+    .db_err()?;
+    tx.commit().await.db_err()?;
     Ok(())
 }
 /// One worker per control plane. A new lifecycle write can supersede an
@@ -312,4 +346,34 @@ pub async fn action(db: &Db, id: &str, action: &str) -> Result<()> {
     sqlx::query("UPDATE click_sync SET revision=revision+1,enabled=CASE WHEN ?='disconnect' THEN 0 WHEN ?='connect' THEN 1 ELSE enabled END,payload=NULL,state='pending',attempts=0,available_at='',last_error=NULL WHERE tenant_id=?")
         .bind(action).bind(action).bind(id).execute(db).await.db_err()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_restart_of_the_platform_disturbs_no_connected_site() {
+        let db = pro_db::open_in_memory().await.unwrap();
+        let account = pro_db::accounts::create(&db, "click@test.local", "Click", "unused").await.unwrap();
+        let t = pro_db::tenants::create(&db, &account.id, "click", "Click", "starter", &pro_core::now_iso(), 22000, 23000).await.unwrap();
+        let mut settings: Settings = serde_json::from_value(json!({"baseUrl": "https://click.example.com", "platformKey": "k".repeat(32)})).unwrap();
+        let row = || async { sqlx::query_as::<_, (i64, String)>("SELECT revision, state FROM click_sync WHERE tenant_id = ?").bind(&t.id).fetch_one(&db).await.unwrap() };
+        let state = |to: &'static str| sqlx::query("UPDATE click_sync SET state = ?, payload = 'snapshot'").bind(to).execute(&db);
+
+        let (before, _) = row().await;
+        reconcile(&db, &settings).await.unwrap();
+        assert_eq!(row().await, (before + 1, "pending".into()), "Click was just switched on");
+        state("synced").await.unwrap();
+        reconcile(&db, &settings).await.unwrap();
+        assert_eq!(row().await, (before + 1, "synced".into()), "nothing changed, so nothing is due");
+        state("dead").await.unwrap();
+        reconcile(&db, &settings).await.unwrap();
+        assert_eq!(row().await, (before + 1, "pending".into()), "tried again, as the same request");
+        settings.platform_key = "n".repeat(32);
+        reconcile(&db, &settings).await.unwrap();
+        assert_eq!(row().await, (before + 2, "pending".into()), "a new platform key gives new site keys");
+        let kept: String = sqlx::query_scalar("SELECT value FROM platform_settings WHERE `key` = ?").bind(SEEN).fetch_one(&db).await.unwrap();
+        assert!(!kept.contains(&settings.platform_key));
+    }
 }

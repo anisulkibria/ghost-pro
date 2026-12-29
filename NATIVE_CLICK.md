@@ -43,7 +43,10 @@ If Click runs on this server behind the same proxy, add
 `"passthrough": {"click.example.com": 8082}`. The proxy then takes care of its
 certificate too.
 
-Restart to reconcile existing tenants. The background worker is independent of
+Restart to reconcile existing tenants. That gives every site a new key and
+starts it again once, and only happens when one of these settings has changed
+since the last start; an ordinary restart or update of the platform leaves
+connected sites alone. The background worker is independent of
 provisioning/backups, stores exact snapshots and monotonic revisions, retries
 uncertain responses and records errors/dead state. A site starts again once when
 it is connected. **Analytics** in the owner console lists how every site stands;
