@@ -466,7 +466,9 @@ fn moves(site: &Value, to: &Wanted, was_at: &Value) -> Value {
             apps.insert(key.into(), json!(at));
         }
     }
-    let mut out = json!({ "apps": apps });
+    // In another website the top of the address is not this site's, so pages
+    // such as an app's `/contact/` stay in the app's folder.
+    let mut out = json!({ "apps": apps, "pages_on_top": *to == Wanted::default() });
     if let Some(blog) = to.blog.as_deref().or_else(|| was_at["blog"].as_str()) {
         out["blog"] = json!(blog);
     }
@@ -954,14 +956,14 @@ mod tests {
         let (mut was, w) = (json!({}), want(Some("blog"), &[("ecom", "store"), ("docs", "")], &[]));
         remember_places(&site(), &w, &mut was);
         assert_eq!(was, json!({"blog": "", "apps": {"ecom": "shop"}}));
-        assert_eq!(moves(&site(), &w, &was), json!({"blog": "blog", "apps": {"ecom": "store"}}));
+        assert_eq!(moves(&site(), &w, &was), json!({"blog": "blog", "apps": {"ecom": "store"}, "pages_on_top": false}));
         // A second change does not take the new place for the old one.
         let mut moved = site();
         moved["blog"] = json!("blog");
         moved["apps"][0]["folders"] = json!(["store"]);
         remember_places(&moved, &want(Some("news"), &[("events", "whats-on")], &[]), &mut was);
         assert_eq!(was, json!({"blog": "", "apps": {"ecom": "shop", "events": "events"}}));
-        assert_eq!(moves(&moved, &Wanted::default(), &was), json!({"blog": "", "apps": {"ecom": "shop", "events": "events"}}));
+        assert_eq!(moves(&moved, &Wanted::default(), &was), json!({"blog": "", "apps": {"ecom": "shop", "events": "events"}, "pages_on_top": true}));
     }
 
     #[test]
