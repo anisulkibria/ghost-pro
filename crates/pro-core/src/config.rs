@@ -80,7 +80,8 @@ pub struct Config {
     /// port: `{"example.com": 2470, "www.example.com": 2470}`. The platform
     /// keeps ports 80/443, holds the certificate for each name and forwards
     /// its requests, so a standalone site can share the machine with the
-    /// tenants. Nothing else about them is managed here.
+    /// tenants. With both of these listed, `www` leads to the other one.
+    /// Nothing else about them is managed here.
     #[serde(default)]
     pub passthrough: std::collections::BTreeMap<String, u16>,
     #[serde(skip)]
@@ -1089,6 +1090,16 @@ impl Config {
         self.passthrough.iter().find(|(name, _)| crate::normalize_host(name) == host).map(|(_, port)| *port)
     }
 
+    /// The name a passthrough `www.` hostname leads to: the same one without
+    /// `www`, when that is handed to the same port. A standalone site knows one
+    /// address, and signing in to it on another one fails.
+    pub fn passthrough_main(&self, host: &str) -> Option<String> {
+        let host = crate::normalize_host(host);
+        let main = host.strip_prefix("www.")?;
+        let port = self.passthrough_port(&host)?;
+        (self.passthrough_port(main) == Some(port)).then(|| main.to_string())
+    }
+
     /// The hostname the dashboard is served on.
     pub fn host(&self) -> String {
         self.url
@@ -1551,6 +1562,19 @@ mod tests {
         assert_eq!(c.passthrough_port("pro.vuuut.com"), None);
         let parsed: Config = serde_json::from_str(r#"{"url":"https://pro.example.com","subdomainBase":"example.com","passthrough":{"example.org":2470}}"#).unwrap();
         assert_eq!(parsed.passthrough_port("example.org"), Some(2470));
+    }
+
+    #[test]
+    fn a_passthrough_www_leads_to_the_name_without_it() {
+        let mut c = cfg();
+        c.passthrough.insert("www.vuuut.com".into(), 2470);
+        assert_eq!(c.passthrough_main("www.vuuut.com"), None, "nothing to lead to");
+        c.passthrough.insert("Vuuut.com".into(), 2470);
+        assert_eq!(c.passthrough_main("WWW.vuuut.com:443").as_deref(), Some("vuuut.com"));
+        assert_eq!(c.passthrough_main("vuuut.com"), None, "no way round in circles");
+        assert_eq!(c.passthrough_main("www.example.org"), None);
+        c.passthrough.insert("www.vuuut.com".into(), 2471);
+        assert_eq!(c.passthrough_main("www.vuuut.com"), None, "a server of its own");
     }
 
     fn cfg() -> Config {

@@ -19,7 +19,7 @@
 //! through to [`tenant_request`]: resolve the hostname, wake the site if it is
 //! asleep, and stream the request to it.
 use axum::extract::{Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use pro_core::{ProError, Result};
@@ -598,6 +598,10 @@ async fn host_gate(
 
     // A hostname the operator hands to its own server on this machine
     // (`passthrough` in the config): forwarded as is, no tenant involved.
+    if let Some(main) = state.config.passthrough_main(&host) {
+        let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
+        return moved(&state, &main, request.method(), path);
+    }
     if let Some(port) = state.config.passthrough_port(&host) {
         let behind_proxy = state.behind_proxy();
         let client_ip = state.visitor_ip(request.headers(), client);
@@ -1044,7 +1048,12 @@ async fn canonical_redirect(
     {
         return None;
     }
-    let location = format!("{}{}", state.config.public_origin(&primary.domain), path);
+    Some(moved(state, &primary.domain, method, path))
+}
+
+/// The same path on another hostname, which is the main one.
+fn moved(state: &AppState, host: &str, method: &axum::http::Method, path: &str) -> Response {
+    let location = format!("{}{}", state.config.public_origin(host), path);
     // 301 for reads; 308 keeps a form POST a POST rather than turning it into
     // a GET that drops its body.
     let status = if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
@@ -1052,16 +1061,10 @@ async fn canonical_redirect(
     } else {
         axum::http::StatusCode::PERMANENT_REDIRECT
     };
-    Some(
-        Response::builder()
-            .status(status)
-            .header(axum::http::header::LOCATION, location)
-            // Which of two addresses leads to the other can be changed. A
-            // browser that remembered both answers would go round in circles.
-            .header(axum::http::header::CACHE_CONTROL, "no-cache")
-            .body(axum::body::Body::empty())
-            .ok()?,
-    )
+    // Which of two addresses leads to the other can be changed. A browser that
+    // remembered both answers would go round in circles.
+    let headers = [(axum::http::header::LOCATION, location), (axum::http::header::CACHE_CONTROL, "no-cache".to_string())];
+    (status, headers).into_response()
 }
 
 pub async fn verify_domain_now(

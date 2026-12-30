@@ -1761,6 +1761,20 @@ async fn a_domain_is_connected_managed_and_removed_from_its_own_page() {
     assert!(pro_db::domains::find_by_host(&state.db, "blog.example.com").await.unwrap().is_none());
 }
 
+/// A standalone site behind the platform is asked for on its one address too,
+/// without reaching its server: nothing listens on this port.
+#[tokio::test]
+async fn the_www_of_a_passthrough_site_leads_to_the_site() {
+    let (mut state, _dir) = platform().await;
+    let config = Arc::make_mut(&mut state.config);
+    config.passthrough = [("standalone.test".to_string(), 1), ("www.standalone.test".to_string(), 1), ("www.alone.test".to_string(), 1)].into();
+
+    let to = sent_to(&state, "www.standalone.test").await.expect("www leads on");
+    assert!(to.starts_with("http://standalone.test") && to.ends_with("/about/?a=1"), "{to}");
+    assert_eq!(sent_to(&state, "standalone.test").await, None);
+    assert_eq!(sent_to(&state, "www.alone.test").await, None);
+}
+
 /// Where the edge sends somebody who asks for `host`, if it does.
 async fn sent_to(state: &pro_web::AppState, host: &str) -> Option<String> {
     let request = Request::builder().uri("/about/?a=1").header(header::HOST, host).body(Body::empty()).unwrap();
