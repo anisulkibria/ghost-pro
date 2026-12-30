@@ -959,3 +959,22 @@ ledger and cannot be reconstructed; its usage is tracked from installation.
 For optional native analytics provisioning, staff access and CMS reports, see
 [NATIVE_CLICK.md](NATIVE_CLICK.md). Enable it only after registering this
 platform at the independent Click service and deploying the matching CMS build.
+
+## Vuuut Explore
+
+[Vuuut Explore](https://explore.vuuut.com) is the public directory of sites
+made with Vuuut, a program of its own (`vuuut-explore`). It lists every site
+that is up here: customers' sites, your own and the theme demos. Give it a
+key, made with `openssl rand -hex 32`, in `pro.json`:
+
+```json
+"explore": { "key": "…" }
+```
+
+and the same key to Explore as `EXPLORE_PRO_KEY`. It then reads
+`GET /api/platform/explore` every ten minutes, which tells the address, name,
+theme and kind of each site and nothing about its owner. Staging copies,
+suspended sites and sites waiting for their first payment are left out. A
+site with a password before it is not shown, and an owner can take a site off
+in its admin, under Settings, Vuuut Explore. Without a key the address does
+not exist.

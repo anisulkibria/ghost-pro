@@ -52,6 +52,10 @@ pub struct Config {
     /// Optional native analytics control plane. Platform credential stays here.
     #[serde(default)]
     pub click: serde_json::Value,
+    /// Vuuut Explore, the public directory: the key it reads the list of
+    /// sites with. Empty, and there is no list.
+    #[serde(default)]
+    pub explore: ExploreConfig,
     /// The plan catalogue. Replaces the built-in list wholesale when present,
     /// so an operator's prices are never merged with ours field by field.
     #[serde(default)]
@@ -88,6 +92,12 @@ pub struct Config {
     pub env: String,
     #[serde(skip)]
     pub base_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExploreConfig {
+    pub key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1589,6 +1599,7 @@ mod tests {
             billing: BillingConfig::default(),
             mail: MailConfig::default(),
             click: serde_json::Value::Null,
+            explore: ExploreConfig::default(),
             plans: default_plans(),
             reserved_slugs: vec!["acme".into()],
             public_addresses: vec![],

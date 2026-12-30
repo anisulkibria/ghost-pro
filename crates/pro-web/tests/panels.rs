@@ -2213,6 +2213,47 @@ fn flash(headers: &axum::http::HeaderMap) -> String {
     headers[header::LOCATION].to_str().unwrap().to_string()
 }
 
+/// Vuuut Explore reads which sites are here: every one that is up, the
+/// owner's own and the demos too, and nothing about whose they are.
+#[tokio::test]
+async fn explore_is_told_of_every_site_and_of_nothing_private() {
+    let (mut state, _dir) = platform().await;
+    let hash = pro_db::accounts::hash_password("a-long-enough-password").unwrap();
+    let account = pro_db::accounts::create(&state.db, "cust@example.com", "A Customer", &hash).await.unwrap();
+    let theirs = seed_site(&state, &account.id, "theirs").await;
+    seed_own(&state, "studio", pro_core::Purpose::Website).await;
+    seed_own(&state, "wayletter-demo", pro_core::Purpose::Demo).await;
+    let closed = seed_site(&state, &account.id, "closed").await;
+    pro_db::tenants::set_status(&state.db, &closed.id, pro_core::TenantStatus::Suspended).await.unwrap();
+    let copy = seed_site(&state, &account.id, "copy").await;
+    sqlx::query("UPDATE tenants SET staging_of = ? WHERE id = ?").bind(&theirs.id).bind(&copy.id).execute(&state.db).await.unwrap();
+
+    async fn ask(state: &pro_web::AppState, key: Option<&str>) -> (StatusCode, String) {
+        let mut request = Request::builder().uri("/api/platform/explore").header(header::HOST, HOST);
+        if let Some(k) = key {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {k}"));
+        }
+        let response = pro_web::entry(state.clone()).oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        (status, String::from_utf8(axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+    }
+    // Without a key in the settings there is no list, whatever is sent.
+    assert_eq!(ask(&state, Some("")).await.0, StatusCode::NOT_FOUND);
+    Arc::make_mut(&mut state.config).explore.key = "explore-key".into();
+    assert_eq!(ask(&state, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(ask(&state, Some("explore-kez")).await.0, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = ask(&state, Some("explore-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let mut seen: Vec<(String, String)> = list["sites"].as_array().unwrap().iter()
+        .map(|s| (s["url"].as_str().unwrap().to_string(), s["kind"].as_str().unwrap().to_string())).collect();
+    seen.sort();
+    let want = [("studio", "website"), ("theirs", "website"), ("wayletter-demo", "demo")];
+    assert_eq!(seen, want.map(|(slug, kind)| (format!("http://{slug}.localhost:8080/"), kind.to_string())));
+    assert!(!body.contains("cust@example.com") && !body.contains(&account.id) && !body.contains("plan"), "{body}");
+}
+
 #[tokio::test]
 async fn every_page_about_an_own_site_renders() {
     let (state, _dir) = platform().await;

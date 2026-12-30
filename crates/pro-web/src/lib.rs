@@ -44,6 +44,7 @@ pub mod database;
 pub mod demos;
 pub mod dashboard_billing;
 pub mod dns_providers;
+pub mod explore;
 pub mod domains;
 pub mod first_run;
 pub mod fronts;
@@ -414,6 +415,7 @@ fn platform_routes() -> Router<AppState> {
         .route("/owner/updates/versions/{id}/{what}", post(updates::version))
         .route("/owner/updates/rollout/{what}", post(updates::steer))
         .route("/owner/updates/platform/{id}", post(updates::switch))
+        .route("/api/platform/explore", get(explore::sites))
         .route("/api/platform/builds", post(updates::receive).layer(axum::extract::DefaultBodyLimit::disable()))
         .route("/owner/account", get(console::account_page))
         .route("/owner/account/password", post(console::change_password))
